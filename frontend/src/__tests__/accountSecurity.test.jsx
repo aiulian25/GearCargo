@@ -275,6 +275,8 @@ describe('account deletion', () => {
     [{ status: 429, data: { error: 'Rate limit exceeded' } }, en.profile.deleteAccountTooManyAttempts],
     [{ status: 503, data: { error: 'Restore maintenance is active. Retry shortly.', recovery: { state: 'maintenance' } } },
       en.profile.deleteAccountBusy],
+    // Other work still running after the server's short wait: the client's own text, in the user's language.
+    [{ status: 503, data: { code: 'SERVER_BUSY' } }, en.profile.deleteAccountBusy],
     // Unknown outcome: signing out here could leave a still-valid session in the browser.
     [{ status: 503, data: { code: 'AUTH_UNAVAILABLE', error: 'Sign-in verification is temporarily unavailable.' } },
       en.profile.deleteAccountMayHaveCompleted],

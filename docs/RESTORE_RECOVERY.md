@@ -12,8 +12,10 @@ same-filesystem rename are required; storage must honor these operations.
 
 The application obtains an exclusive file lock before a restore request performs
 any authentication or data writes. Existing requests and background operations
-hold shared locks. A busy application returns HTTP 503 with `Retry-After: 5`;
-retry when the current operations finish. Other data requests are temporarily
+hold shared locks. A restore or permanent deletion waits up to 10 seconds for them
+to finish; only one request waits at a time, so a second one is refused at once.
+Still busy, it returns HTTP 503 with `Retry-After: 5` and code `SERVER_BUSY`; retry
+when the current operations finish. Other data requests are temporarily
 blocked during cutover. Static application files and the minimal
 `/api/backup/recovery-status` endpoint remain available. The status endpoint
 exposes only maintenance state and phase, not account data or filesystem paths.

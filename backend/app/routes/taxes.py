@@ -104,6 +104,7 @@ def create_tax_entry(current_user):
     elif data.get('recurring'):
         # Auto-calculate next due date — use due_date if set, otherwise entry_date
         from dateutil.relativedelta import relativedelta
+        from app.services import _first_occurrence_after
         base = due_date or entry_date
         recurrence_type = data.get('recurrence_type', 'monthly')
         if recurrence_type == 'monthly':
@@ -114,10 +115,7 @@ def create_tax_entry(current_user):
             step = relativedelta(months=6)
         else:  # annual
             step = relativedelta(years=1)
-        next_due_date = base + step
-        # If already in the past, advance until it's in the future
-        while next_due_date <= utc_today():
-            next_due_date = next_due_date + step
+        next_due_date = _first_occurrence_after(base, step, utc_today())
     
     # Validate insurance_policy_id if provided
     insurance_policy_id = None
@@ -340,6 +338,9 @@ def delete_tax_entry(current_user, entry_id):
     # Before the row goes: the event UID is derived from entry.id.
     sync_entry_to_calendar_safe(current_user, 'tax', entry, 'delete')
 
+    from app.routes.attachments import documents_deletion_requested, remove_attachments
+    if documents_deletion_requested():
+        remove_attachments(entry.attachments)
     db.session.delete(entry)
     commit_mutation()
 

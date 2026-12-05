@@ -1059,7 +1059,8 @@ def process_recurring_tax_entries(app):
         for entry in due_entries:
             try:
                 step = _recurrence_step(entry.recurrence_type)
-                next_date = entry.next_due_date
+                anchor, count = _series_position(entry.due_date or entry.date, entry.next_due_date, step)
+                next_date = anchor + step * count
                 generated_for_entry = 0
 
                 # Iterate: create an entry for each missed period up to today
@@ -1109,7 +1110,8 @@ def process_recurring_tax_entries(app):
                             generated_for_entry += 1
 
                     # Always advance, even past the cap, so the series reaches the future.
-                    next_date = next_date + step
+                    count += 1
+                    next_date = anchor + step * count
 
                 if generated_for_entry >= _MAX_RECURRING_BACKFILL:
                     app.logger.warning(
@@ -1186,19 +1188,49 @@ def _recurrence_step(recurrence_type):
     }.get(recurrence_type, relativedelta(months=1))
 
 
+_SHORTEST_MONTH_DAYS = 28
+
+
+def _series_position(start, next_due, step):
+    """``(anchor, count)``: the series' due date is ``anchor + count * step``.
+
+    Audit L-1: a series' dates are counted from the date it started on, never
+    stepped from the previous one, so a charge on the 31st falls on the last
+    day of shorter months and comes back to the 31st. A due date that drifted
+    by stepping earlier (to the 28th-30th of the right month) goes back to the
+    series' day; one off the series otherwise (set explicitly) is counted from
+    itself.
+    """
+    months = step.years * 12 + step.months
+    if months:
+        count = ((next_due.year - start.year) * 12 + next_due.month - start.month) // months
+    else:
+        count = (next_due - start).days // step.days
+    occurrence = start + step * count
+    drifted = (months and (occurrence.year, occurrence.month) == (next_due.year, next_due.month)
+               and _SHORTEST_MONTH_DAYS <= next_due.day < occurrence.day)
+    if occurrence == next_due or drifted:
+        return start, count
+    return next_due, 0
+
+
+def _first_occurrence_after(start, step, day):
+    """First ``start + count * step`` (count >= 1) after ``day``, counted like _series_position."""
+    count = 1
+    while start + step * count <= day:
+        count += 1
+    return start + step * count
+
+
 def _next_future_occurrence(base_date, recurrence_type):
-    """First occurrence strictly after today, stepping from ``base_date``.
+    """First occurrence strictly after today, counted from ``base_date``.
 
     Used by the tax and parking edit routes: switching a series ON, or changing
     its frequency, must schedule the NEXT payment and never fabricate the missed
     ones. The generators' backfill exists for templates that were already
     running — not for a checkbox ticked today.
     """
-    step = _recurrence_step(recurrence_type)
-    next_due = base_date + step
-    while next_due <= utc_today():
-        next_due = next_due + step
-    return next_due
+    return _first_occurrence_after(base_date, _recurrence_step(recurrence_type), utc_today())
 
 
 # Safety cap: maximum entries auto-created per recurring series per run. Protects
@@ -1252,11 +1284,12 @@ def process_recurring_parking_entries(app):
         for entry in due_entries:
             try:
                 step = _recurrence_step(entry.recurrence_type)
-                next_date = entry.next_due_date
+                anchor, count = _series_position(entry.permit_expires or entry.date, entry.next_due_date, step)
+                next_date = anchor + step * count
                 generated_for_entry = 0
 
                 while next_date <= today:
-                    next_occurrence = next_date + step
+                    next_occurrence = anchor + step * (count + 1)
                     if generated_for_entry < _MAX_RECURRING_BACKFILL:
                         # Dedup: one entry per (vehicle, parking_type, date).
                         exists = ParkingEntry.query.filter(
@@ -1293,6 +1326,7 @@ def process_recurring_parking_entries(app):
                             created_count += 1
                             generated_for_entry += 1
                     # Always advance, even past the cap, so the series reaches the future.
+                    count += 1
                     next_date = next_occurrence
 
                 if generated_for_entry >= _MAX_RECURRING_BACKFILL:

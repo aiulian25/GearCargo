@@ -228,6 +228,23 @@ def cancel_policy(current_user, policy_id):
     })
 
 
+def _remove_unshared_document(policy):
+    """Audit L-12: delete the policy's document unless another policy, such as its renewal, uses it too.
+
+    Returns how many documents were kept for that reason.
+    """
+    from app.routes.attachments import remove_attachments
+    if policy.document is None:
+        return 0
+    shared = InsurancePolicy.query.filter(
+        InsurancePolicy.document_attachment_id == policy.document_attachment_id,
+        InsurancePolicy.id != policy.id).first()
+    if shared:
+        return 1
+    remove_attachments([policy.document])
+    return 0
+
+
 @insurance_bp.route('/<int:policy_id>', methods=['DELETE'])
 @token_required
 @mutation_endpoint(InsurancePolicy, 'policy_id')
@@ -247,10 +264,12 @@ def delete_policy(current_user, policy_id):
         # ORM writes also advance the joined Entry revision.
         entry.insurance_policy_id = None
     
+    from app.routes.attachments import documents_deletion_requested
+    documents_kept = _remove_unshared_document(policy) if documents_deletion_requested() else 0
     db.session.delete(policy)
     commit_mutation()
     
-    return jsonify({'message': 'Policy deleted'})
+    return jsonify({'message': 'Policy deleted', 'documents_kept': documents_kept})
 
 
 @insurance_bp.route('/active', methods=['GET'])

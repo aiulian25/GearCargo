@@ -6,6 +6,7 @@ import { isOfflineWrite, identityHeaders } from '../utils/offlinePolicy'
 import { mutationOptions, mutationTarget } from '../utils/mutationProtocol'
 import { getQueueState } from '../db/mutationQueue'
 import { getCsrfToken, needsCsrf } from '../utils/csrf'
+import { fetchOfflineIdentity } from '../swAccountQueue'
 
 const api = axios.create({
   baseURL: '/api',
@@ -68,19 +69,33 @@ let refreshPromise = null
 
 function refreshSession(expectedRevision) {
   if (!refreshPromise) {
-    refreshPromise = (async () => {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const token = await getCsrfToken()
-        if (expectedRevision && expectedRevision !== (await getQueueState()).revision) throw Object.assign(new Error('Sign-in changed during this request.'), { code: 'AUTH_CONTEXT_CHANGED' })
-        try {
-          return await axios.post('/api/auth/refresh', {}, { withCredentials: true, headers: { 'X-CSRF-Token': token } })
-        } catch (error) {
-          if (attempt || error.response?.status !== 403 || error.response?.data?.code !== 'CSRF_INVALID') throw error
-        }
-      }
-    })().finally(() => { refreshPromise = null })
+    refreshPromise = refreshInTurn(expectedRevision).finally(() => { refreshPromise = null })
   }
   return refreshPromise
+}
+
+// L-2: other tabs and the installed app share the cookies, so they need the same refresh at the same moment,
+// and the server accepts only the first. With Web Locks they take turns; a turn that comes after another
+// refresh finds the session working and leaves it, since rotating again would revoke the access token the
+// other tab was just given. Without Web Locks each tab refreshes on its own, as before.
+const REFRESH_LOCK = 'gearcargo-session-refresh'
+const sessionWorks = async () => Boolean(await fetchOfflineIdentity().catch(() => null))
+
+function refreshInTurn(expectedRevision) {
+  if (!navigator.locks) return rotateSession(expectedRevision)
+  return navigator.locks.request(REFRESH_LOCK, async () => (await sessionWorks()) ? null : rotateSession(expectedRevision))
+}
+
+async function rotateSession(expectedRevision) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const token = await getCsrfToken()
+    if (expectedRevision && expectedRevision !== (await getQueueState()).revision) throw Object.assign(new Error('Sign-in changed during this request.'), { code: 'AUTH_CONTEXT_CHANGED' })
+    try {
+      return await axios.post('/api/auth/refresh', {}, { withCredentials: true, headers: { 'X-CSRF-Token': token } })
+    } catch (error) {
+      if (attempt || error.response?.status !== 403 || error.response?.data?.code !== 'CSRF_INVALID') throw error
+    }
+  }
 }
 
 // Pages where auth errors must NOT trigger a redirect/toast (you are already there).
@@ -431,16 +446,6 @@ export const authApi = {
   removeNotificationEmail: () => api.delete('/auth/notification-email'),
   resendNotificationVerification: () => api.post('/auth/notification-email/resend', {}),
   getConsentHistory: () => api.get('/auth/consent-history'),
-  
-  // Security Questions
-  getAvailableSecurityQuestions: () => api.get('/auth/security-questions/available'),
-  getSecurityQuestions: () => api.get('/auth/security-questions'),
-  setSecurityQuestions: (data) => api.post('/auth/security-questions', data),
-  setSecurityQuestionsFirstTime: (data) => api.post('/auth/security-questions/first-time', data),
-  getRecoveryQuestions: (email) => api.post('/auth/password/recover/questions', { email }),
-  verifyRecoveryAnswers: (email, answers) => api.post('/auth/password/recover/verify-answers', { email, answers }),
-  resetPasswordWithToken: (resetToken, newPassword, confirmPassword) => 
-    api.post('/auth/password/recover/reset', { reset_token: resetToken, new_password: newPassword, confirm_password: confirmPassword }),
 }
 
 export const widgetApi = {

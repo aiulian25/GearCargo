@@ -60,15 +60,14 @@ def _report_summary(user, vehicles, period, year, month):
     Shared by the authenticated preview and the public shared-report view so the
     numbers are always identical. Returns only aggregate, non-sensitive data.
     """
-    from app.services.expense_ledger import load_expenses, aggregate
+    from app.services.expense_ledger import summarize_expenses
     from app.services.currency import get_rates_cached
 
     start_date, end_date, period_label = get_period_dates(period, year, month)
     currency = (getattr(user, 'currency', None) or 'GBP').upper()
     rates = get_rates_cached(current_app._get_current_object())
 
-    ledger = aggregate(load_expenses([v.id for v in vehicles], start_date, end_date),
-                       currency, rates, start_date, end_date)
+    ledger = summarize_expenses([v.id for v in vehicles], currency, rates, start_date, end_date)
 
     return {
         **{k: ledger[k] for k in ('basis', 'basis_label', 'as_of', 'start_date', 'end_date',

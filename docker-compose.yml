@@ -25,6 +25,8 @@ services:
       # APP_BIND_IP defaults to all interfaces. If a reverse proxy runs on THIS
       # host, set APP_BIND_IP=127.0.0.1 in .env so the app isn't reachable in
       # plaintext from the network (SECURITY_ASSESSMENT.md D2). setup.sh offers this.
+      # Reachable from the internet? Each request holds one of a few synchronous workers
+      # for up to 360 s, so put a proxy that buffers requests (Caddy, nginx) in front.
       - "${APP_BIND_IP:-0.0.0.0}:${APP_PORT:-5000}:5000"
     environment:
       - FLASK_ENV=production
@@ -73,6 +75,7 @@ services:
       - ENCRYPTION_KEY=${ENCRYPTION_KEY}
       # Mount this secret file separately; never put it inside backed-up media.
       - BACKUP_PASSPHRASE_FILE=${BACKUP_PASSPHRASE_FILE:-}
+      - PRE_MIGRATION_DUMP=${PRE_MIGRATION_DUMP:-}
       # Container path of a second disk or NAS share that receives a copy of every backup.
       # Empty keeps it off. See docs/BACKUP_MIRROR.md.
       - BACKUP_MIRROR_FOLDER=${BACKUP_MIRROR_FOLDER:-}
@@ -80,6 +83,7 @@ services:
       - DEFAULT_THEME=${DEFAULT_THEME:-dark}
       - APP_NAME=${APP_NAME:-GearCargo}
       - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-200}
+      - USER_STORAGE_LIMIT_MB=${USER_STORAGE_LIMIT_MB:-10240}
       - SYSTEM_RESTORE_MAX_MEMBERS=${SYSTEM_RESTORE_MAX_MEMBERS:-100000}
       - SYSTEM_RESTORE_MAX_MEMBER_BYTES=${SYSTEM_RESTORE_MAX_MEMBER_BYTES:-2147483648}
       - SYSTEM_RESTORE_MAX_ARCHIVE_BYTES=${SYSTEM_RESTORE_MAX_ARCHIVE_BYTES:-8589934592}
@@ -103,7 +107,9 @@ services:
       - VAPID_SUBJECT=${VAPID_SUBJECT}
 
       - GEOIP_DB_PATH=${GEOIP_DB_PATH:-}
-      - TRUSTED_PROXY_COUNT=${TRUSTED_PROXY_COUNT:-auto}
+      - TRUSTED_PROXY_COUNT=${TRUSTED_PROXY_COUNT:-}
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
+      - CALDAV_ALLOW_LOCAL_NETWORK=${CALDAV_ALLOW_LOCAL_NETWORK:-}
 
     # s6-overlay must start as root (PID 1) to supervise and drop each service to
     # its own unprivileged user (postgres/redis/gearcargo).
@@ -121,8 +127,6 @@ services:
     tmpfs:
       # /run stays on the writable layer (s6 execs from /run/s6; Docker tmpfs is noexec).
       - /tmp
-    secrets:
-      - vapid_private_key
     volumes:
       # Embedded PostgreSQL data
       - ./volumes/pgdata:/var/lib/postgresql/data
@@ -138,6 +142,9 @@ services:
       - ./volumes/uploads:/app/uploads
       - ./volumes/logs:/app/volumes/logs
       - ./volumes/geoip:/app/volumes/geoip:ro
+      # vapid_private_key and backup_passphrase, where the app reads them. A folder rather than Compose
+      # secrets: Compose refuses to start when a secret's file is missing.
+      - ./secrets:/run/secrets:ro
     restart: always
     # Liveness avoids restart loops during shared dependency outages.
     # Load balancers/deployment gates must use /health/ready instead.
@@ -155,7 +162,3 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-
-secrets:
-  vapid_private_key:
-    file: ./secrets/vapid_private_key

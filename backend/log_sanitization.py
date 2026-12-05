@@ -9,7 +9,17 @@ import logging
 import re
 from urllib.parse import unquote, urlsplit, urlunsplit
 
-_URL = re.compile(r'(?:[a-z][a-z0-9+.-]*://|/|%(?:25)*[0-9a-f]{2})[^\s\"\'\\]*', re.I)
+# Without a length limit the scheme search rescans a long run of letters from each of its
+# positions, and redaction time grows with the square of the text length. A longer run is
+# matched from its last characters; the URL that follows it is redacted all the same.
+_LONGEST_SCHEME = 64
+_URL = re.compile(r'(?:[a-z][a-z0-9+.-]{0,' + str(_LONGEST_SCHEME - 1) + r'}://|/|%(?:25)*[0-9a-f]{2})[^\s\"\'\\]*', re.I)
+# One message, traceback or stack is redacted and written up to this length.
+# ponytail: one limit for all three, so a chained traceback beyond it loses its middle frames;
+# give tracebacks their own larger limit if that ever hides a cause.
+MAX_LOG_TEXT_LENGTH = 16 * 1024
+# Left free for the omission note: text shortened once is not shortened again by the next handler.
+_OMISSION_NOTE_ROOM = 1024
 _CAPABILITY_PATHS = (
     ('/api/reports/shared/', '/api/reports/shared/<token>'),
     ('/shared/report/', '/shared/report/<token>'),
@@ -67,6 +77,20 @@ def redact_capabilities(text):
     return _URL.sub(lambda match: sanitized_url(match.group()), text)
 
 
+def bounded_log_text(text):
+    """Keep the start and the end of oversized log text, so redaction time and log volume stay bounded."""
+    if not text or len(text) <= MAX_LOG_TEXT_LENGTH:
+        return text
+    kept = (MAX_LOG_TEXT_LENGTH - _OMISSION_NOTE_ROOM) // 2
+    # A token cut in two no longer looks like the URL, token or address it is and would escape
+    # redaction, so the piece of it on either side of the gap goes too.
+    head_and_cut_token = text[:kept].rsplit(None, 1)
+    cut_token_and_tail = text[-kept:].split(None, 1)
+    head = head_and_cut_token[0] if len(head_and_cut_token) == 2 else ''
+    tail = cut_token_and_tail[1] if len(cut_token_and_tail) == 2 else ''
+    return f'{head} [{len(text) - len(head) - len(tail)} characters omitted] {tail}'
+
+
 class CapabilitySafeFormatter(logging.Formatter):
     """Sanitize messages and formatted tracebacks before final text/JSON encoding."""
     def __init__(self, wrapped=None, redact=None):
@@ -78,16 +102,16 @@ class CapabilitySafeFormatter(logging.Formatter):
         # Formatters cache exc_text. Isolate that cache from other handlers.
         record = copy.copy(record)
         try:
-            record.msg = self.redact(record.getMessage())
+            record.msg = self.redact(bounded_log_text(record.getMessage()))
             record.args = ()
             if record.exc_info and not record.exc_text:
                 record.exc_text = self.wrapped.formatException(record.exc_info)
             if record.exc_text:
-                record.exc_text = self.redact(record.exc_text)
+                record.exc_text = self.redact(bounded_log_text(record.exc_text))
             # Prevent a wrapped formatter from reconstructing the raw exception.
             record.exc_info = None
             if record.stack_info:
-                record.stack_info = self.redact(record.stack_info)
+                record.stack_info = self.redact(bounded_log_text(record.stack_info))
             return self.wrapped.format(record)
         except Exception:
             # Logging failures must neither expose the raw record nor abort a

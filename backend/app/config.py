@@ -5,8 +5,6 @@ GearCargo - Application Configuration
 import os
 from datetime import timedelta
 
-from app.services.proxy_trust import AUTOMATIC_PROXY_TRUST
-
 
 def _read_docker_secret(name: str) -> str:
     """Read a value from a Docker secret file at /run/secrets/<name>.
@@ -149,6 +147,10 @@ class Config:
         or os.environ.get('VAPID_PRIVATE_KEY', '')  # fallback for dev / legacy setups
     )
     VAPID_SUBJECT = os.environ.get('VAPID_SUBJECT', 'mailto:admin@gearcargo.local')
+
+    # CalDAV servers on loopback or LAN addresses: empty or 'auto' allows them only while the
+    # instance has a single account, 'true' always, anything else never (audit L-8).
+    CALDAV_ALLOW_LOCAL_NETWORK = os.environ.get('CALDAV_ALLOW_LOCAL_NETWORK', '')
     
     # Optional "a newer release is available" check (OFF by default to preserve
     # the no-phone-home / offline-safe posture). When enabled, the backend polls
@@ -183,10 +185,15 @@ class Config:
     OCR_MAX_PENDING = min(100, max(1, int(os.environ.get('OCR_MAX_PENDING', '100'))))
     OCR_MAX_CONCURRENCY = min(2, max(1, int(os.environ.get('OCR_MAX_CONCURRENCY', '2'))))
 
-    # File uploads
-    MAX_CONTENT_LENGTH = int(os.environ.get('MAX_UPLOAD_SIZE_MB', 200)) * 1024 * 1024
+    # File uploads. Audit M-12: a request may send 2 MB (the largest JSON the API takes, a 2,000-line
+    # statement, fits); only the routes that restore, import or store a backup take MAX_UPLOAD_SIZE_MB,
+    # and the picture/document routes their own limits (app/__init__.py, BodyLimitedRequest).
+    MAX_CONTENT_LENGTH = 2 * 1024 * 1024
+    MAX_UPLOAD_SIZE = int(os.environ.get('MAX_UPLOAD_SIZE_MB', 200)) * 1024 * 1024
     UPLOAD_FOLDER = os.environ.get('UPLOAD_FOLDER', '/app/volumes/attachments')
     BACKUP_FOLDER = os.environ.get('BACKUP_FOLDER', '/app/volumes/backups')
+    # Attachments plus stored backups of each account that is not an administrator; 0 turns the limit off.
+    USER_STORAGE_LIMIT_MB = int(os.environ.get('USER_STORAGE_LIMIT_MB', 10 * 1024))
     BACKUP_PASSPHRASE_FILE = os.environ.get('BACKUP_PASSPHRASE_FILE', '')
     # A second disk or share mounted into the container; empty keeps the second copy off.
     BACKUP_MIRROR_FOLDER = os.environ.get('BACKUP_MIRROR_FOLDER', '')
@@ -209,13 +216,17 @@ class Config:
     RATELIMIT_HEADERS_ENABLED = True
     RATELIMIT_STRATEGY = 'fixed-window'  # Valid strategies: fixed-window, moving-window
 
-    # S11/GC-104: which reverse-proxy hops may set the client IP, scheme and host
-    # (app/services/proxy_trust.py):
-    #   auto — default: one hop, only from a non-public peer (loopback, a Docker
-    #          network, the LAN, Tailscale/CGNAT); public peers are clients
-    #   0    — no proxy: forwarded headers are never trusted (direct bind)
-    #   N    — N proxies in front, trusted from every peer (2 = CDN + proxy)
-    TRUSTED_PROXY_COUNT = os.environ.get('TRUSTED_PROXY_COUNT', AUTOMATIC_PROXY_TRUST)
+    # S11/GC-104, audit M-1: which reverse proxies may set the client IP, scheme and
+    # host (app/services/proxy_trust.py). Nothing is trusted unless named:
+    #   TRUSTED_PROXIES     — addresses or networks of the proxies that connect to
+    #                         the app, comma-separated; only they are trusted
+    #   TRUSTED_PROXY_COUNT — proxies in the chain (2 = CDN + proxy); with
+    #                         TRUSTED_PROXIES empty or 0 means 1. Without it, a
+    #                         number above 0 trusts every peer: safe only when
+    #                         nothing but the proxy reaches the app port.
+    #                         The former "auto" trusts nobody.
+    TRUSTED_PROXY_COUNT = os.environ.get('TRUSTED_PROXY_COUNT', '')
+    TRUSTED_PROXIES = os.environ.get('TRUSTED_PROXIES', '')
 
     # S22: Widget CORS origin allowlist.
     # Default '*' maintains backward-compatibility with Gethomepage (server-side

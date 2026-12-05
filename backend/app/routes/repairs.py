@@ -337,6 +337,9 @@ def delete_repair_entry(current_user, entry_id):
     if not entry:
         return jsonify({'error': 'Entry not found'}), 404
     
+    from app.routes.attachments import documents_deletion_requested, remove_attachments
+    if documents_deletion_requested():
+        remove_attachments(entry.attachments)
     db.session.delete(entry)
     commit_mutation()
     

@@ -40,9 +40,10 @@ also deletes every activity-log row recorded under that account, including their
 administration events (for example, the record of an account they deleted).
 
 Each attempt, refused ones included, holds the instance-wide exclusive lease from
-before authentication until its response. It gets HTTP 503 while any other request
-is running, and every request arriving while the password and backup codes are
-checked gets HTTP 503 for retry. Attempts are limited to five per hour per account.
+before authentication until its response. While other requests or background jobs
+are running it waits up to 10 seconds for them, then gets HTTP 503 `SERVER_BUSY` for
+retry; every request arriving while the password and backup codes are checked gets
+HTTP 503 for retry. Attempts are limited to five per hour per account.
 
 Unsent changes and receipt drafts already stored on the deleting device are not
 removed: they stay in owner-bound quarantine that only the deleted account could

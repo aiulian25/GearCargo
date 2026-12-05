@@ -20,6 +20,8 @@ import { measurementReason } from '../../utils/fuelMeasurement'
 import { useDateFormat } from '../../hooks/useDateFormat'
 import { Skeleton, SkeletonScreen } from '../../components/ui/Skeleton'
 import AttachmentViewer from '../../components/ui/AttachmentViewer'
+import { useConfirm } from '../../components/ui/ConfirmDialog'
+import { documentsChoice, deleteRequestConfig, notifyKeptDocuments } from '../../utils/expenseDocuments'
 
 // Icons
 const Icons = {
@@ -355,6 +357,7 @@ export default function VehicleExpenses() {
   const navigate = useNavigate()
   const location = useLocation()
   const { t } = useTranslation()
+  const askToConfirm = useConfirm()
   const { formatCurrency } = useCurrency()
   const { user } = useAuth()  // F27 — volume unit preference
   
@@ -505,46 +508,53 @@ export default function VehicleExpenses() {
   }
 
   const handleDelete = async (type, entryId) => {
-    if (!confirm(t('common.confirmDelete') || 'Are you sure you want to delete this entry?')) return
+    const record = recordFor(type, entryId)
+    const answer = await askToConfirm({
+      title: t('common.confirmDelete'), confirmLabel: t('common.delete'), ...documentsChoice(record, t),
+    })
+    if (!answer) return
+    const options = deleteRequestConfig(mutationOptions(record), answer)
     
     try {
+      let response
       switch (type) {
         case 'consumable':
-          await consumableApi.delete(entryId, mutationOptions(recordFor(type, entryId)))
+          response = await consumableApi.delete(entryId, options)
           break
         case 'fuel':
-          await fuelApi.delete(entryId, mutationOptions(recordFor(type, entryId)))
+          response = await fuelApi.delete(entryId, options)
           setFuelEntries(prev => prev.filter(e => e.id !== entryId))
           break
         case 'service':
-          await serviceApi.delete(entryId, mutationOptions(recordFor(type, entryId)))
+          response = await serviceApi.delete(entryId, options)
           setServiceEntries(prev => prev.filter(e => e.id !== entryId))
           break
         case 'repair':
-          await repairApi.delete(entryId, mutationOptions(recordFor(type, entryId)))
+          response = await repairApi.delete(entryId, options)
           setRepairEntries(prev => prev.filter(e => e.id !== entryId))
           break
         case 'tax':
-          await taxApi.delete(entryId, mutationOptions(recordFor(type, entryId)))
+          response = await taxApi.delete(entryId, options)
           setTaxEntries(prev => prev.filter(e => e.id !== entryId))
           break
         case 'parking':
-          await api.delete(`/parking/${entryId}`, mutationOptions(recordFor(type, entryId)))
+          response = await api.delete(`/parking/${entryId}`, options)
           setParkingEntries(prev => prev.filter(e => e.id !== entryId))
           break
         case 'reminder':
-          await reminderApi.delete(entryId, mutationOptions(recordFor(type, entryId)))
+          response = await reminderApi.delete(entryId, options)
           setReminderEntries(prev => prev.filter(e => e.id !== entryId))
           break
         case 'todo':
-          await api.delete(`/todos/${entryId}`, mutationOptions(recordFor(type, entryId)))
+          response = await api.delete(`/todos/${entryId}`, options)
           setTodoEntries(prev => prev.filter(e => e.id !== entryId))
           break
         case 'insurance':
-          await insuranceApi.delete(entryId, mutationOptions(recordFor(type, entryId)))
+          response = await insuranceApi.delete(entryId, options)
           setInsuranceEntries(prev => prev.filter(e => e.id !== entryId))
           break
       }
+      notifyKeptDocuments(response, answer, t)
       refresh()
     } catch (error) {
       console.error('Failed to delete:', error)

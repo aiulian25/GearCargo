@@ -1,4 +1,4 @@
-import { reminderAuthPath } from '../../utils/reminderRoutes'
+import { reminderAuthPath, reminderReturnPath } from '../../utils/reminderRoutes'
 import { useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useTranslation } from '../../contexts/LanguageContext'
@@ -101,8 +101,7 @@ export default function ForcePasswordChange() {
       // Refresh user to clear must_change_password flag
       await refreshUser()
       
-      // Redirect to security questions setup (user can skip if they want)
-      navigate(reminderAuthPath('/setup-security-questions', searchParams.get('reminder')))
+      navigate(reminderReturnPath(searchParams.toString()), { replace: true })
     } catch (err) {
       const errorData = err.response?.data
       setError(errorData?.error || t('profile.failedToChangePassword') || 'Failed to change password')

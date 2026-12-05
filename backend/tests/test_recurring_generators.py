@@ -216,10 +216,11 @@ def test_quarterly_tax_template_advances_by_three_months(app, user):
     """_recurrence_step now drives the tax job — quarterly must mean 3 months."""
     with app.app_context():
         vehicle = _vehicle(user.id)
-        next_due = TODAY - relativedelta(months=1)
+        # The 1st: near a month end the series keeps its own day (L-1), not next_due's.
+        next_due = (TODAY - relativedelta(months=1)).replace(day=1)
         template = _recurring_tax(
             user.id, vehicle.id,
-            entry_date=TODAY - relativedelta(months=4),
+            entry_date=next_due - relativedelta(months=3),
             next_due=next_due,
             recurrence_type='quarterly',
         )

@@ -172,7 +172,12 @@ class BlockedIP(db.Model):
 
 
 class BlockedDevice(db.Model):
-    """Blocked devices based on device fingerprint/user agent."""
+    """Devices an administrator blocked, keyed on a hash of the User-Agent.
+
+    Failed sign-ins never block a device: every user of the same browser release sends the same
+    User-Agent, so failures by anyone would lock all of them out. The account lockout and the
+    address block answer failures instead.
+    """
     
     __tablename__ = 'blocked_devices'
     
@@ -249,112 +254,21 @@ class BlockedDevice(db.Model):
         }
     
     @staticmethod
-    def generate_fingerprint(user_agent, ip_address=None):
-        """Generate a device fingerprint from user agent (and optionally IP for uniqueness)."""
+    def generate_fingerprint(user_agent):
+        """SHA-256 of the User-Agent, the same for every user of that browser release."""
         import hashlib
-        # Use user agent as the primary identifier
-        # Can add more signals in the future (canvas fingerprint, etc.)
         data = user_agent or 'unknown'
         return hashlib.sha256(data.encode()).hexdigest()
     
     @classmethod
-    def is_blocked(cls, user_agent, ip_address=None):
+    def is_blocked(cls, user_agent):
         """Check if a device is currently blocked."""
-        fingerprint = cls.generate_fingerprint(user_agent, ip_address)
+        fingerprint = cls.generate_fingerprint(user_agent)
         blocked = cls.query.filter_by(device_fingerprint=fingerprint, is_active=True).first()
         if blocked:
             if blocked.expires_at and _as_utc(blocked.expires_at) < datetime.now(timezone.utc):
-                # The counter goes with the block: leaving it at the threshold
-                # would re-block on the very next failure.
                 blocked.is_active = False
-                blocked.failed_attempts = 0
-                blocked.last_failed_attempt = None
                 db.session.commit()
                 return False, None
             return True, blocked
         return False, None
-    
-    @classmethod
-    def record_failed_attempt(cls, user_agent, ip_address, email=None, user_id=None, device_info=None, max_attempts=3):
-        """
-        Record a failed login attempt from this device.
-        Auto-blocks after max_attempts (default 3).
-        Returns (is_blocked, blocked_record, attempt_count)
-        """
-        fingerprint = cls.generate_fingerprint(user_agent, ip_address)
-        existing = cls.query.filter_by(device_fingerprint=fingerprint).first()
-        
-        if existing:
-            if existing.is_active:
-                # Already blocked - update associated IPs
-                if ip_address and (not existing.associated_ips or ip_address not in existing.associated_ips):
-                    ips = existing.associated_ips or []
-                    if ip_address not in ips:
-                        ips.append(ip_address)
-                        existing.associated_ips = ips
-                        db.session.commit()
-                return True, existing, existing.failed_attempts
-            
-            # Previously blocked but now unblocked - increment counter
-            existing.failed_attempts += 1
-            existing.last_failed_attempt = datetime.now(timezone.utc)
-            if email:
-                existing.target_email = email
-            if user_id:
-                existing.target_user_id = user_id
-            
-            # Update associated IPs
-            if ip_address:
-                ips = existing.associated_ips or []
-                if ip_address not in ips:
-                    ips.append(ip_address)
-                    existing.associated_ips = ips
-            
-            # Re-block if reached threshold
-            if existing.failed_attempts >= max_attempts:
-                existing.is_active = True
-                existing.reason = f'Auto-blocked: {existing.failed_attempts} failed login attempts'
-                existing.block_type = 'auto'
-                existing.expires_at = _auto_block_expiry()
-                existing.unblocked_at = None
-                existing.unblocked_by_id = None
-                existing.unblock_reason = None
-                db.session.commit()
-                return True, existing, existing.failed_attempts
-            
-            db.session.commit()
-            return False, existing, existing.failed_attempts
-        
-        # New device - create record
-        new_record = cls(
-            device_fingerprint=fingerprint,
-            user_agent=user_agent,
-            failed_attempts=1,
-            last_failed_attempt=datetime.now(timezone.utc),
-            target_email=email,
-            target_user_id=user_id,
-            is_active=False,
-            associated_ips=[ip_address] if ip_address else [],
-        )
-        
-        # Add device info if available
-        if device_info:
-            new_record.device_type = device_info.get('device_type')
-            new_record.browser = device_info.get('browser')
-            new_record.browser_version = device_info.get('browser_version')
-            new_record.os = device_info.get('os')
-            new_record.os_version = device_info.get('os_version')
-        
-        db.session.add(new_record)
-        db.session.commit()
-        
-        return False, new_record, 1
-    
-    @classmethod
-    def clear_attempts(cls, user_agent, ip_address=None):
-        """Clear failed attempts on successful login (if not blocked)."""
-        fingerprint = cls.generate_fingerprint(user_agent, ip_address)
-        record = cls.query.filter_by(device_fingerprint=fingerprint, is_active=False).first()
-        if record:
-            record.failed_attempts = 0
-            db.session.commit()

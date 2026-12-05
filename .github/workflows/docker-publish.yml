@@ -4,13 +4,17 @@ name: Publish image
 # (GHCR) so end users PULL a ready image (Synology/PC/mini-PC/server) — they
 # never build. linux/amd64 only: 1.9.0 is the last release with an arm64 image.
 #
-# Triggers: every push to main (publishes :latest + the commit SHA),
-# version tags v* (semver tags), manual dispatch, and a weekly schedule.
+# Triggers: every push to main (publishes :main + the commit SHA), version tags
+# v* (the release: :X.Y.Z, :X.Y and :latest), manual dispatch, and a weekly
+# schedule. :latest only ever carries a release.
 #
-# DOCK-02: the weekly scheduled run rebuilds and republishes :latest WITHOUT the
-# layer cache (see no-cache below) so the base image is re-pulled and
-# `apt-get upgrade` re-runs — end users get OS-CVE patches even in weeks with no
-# code push. (Dependabot separately tracks base-image TAG moves in dependabot.yml.)
+# DOCK-02: the weekly scheduled run rebuilds the newest release and republishes
+# :latest, :X.Y.Z and :X.Y WITHOUT the layer cache (see no-cache below) so the
+# base image is re-pulled and `apt-get upgrade` re-runs — end users get OS-CVE
+# patches even in weeks with no release. (Dependabot separately tracks base-image
+# TAG moves in dependabot.yml.)
+# Python packages come from the hashed lock backend/requirements.txt, so that rebuild
+# installs the versions CI tested; newer ones arrive only through a pull request.
 
 on:
   push:
@@ -20,9 +24,10 @@ on:
     - cron: '0 4 * * 0'   # Sunday 04:00 UTC — weekly base-image refresh (DOCK-02)
   workflow_dispatch: {}
 
-# One in-flight publish per ref; newer pushes cancel older builds.
+# One in-flight publish per ref; newer pushes cancel older builds. The weekly rebuild
+# has its own group, so a push to main cannot cancel the refresh of the release.
 concurrency:
-  group: publish-${{ github.ref }}
+  group: publish-${{ github.event_name == 'schedule' && 'weekly' || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -67,44 +72,63 @@ jobs:
     if: always() && (needs.verify-ci.result == 'success' || needs.verify-ci.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Choose the release to build
+        id: release
+        # A v* tag push builds that release and the weekly rebuild checks out the newest one;
+        # anything else builds the pushed commit and has no release tag.
+        run: |
+          tag=""
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            tag="$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||' \
+                     | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+            git fetch --depth=1 origin "refs/tags/$tag:refs/tags/$tag"
+            git checkout --detach "$tag"
+          elif [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == v* ]]; then
+            tag="$GITHUB_REF_NAME"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Compute build metadata
         id: buildmeta
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
           echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-          # APP_VERSION: the semver tag if this is a v* tag build, else the
-          # frontend package.json version. Drives the "v1.2.3" shown in the popup.
-          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=$(node -p "require('./frontend/package.json').version")" >> "$GITHUB_OUTPUT"
-          fi
+          # APP_VERSION: the release being built, else the frontend package.json
+          # version. Drives the "v1.2.3" shown in the popup.
+          version="${RELEASE_TAG#v}"
+          [ -n "$version" ] || version="$(node -p "require('./frontend/package.json').version")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Compute image tags
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           # Lowercase, matches the package ghcr.io/aiulian25/gearcargo.
           images: ghcr.io/${{ github.repository_owner }}/gearcargo
+          flavor: latest=false
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,format=short
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ steps.release.outputs.tag != '' }}
+            type=raw,value=main,enable=${{ github.event_name != 'schedule' && github.ref == 'refs/heads/main' }}
+            type=sha,format=short,enable=${{ github.event_name != 'schedule' }}
+            type=semver,pattern={{version}},value=${{ steps.release.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.release.outputs.tag }}
 
       # Built and tested before anything is pushed: 1.10.0 was published although it
       # could not open the database of an existing installation.
       - name: Build the candidate image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: ./Dockerfile
@@ -114,7 +138,7 @@ jobs:
           # Build metadata baked into the image → surfaced at /api/app-version so
           # the PWA can detect newer builds (feature vs weekly security rebuild).
           build-args: |
-            GIT_SHA=${{ github.sha }}
+            GIT_SHA=${{ steps.release.outputs.sha }}
             BUILD_DATE=${{ steps.buildmeta.outputs.date }}
             APP_VERSION=${{ steps.buildmeta.outputs.version }}
           # Always re-pull the base image so a newer base is picked up promptly.
@@ -131,7 +155,7 @@ jobs:
       # Same inputs as the candidate, with no `no-cache` and no imported cache: every layer
       # comes from the build above, so what is pushed is the image that passed the check.
       - name: Push the tested image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: ./Dockerfile
@@ -140,7 +164,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            GIT_SHA=${{ github.sha }}
+            GIT_SHA=${{ steps.release.outputs.sha }}
             BUILD_DATE=${{ steps.buildmeta.outputs.date }}
             APP_VERSION=${{ steps.buildmeta.outputs.version }}
           # Still write the (freshly patched) layers back so the next push build

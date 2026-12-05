@@ -10,6 +10,9 @@ import { useTranslation } from '../../contexts/LanguageContext'
  *   const confirm = useConfirm()
  *   if (!(await confirm({ title, message, confirmLabel, destructive: true }))) return
  *
+ * With `choice: { label }` the dialog also shows a checkbox, unticked when it opens, and
+ * confirming resolves `{ choice: <ticked> }` instead of `true`.
+ *
  * Accessibility: role="dialog" + aria-modal, labelled/described, Escape and
  * backdrop cancel, focus moves to the SAFE (cancel) button on open for
  * destructive actions and is restored to the trigger on close, basic Tab focus
@@ -23,6 +26,8 @@ export function ConfirmProvider({ children }) {
   const resolveRef = useRef(null)
   const cancelBtnRef = useRef(null)
   const confirmBtnRef = useRef(null)
+  const choiceRef = useRef(null)
+  const [choiceTicked, setChoiceTicked] = useState(false)
   const prevFocusRef = useRef(null)
 
   const confirm = useCallback((opts = {}) => {
@@ -31,6 +36,7 @@ export function ConfirmProvider({ children }) {
       resolveRef.current?.(false)
       resolveRef.current = resolve
       prevFocusRef.current = document.activeElement
+      setChoiceTicked(false)
       setOptions(opts)
     })
   }, [])
@@ -67,8 +73,8 @@ export function ConfirmProvider({ children }) {
         e.preventDefault()
         settle(false)
       } else if (e.key === 'Tab') {
-        // Minimal focus trap between the two buttons.
-        const focusables = [cancelBtnRef.current, confirmBtnRef.current].filter(Boolean)
+        // Minimal focus trap between the checkbox, if any, and the two buttons.
+        const focusables = [choiceRef.current, cancelBtnRef.current, confirmBtnRef.current].filter(Boolean)
         if (focusables.length < 2) return
         const [first, last] = [focusables[0], focusables[focusables.length - 1]]
         if (e.shiftKey && document.activeElement === first) {
@@ -110,6 +116,18 @@ export function ConfirmProvider({ children }) {
                 {o.message}
               </p>
             )}
+            {o.choice && (
+              <label className="flex items-start gap-2 mb-5 text-sm text-(--color-text-primary) cursor-pointer">
+                <input
+                  ref={choiceRef}
+                  type="checkbox"
+                  checked={choiceTicked}
+                  onChange={(event) => setChoiceTicked(event.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0"
+                />
+                <span className="wrap-break-word">{o.choice.label}</span>
+              </label>
+            )}
             <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
               <button
                 ref={cancelBtnRef}
@@ -122,7 +140,7 @@ export function ConfirmProvider({ children }) {
               <button
                 ref={confirmBtnRef}
                 type="button"
-                onClick={() => settle(true)}
+                onClick={() => settle(o.choice ? { choice: choiceTicked } : true)}
                 className={`px-4 py-2 rounded-lg text-sm font-medium text-white ${
                   isDestructive ? 'bg-red-500 hover:bg-red-600' : 'bg-(--color-accent) hover:opacity-90'
                 }`}

@@ -3,7 +3,8 @@ import os
 from pathlib import Path
 import subprocess
 from sqlalchemy.engine import make_url
-from app.services.scheduler_ownership import active_run
+from app.services.backup_notices import notify_system_backup_failed
+from app.services.scheduler_ownership import MAX_ATTEMPTS, active_run
 
 
 def system_backup(app, frequency):
@@ -23,7 +24,13 @@ def system_backup(app, frequency):
         'BACKUP_PASSPHRASE_FILE': app.config.get('BACKUP_PASSPHRASE_FILE', ''),
         'BACKUP_OCCURRENCE': run.occurrence.strftime('%Y%m%d_%H%M%S')}
     script = app.config.get('SYSTEM_BACKUP_SCRIPT', '/app/scripts/docker-backup.sh')
-    subprocess.run([script, frequency], env=environment, check=True)
+    try:
+        subprocess.run([script, frequency], env=environment, check=True)
+    except Exception:
+        # Earlier attempts are retried within minutes; only the last one leaves the night without a backup.
+        if run.attempts >= MAX_ATTEMPTS:
+            notify_system_backup_failed()
+        raise
 
 
 def daily_backup(app):

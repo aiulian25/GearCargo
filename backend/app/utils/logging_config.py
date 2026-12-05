@@ -23,15 +23,22 @@ import re
 import uuid
 from datetime import datetime, timezone
 
-from log_sanitization import CapabilitySafeFormatter, redact_capabilities
+from flask.logging import default_handler
+
+from log_sanitization import CapabilitySafeFormatter, bounded_log_text, redact_capabilities
 
 
 # ── PII patterns ──────────────────────────────────────────────────────────────
+# A pattern must not rescan one long run of characters from each of its positions: redaction
+# time would grow with the square of the text length. Hence the length limit in the first
+# pattern and the "not inside a run" condition in the second.
 
 # Email: keep the first local char + domain so logs stay debuggable (a***@host).
-_EMAIL_RE = re.compile(r'([A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]*@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})')
+_LONGEST_LOCAL_PART = 64  # RFC 5321
+_EMAIL_RE = re.compile(r'([A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]{0,' + str(_LONGEST_LOCAL_PART - 1)
+                       + r'}@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})')
 # JWT-ish: three base64url segments separated by dots.
-_JWT_RE = re.compile(r'\b[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b')
+_JWT_RE = re.compile(r'(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b')
 # Long hex blobs (session/reset/API tokens, hashes): 32+ hex chars.
 _HEX_TOKEN_RE = re.compile(r'\b[0-9a-fA-F]{32,}\b')
 # IPv4: keep the first two octets for coarse geo/debug, mask the host part.
@@ -71,13 +78,13 @@ class RedactionFilter(logging.Filter):
             message = record.getMessage()
         except Exception:
             return True  # never drop a log line because redaction failed
-        redacted = redact(message)
+        redacted = redact(bounded_log_text(message))
         if redacted != message:
             record.msg = redacted
             record.args = ()
         # Redact PII that may appear in an attached exception/stack message.
         if record.exc_text:
-            record.exc_text = redact(record.exc_text)
+            record.exc_text = redact(bounded_log_text(record.exc_text))
         return True
 
 
@@ -129,9 +136,11 @@ def configure_logging(app):
                 handler.addFilter(redaction)
                 handler._gc_redaction_applied = True
 
-    # Flask's app logger (current_app.logger / app.logger call sites)…
-    _apply(app.logger)
-    # …and the root logger that module-level loggers propagate to.
+    # Audit L-9: only the root logger writes. The app logger and the module loggers below it
+    # propagate to it, so the handler Flask gives the app logger in a fresh process wrote every
+    # line a second time.
+    app.logger.removeHandler(default_handler)
+    app.logger.setLevel(level)
     _apply(logging.getLogger())
 
     if not app.extensions.get('capability_safe_logging'):

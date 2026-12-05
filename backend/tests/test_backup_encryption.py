@@ -6,7 +6,9 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
+import sys
 import tarfile
 import zipfile
 
@@ -288,6 +290,9 @@ def test_shell_encryption_policy_retries_recovery_and_bad_key(tmp_path, crypto):
     repo = Path(__file__).resolve().parents[2]
     binary = tmp_path / 'bin'; binary.mkdir()
     dump = binary / 'pg_dump'; dump.write_text('#!/bin/sh\nprintf "SELECT 1;"\n'); dump.chmod(0o700)
+    # In the image python3 is the application's interpreter; here it is this suite's (audit L-18).
+    python = binary / 'python3'; python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+    python.chmod(0o700)
     key = tmp_path / 'key'; key.write_text(PASSPHRASE + '\n'); key.chmod(0o600)
     root = tmp_path / 'archives'
     env = {**os.environ, 'PATH': str(binary) + ':' + os.environ['PATH'], 'BACKUP_ROOT': str(root),

@@ -5,6 +5,8 @@ GearCargo - Push Notifications Routes
 import base64
 import re
 from datetime import datetime, timedelta, timezone
+from functools import partial
+from types import SimpleNamespace
 from flask import Blueprint, request, jsonify, current_app
 from pywebpush import webpush, WebPushException
 import json
@@ -14,8 +16,14 @@ from app.utils.timeutils import isoformat_utc
 from app import db
 from app.models import PushSubscription, NotificationLog
 from app.routes.auth import token_required
+from app.routes.backup import (_is_allowed_webdav_url as _is_public_https_url,
+                               _safe_webdav_request as _public_https_request)
 
 push_bp = Blueprint('push', __name__)
+
+# M-7: pywebpush posts through this instead of `requests` — the WebDAV client's guard, which reaches public HTTPS
+# hosts only, connects to the address it checked and never follows a redirect.
+_PUBLIC_HTTPS_ONLY = SimpleNamespace(post=partial(_public_https_request, 'POST'))
 
 # R4-13: how long a push record may sit unused before another account may claim
 # its endpoint. A browser has ONE endpoint per profile, so the endpoint
@@ -149,6 +157,8 @@ def subscribe(current_user):
     
     if not endpoint or not keys.get('p256dh') or not keys.get('auth'):
         return jsonify({'error': 'Invalid subscription data'}), 400
+    if not _is_public_https_url(endpoint):
+        return jsonify({'error': 'Push endpoint must be a public HTTPS address'}), 400
     
     # Check if subscription already exists
     existing = PushSubscription.query.filter_by(endpoint=endpoint).first()
@@ -388,6 +398,7 @@ def test_notification(current_user):
                     'sub': vapid_subject
                 },
                 timeout=10,
+                requests_session=_PUBLIC_HTTPS_ONLY,
             )
             sub.mark_used()
             sent += 1
@@ -467,6 +478,7 @@ def send_push_to_user(user_id, title, body, data=None, tag=None):
                     'sub': vapid_subject
                 },
                 timeout=10,
+                requests_session=_PUBLIC_HTTPS_ONLY,
             )
             sub.mark_used()
             sent += 1

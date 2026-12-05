@@ -54,7 +54,7 @@ jobs:
       RATELIMIT_ENABLED: 'false'
       FLASK_APP: app:create_app
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Configure CI data paths
         # `runner.temp` isn't available in job-level env:, so resolve the
@@ -73,11 +73,12 @@ jobs:
             echo "BACKUP_FOLDER=$RUNNER_TEMP/gc-volumes/backups"
           } >> "$GITHUB_ENV"
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.12'
           cache: 'pip'
           cache-dependency-path: |
+            backend/requirements-pip.txt
             backend/requirements.txt
             backend/requirements-dev.txt
 
@@ -98,9 +99,12 @@ jobs:
           tesseract --version
 
       - name: Install dependencies
+        # requirements.txt is the hashed lock the image installs, so CI tests the versions that ship.
+        # The test tools are not in it; hash checking covers every requirement of one pip call.
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-dev.txt
+          python -m pip install --require-hashes -r requirements-pip.txt
+          pip install --require-hashes -r requirements.txt
+          pip install -r requirements-dev.txt
 
       - name: Generate ephemeral CI secrets
         # Distinct, single-run secrets for the throwaway CI database — never
@@ -157,9 +161,9 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22'
           cache: 'npm'

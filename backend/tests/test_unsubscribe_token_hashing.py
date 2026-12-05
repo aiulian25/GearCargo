@@ -52,7 +52,7 @@ def test_the_raw_token_from_the_email_unsubscribes(app, client, subscriber):
         raw = db.session.get(User, subscriber).generate_unsubscribe_token()
         db.session.commit()
 
-    response = client.get(f'/api/auth/unsubscribe?token={raw}')
+    response = client.post(f'/api/auth/unsubscribe?token={raw}')
 
     assert response.status_code == 200
     with app.app_context():
@@ -68,7 +68,7 @@ def test_the_stored_hash_is_not_accepted_as_a_token(app, client, subscriber):
         db.session.commit()
     stored = _stored_token(app, subscriber)
 
-    response = client.get(f'/api/auth/unsubscribe?token={stored}')
+    response = client.post(f'/api/auth/unsubscribe?token={stored}')
 
     assert response.status_code == 404
     with app.app_context():
@@ -97,7 +97,7 @@ def test_an_existing_plaintext_row_still_works_and_is_upgraded(app, client, subs
         user.unsubscribe_token = legacy_raw          # how rows look before this change
         db.session.commit()
 
-    response = client.get(f'/api/auth/unsubscribe?token={legacy_raw}')
+    response = client.post(f'/api/auth/unsubscribe?token={legacy_raw}')
 
     assert response.status_code == 200
     with app.app_context():
@@ -114,7 +114,7 @@ def test_an_unknown_token_is_rejected(app, client, subscriber):
         db.session.get(User, subscriber).generate_unsubscribe_token()
         db.session.commit()
 
-    response = client.get('/api/auth/unsubscribe?token=not-a-real-token')
+    response = client.post('/api/auth/unsubscribe?token=not-a-real-token')
 
     assert response.status_code == 404
     with app.app_context():
@@ -137,7 +137,7 @@ def test_one_users_token_never_unsubscribes_another(app, client, subscriber):
         db.session.get(User, subscriber).generate_unsubscribe_token()
         db.session.commit()
 
-    client.get(f'/api/auth/unsubscribe?token={other_raw}')
+    client.post(f'/api/auth/unsubscribe?token={other_raw}')
 
     with app.app_context():
         assert db.session.get(User, other_id).notifications_enabled is False

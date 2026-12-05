@@ -32,6 +32,8 @@ def test_web_factory_starts_no_scheduled_work(app, monkeypatch):
         SECRET_KEY = 'scheduler-fixture-0123456789abcdef0123456789'
         JWT_SECRET_KEY = SECRET_KEY
         WTF_CSRF_SECRET_KEY = SECRET_KEY
+        # Its own, like the keys above, instead of whatever the environment holds (audit L-18).
+        ENCRYPTION_KEY = 'scheduler-fixture-encryption-0123456789abcdef'
         SESSION_TYPE = 'filesystem'
         VOLUMES_PATH = app.config['VOLUMES_PATH']
         BACKUP_FOLDER = app.config['BACKUP_FOLDER']

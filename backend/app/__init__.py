@@ -4,7 +4,7 @@ Vehicle Management PWA Backend
 """
 
 import os
-from flask import Flask, send_from_directory, jsonify, request
+from flask import Flask, Request, current_app, send_from_directory, jsonify, request
 from flask_sqlalchemy import SQLAlchemy
 from flask_migrate import Migrate
 from flask_login import LoginManager
@@ -80,6 +80,72 @@ def _with_psycopg2_driver(database_url: str) -> str:
     return POSTGRES_PSYCOPG2_URL_PREFIX + database_url[len(POSTGRES_URL_PREFIX):]
 
 
+MEGABYTE = 1024 * 1024
+# S11: what one file may weigh on the routes that take a picture or document. Keep these in
+# sync with the MAX_FILE_SIZE constants in the respective views.
+FILE_UPLOAD_LIMITS = {
+    'attachments.upload_attachment': 10 * MEGABYTE,
+    'vehicles.upload_vehicle_photo': 10 * MEGABYTE,
+    'auth.upload_avatar':             2 * MEGABYTE,
+}
+# Room for the multipart envelope (boundaries, headers, other fields) around such a file.
+MULTIPART_OVERHEAD = 1 * MEGABYTE
+# The routes that restore, import or store a backup file: they take MAX_UPLOAD_SIZE_MB.
+BACKUP_UPLOAD_ENDPOINTS = frozenset({
+    'backup.import_data', 'backup.import_csv', 'backup.import_lubelog',
+    'backup.upload_backup', 'backup.import_system_backup',
+})
+
+
+class BodyLimitedRequest(Request):
+    """A request may send only what its route takes (audit M-12): a backup file, one picture or
+    document, or MAX_CONTENT_LENGTH.
+
+    Werkzeug applies the limit when the body is first read, with or without a Content-Length,
+    whichever hook or view reads it.
+    """
+
+    @property
+    def max_content_length(self):
+        if self.endpoint in BACKUP_UPLOAD_ENDPOINTS:
+            return current_app.config['MAX_UPLOAD_SIZE']
+        if self.endpoint in FILE_UPLOAD_LIMITS:
+            return FILE_UPLOAD_LIMITS[self.endpoint] + MULTIPART_OVERHEAD
+        return current_app.config['MAX_CONTENT_LENGTH']
+
+
+def _request_too_large():
+    return jsonify({'error': f'Request too large. The limit here is {request.max_content_length // MEGABYTE} MB.'}), 413
+
+
+NUL_CHARACTER = '\x00'
+CSP_REPORT_ENDPOINT = 'csp_report'
+
+
+def _contains_nul(parsed_json):
+    """Whether a string anywhere in the parsed JSON, keys included, holds a NUL character."""
+    pending = [parsed_json]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            if NUL_CHARACTER in item:
+                return True
+        elif isinstance(item, dict):
+            pending.extend(item)
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return False
+
+
+def _request_texts():
+    yield request.path
+    for parameters in (request.args, request.form):
+        for key, value in parameters.items(multi=True):
+            yield key
+            yield value
+
+
 def create_app(config_class=None, *, process_role=None):
     """Application factory pattern."""
     global redis_client
@@ -90,6 +156,7 @@ def create_app(config_class=None, *, process_role=None):
     app = Flask(__name__, 
                 static_folder=static_path, 
                 static_url_path='')
+    app.request_class = BodyLimitedRequest
     
     # Load configuration
     app.config.from_object(config_class or 'app.config.Config')
@@ -394,43 +461,44 @@ def create_app(config_class=None, *, process_role=None):
     init_deletion_cleanup(app)
 
     # ------------------------------------------------------------------
-    # S11: Per-route upload-size ceilings (early rejection).
+    # S11 / audit M-12: refuse a body larger than its route takes before anything reads it.
     #
-    # MAX_CONTENT_LENGTH is kept high (default 200 MB) ONLY so that backup
-    # restore (/api/backup/import — a full ZIP that can legitimately contain many
-    # attachments) works. Without a per-route limit, an attacker could stream up
-    # to that ceiling at the small-upload endpoints (avatar/photo/attachment),
-    # which only accept 2–10 MB, before the in-view size check rejects it — the
-    # body is buffered first. This before_request rejects oversized uploads using
-    # the Content-Length header BEFORE the body is consumed, shrinking that DoS
-    # surface to what each route actually accepts. Keep these in sync with the
-    # MAX_FILE_SIZE constants in the respective views.
+    # BodyLimitedRequest refuses such a body when it is read, also one sent without a
+    # Content-Length. This before_request answers from the Content-Length header, sooner
+    # and the same way on every route: a view that catches every error around
+    # request.get_json() would otherwise turn the refusal into a 400. The picture and
+    # document routes keep the message their screens show; the exact byte limit is
+    # still enforced in-view against the decoded file.
     # ------------------------------------------------------------------
-    _MB = 1024 * 1024
-    # endpoint name -> max FILE bytes the route accepts
-    _UPLOAD_LIMITS = {
-        'attachments.upload_attachment': 10 * _MB,
-        'vehicles.upload_vehicle_photo': 10 * _MB,
-        'auth.upload_avatar':             2 * _MB,
-    }
-    # Allowance above the file limit for multipart/form-data envelope overhead
-    # (boundaries, headers, other form fields) so a legitimately-sized file is
-    # never rejected by this early check; the exact byte limit is still enforced
-    # in-view against the decoded file.
-    _UPLOAD_OVERHEAD = 1 * _MB
-
     @app.before_request
-    def _enforce_per_route_upload_limit():
-        limit = _UPLOAD_LIMITS.get(request.endpoint)
-        if limit is None:
-            return  # not a size-restricted upload endpoint
+    def _refuse_oversized_body():
         content_length = request.content_length
-        if content_length is not None and content_length > limit + _UPLOAD_OVERHEAD:
-            return jsonify({
-                'error': f'File too large. Maximum size is {limit // _MB} MB.',
-            }), 413
-        # If Content-Length is absent (e.g. chunked), the global MAX_CONTENT_LENGTH
-        # and the in-view size check still bound the request.
+        if content_length is None or content_length <= request.max_content_length:
+            return None
+        file_limit = FILE_UPLOAD_LIMITS.get(request.endpoint)
+        if file_limit is None:
+            return _request_too_large()
+        return jsonify({
+            'error': f'File too large. Maximum size is {file_limit // MEGABYTE} MB.',
+        }), 413
+
+    # Audit L-6: PostgreSQL cannot store a NUL character in text, so a request carrying one
+    # failed in the database with a 500. Refused here the same way on every route: in the
+    # path, the query, a form field or any string of a JSON body. A JSON body nested beyond
+    # what the parser takes is refused too, rather than escaping as a 500.
+    @app.before_request
+    def _refuse_nul_characters():
+        if request.endpoint == CSP_REPORT_ENDPOINT:
+            return None  # reads its own bounded body (C-1) and stores nothing
+        try:
+            body = request.get_json(silent=True)
+        except RecursionError:
+            return jsonify({'error': 'The JSON body is nested too deeply.',
+                            'message_key': 'validation.invalidValue'}), 400
+        if _contains_nul(body) or any(NUL_CHARACTER in text for text in _request_texts()):
+            return jsonify({'error': 'Text must not contain NUL characters.',
+                            'message_key': 'validation.invalidText'}), 400
+        return None
 
     # I11: Apply a tight per-IP rate limit specifically to registration.
     # The global default (200/day) is too permissive — an attacker could create
@@ -473,17 +541,6 @@ def create_app(config_class=None, *, process_role=None):
     # cooldown in request_password_reset covers the distributed case.
     _rate_limit('auth.request_password_reset',
         '5 per hour',
-        error_message='Too many requests. Please try again later.')
-
-    # S16: Apply a dedicated per-IP rate limit to the security-question lookup
-    # endpoint. The global default (100/hour) is far too permissive — an attacker
-    # can enumerate thousands of email addresses to discover which accounts have
-    # security questions configured, a prerequisite for the password-recovery
-    # attack chain. 20 requests/hour is more than enough for any legitimate user
-    # (a single recovery flow needs 1-2 requests) while making bulk enumeration
-    # impractical. Applied after blueprint registration so the view function exists.
-    _rate_limit('auth.get_recovery_questions',
-        '20 per hour',
         error_message='Too many requests. Please try again later.')
 
     # S23: Apply a dedicated per-IP rate limit to the public password-check
@@ -770,7 +827,6 @@ def create_app(config_class=None, *, process_role=None):
         return response
 
     @app.route('/api/csp-report', methods=['POST'])
-    @limiter.limit('20 per minute')
     def csp_report():
         """S27: Receive Content-Security-Policy violation reports from browsers.
 
@@ -780,43 +836,42 @@ def create_app(config_class=None, *, process_role=None):
           - Accepts the report without authentication (browsers send it directly,
             not through user JS code — no auth cookie is available at this point).
           - Rate-limits to 20/min per IP to prevent DoS flooding.
+          - Reads a bounded body and logs bounded fields: the sender chooses
+            every byte, and each logged byte costs redaction time.
           - Logs violations at WARNING level with structured fields so operators
             can distinguish XSS attempts from browser-extension noise.
-          - Returns 204 No Content (the browser ignores the response body).
+          - Returns 204 No Content (the browser ignores the response body),
+            413 for an oversized body, 400 for a body that is not a report.
         """
-        # Browsers send Content-Type: application/csp-report with a JSON body.
-        # request.get_json() rejects non-application/json content-types by default,
-        # so we read raw bytes and parse manually with force=True.
-        try:
-            data = request.get_json(force=True, silent=True) or {}
-        except Exception:
-            data = {}
+        from app.services.csp_report import parse_violation_report, read_report_body
 
-        report = data.get('csp-report', data)  # Chrome wraps under 'csp-report' key
-
-        blocked_uri        = report.get('blocked-uri', 'unknown')
-        violated_directive = report.get('violated-directive', 'unknown')
-        document_uri       = report.get('document-uri', 'unknown')
-        source_file        = report.get('source-file', '')
-        line_number        = report.get('line-number', '')
-        column_number      = report.get('column-number', '')
-        effective_directive = report.get('effective-directive', violated_directive)
-
+        # Browsers send Content-Type: application/csp-report, which
+        # request.get_json() refuses, so the raw bytes are parsed.
+        body = read_report_body(request.content_length, request.stream)
+        if body is None:
+            return '', 413
+        report = parse_violation_report(body)
+        if report is None:
+            return '', 400
         # Suppress noisy browser-extension injections (chrome-extension:, moz-extension:, etc.)
         # These are false positives that obscure real violation signals.
-        if blocked_uri.startswith(('chrome-extension:', 'moz-extension:', 'safari-extension:', 'ms-browser-extension:')):
+        if report.from_browser_extension:
             return '', 204
 
         app.logger.warning(
             '[CSP] Violation reported | '
-            f'blocked-uri={blocked_uri!r} | '
-            f'directive={effective_directive!r} | '
-            f'document={document_uri!r} | '
-            f'source={source_file!r}:{line_number}:{column_number} | '
+            f'blocked-uri={report.blocked_uri!r} | '
+            f'directive={report.directive!r} | '
+            f'document={report.document_uri!r} | '
+            f'source={report.source_file!r}:{report.line_number}:{report.column_number} | '
             f'ip={request.remote_addr}'
         )
 
         return '', 204
+
+    # Through _rate_limit like the other limited routes: a decorator applied while the limiter is off
+    # keeps a weak reference to the last app built and fails once that app is gone (audit L-18).
+    _rate_limit(CSP_REPORT_ENDPOINT, '20 per minute')
 
     @app.route('/logo.png')
     @limiter.exempt
@@ -854,6 +909,17 @@ def create_app(config_class=None, *, process_role=None):
     @app.errorhandler(429)
     def ratelimit_handler(e):
         return jsonify({'error': 'Rate limit exceeded', 'message': str(e.description)}), 429
+
+    @app.errorhandler(413)
+    def request_too_large(e):
+        return _request_too_large()
+
+    from app.services.account_storage import LIMIT_REACHED_CODE, StorageLimitReached
+
+    # 413, not 403: the offline queue reads 403 as "sign in again" and lists 413 as a refused upload.
+    @app.errorhandler(StorageLimitReached)
+    def storage_limit_reached(exc):
+        return jsonify({'error': str(exc), 'code': LIMIT_REACHED_CODE, 'used': exc.used, 'limit': exc.limit}), 413
     
     # Recover before schedulers, startup jobs or administrator initialization
     # can write. A failure keeps the journal and request maintenance gate closed.
@@ -907,8 +973,11 @@ def init_default_admin(app):
     
     try:
         from app.models import User
-        
-        # Only create if no users exist
+        from app.services.administrators import lock_administrators
+
+        # Only create if no users exist, decided under the lock registration takes too. The app
+        # context ends the transaction, and with it the lock, on the early returns below.
+        lock_administrators()
         if User.query.count() > 0:
             return
         

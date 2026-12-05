@@ -8,10 +8,13 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 from dateutil.relativedelta import relativedelta
+from sqlalchemy import case, func, or_, select, type_coerce
 from sqlalchemy.orm import selectin_polymorphic
 
+from app import db
 from app.models import (Entry, FuelEntry, ServiceEntry, RepairEntry, TaxEntry,
                         ParkingEntry, ConsumableEntry, InsurancePolicy)
+from app.utils.entryparse import EARLIEST_DATE
 from app.utils.timeutils import utc_today
 
 CATEGORIES = ('fuel', 'service', 'repair', 'tax', 'parking', 'consumable', 'insurance')
@@ -60,9 +63,12 @@ def scheduled_dates(policy, start, end):
     Stored coverage end is inclusive, including a cancellation's stored end date.
     Status is never evidence of payment; no implicit renewal is projected.
     Legacy blank/unknown frequencies follow the existing annual fallback.
+    No instalment before EARLIEST_DATE is counted (audit L-3): a policy stored with
+    an implausible start would otherwise walk every month since year 1.
     """
     if not policy.start_date or not policy.end_date:
         return
+    start = max(start, EARLIEST_DATE)
     first, last = policy.start_date, min(policy.end_date, end)
     if first > last:
         return
@@ -95,52 +101,113 @@ def load_expenses(vehicle_ids, start=None, end=None):
         Entry.type.in_(CATEGORIES[:-1])).order_by(Entry.date, Entry.id).all()
     rows = [Expense(e.date, e.type, money(e.total_price if isinstance(e, FuelEntry)
         and e.total_price is not None else e.amount), e.currency, e) for e in entries]
+    rows.extend(_insurance_rows(vehicle_ids, start, end))
+    return sorted(rows, key=lambda row: (row.date, row.category, row.source.id))
+
+
+def _insurance_rows(vehicle_ids, start, end):
     policies = InsurancePolicy.query.filter(InsurancePolicy.vehicle_id.in_(vehicle_ids),
         InsurancePolicy.start_date <= end, InsurancePolicy.end_date >= start).all()
-    for policy in policies:
-        rows.extend(Expense(d, 'insurance', money(policy.premium), policy.currency, policy)
-                    for d in scheduled_dates(policy, start, end))
-    return sorted(rows, key=lambda row: (row.date, row.category, row.source.id))
+    return [Expense(d, 'insurance', money(policy.premium), policy.currency, policy)
+            for policy in policies for d in scheduled_dates(policy, start, end)]
+
+
+class _Sums:
+    """The totals aggregate() reports, fed one expense row, or one group of same-currency rows, at a time."""
+
+    def __init__(self, currency):
+        self.currency = currency
+        self.totals = {key: Decimal(0) for key in CATEGORIES}
+        self.counts = {key: 0 for key in CATEGORIES}
+        self.missing = {}
+        self.monthly = {}
+        self.fx_applied = False
+
+    def add(self, month, category, amount, source_currency, value, rows=1, nonzero_rows=None):
+        """`value` is `amount` in the display currency, or None when it cannot be converted."""
+        nonzero = bool(amount) if nonzero_rows is None else nonzero_rows > 0
+        self.counts[category] += rows
+        bucket = self.monthly.setdefault(month, {key: Decimal(0) for key in CATEGORIES})
+        self.fx_applied |= nonzero and source_currency != self.currency
+        if value is None:
+            ccy = source_currency or 'UNKNOWN'
+            self.missing[ccy] = self.missing.get(ccy, Decimal(0)) + amount
+            return
+        self.totals[category] += value
+        bucket[category] += value
+
+    def result(self, start, end):
+        totals, counts, currency = dict(self.totals), dict(self.counts), self.currency
+        recorded = sum(v for k, v in totals.items() if k != 'insurance')
+        totals['grand_total'] = sum(totals.values())
+        counts['total'] = sum(counts.values())
+        return {
+            'basis': BASIS, 'basis_label': BASIS_LABEL,
+            'start_date': start.isoformat() if start != date.min else None,
+            'end_date': end.isoformat(), 'as_of': utc_today().isoformat(),
+            'display_currency': currency, 'currency': currency,
+            'converted': not self.missing, 'fx_applied': self.fx_applied,
+            'unconverted': {k: float(v) for k, v in self.missing.items()},
+            'totals': {k: float(v) for k, v in totals.items()}, 'entry_counts': counts,
+            'recorded_total': float(recorded), 'insurance_estimate': float(totals['insurance']),
+            'monthly': [{'month': key, 'total': float(sum(values.values())),
+                         'breakdown': {k: float(v) for k, v in values.items()}}
+                        for key, values in sorted(self.monthly.items())],
+        }
 
 
 def aggregate(rows, currency, rates, start=None, end=None):
     start = as_date(start) or date.min
     end = min(as_date(end) or utc_today(), utc_today())
-    totals = {key: Decimal(0) for key in CATEGORIES}
-    counts = {key: 0 for key in CATEGORIES}
-    missing = {}
-    monthly = {}
-    fx_applied = False
+    sums = _Sums(currency)
     for row in rows:
-        if not start <= row.date <= end:
-            continue
-        counts[row.category] += 1
-        value = convert(row.amount, row.currency, currency, rates)
-        key = row.date.strftime('%Y-%m')
-        bucket = monthly.setdefault(key, {c: Decimal(0) for c in CATEGORIES})
-        fx_applied |= bool(row.amount and row.currency != currency)
-        if value is None:
-            ccy = row.currency or 'UNKNOWN'
-            missing[ccy] = missing.get(ccy, Decimal(0)) + row.amount
-            continue
-        totals[row.category] += value
-        bucket[row.category] += value
-    recorded = sum(v for k, v in totals.items() if k != 'insurance')
-    totals['grand_total'] = sum(totals.values())
-    counts['total'] = sum(counts.values())
-    return {
-        'basis': BASIS, 'basis_label': BASIS_LABEL,
-        'start_date': start.isoformat() if start != date.min else None,
-        'end_date': end.isoformat(), 'as_of': utc_today().isoformat(),
-        'display_currency': currency, 'currency': currency,
-        'converted': not missing, 'fx_applied': fx_applied,
-        'unconverted': {k: float(v) for k, v in missing.items()},
-        'totals': {k: float(v) for k, v in totals.items()}, 'entry_counts': counts,
-        'recorded_total': float(recorded), 'insurance_estimate': float(totals['insurance']),
-        'monthly': [{'month': key, 'total': float(sum(values.values())),
-                     'breakdown': {k: float(v) for k, v in values.items()}}
-                    for key, values in sorted(monthly.items())],
-    }
+        if start <= row.date <= end:
+            sums.add(row.date.strftime('%Y-%m'), row.category, row.amount, row.currency,
+                     convert(row.amount, row.currency, currency, rates))
+    return sums.result(start, end)
+
+
+def summarize_expenses(vehicle_ids, currency, rates, start=None, end=None):
+    """What aggregate(load_expenses(vehicle_ids, start, end), currency, rates, start, end) returns, without
+    loading every entry (audit M-10).
+
+    Entries already in the display currency are summed in SQL by category and month: they are stored to the
+    cent, so the sum equals the sum of the rounded rows. Entries in another currency, or in none, keep the
+    per-row conversion and rounding of aggregate(), and so do the scheduled insurance premiums.
+    """
+    start = as_date(start) or date.min
+    end = min(as_date(end) or utc_today(), utc_today())
+    sums = _Sums(currency)
+    if not vehicle_ids or start > end:
+        return sums.result(start, end)
+    entries, fuel = Entry.__table__, FuelEntry.__table__
+    amount = type_coerce(case((entries.c.type == 'fuel', func.coalesce(fuel.c.total_price, entries.c.amount)),
+                              else_=entries.c.amount), entries.c.amount.type)
+    joined = entries.outerjoin(fuel, fuel.c.id == entries.c.id)
+    in_period = (entries.c.vehicle_id.in_(vehicle_ids), entries.c.date >= start, entries.c.date <= end,
+                 entries.c.type.in_(CATEGORIES[:-1]))
+    in_display_currency = func.upper(entries.c.currency) == currency.upper()
+    year, month = func.extract('year', entries.c.date), func.extract('month', entries.c.date)
+    groups = db.session.execute(
+        select(entries.c.type, year, month, entries.c.currency, func.sum(amount), func.count(),
+               func.sum(case((amount != 0, 1), else_=0)))
+        .select_from(joined).where(*in_period, in_display_currency)
+        .group_by(entries.c.type, year, month, entries.c.currency))
+    for category, entry_year, entry_month, entry_currency, total, rows, nonzero_rows in groups:
+        total = money(total)
+        sums.add(f'{int(entry_year):04d}-{int(entry_month):02d}', category, total, entry_currency, total,
+                 rows, nonzero_rows)
+    others = db.session.execute(
+        select(entries.c.type, entries.c.date, amount, entries.c.currency)
+        .select_from(joined).where(*in_period, or_(entries.c.currency.is_(None), ~in_display_currency)))
+    for category, day, value, entry_currency in others:
+        value = money(value)
+        sums.add(day.strftime('%Y-%m'), category, value, entry_currency,
+                 convert(value, entry_currency, currency, rates))
+    for row in _insurance_rows(vehicle_ids, start, end):
+        sums.add(row.date.strftime('%Y-%m'), row.category, row.amount, row.currency,
+                 convert(row.amount, row.currency, currency, rates))
+    return sums.result(start, end)
 
 
 def annualized_total(policies, currency, rates, today=None):

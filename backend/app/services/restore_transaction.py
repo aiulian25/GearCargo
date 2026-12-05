@@ -15,6 +15,7 @@ from pathlib import Path
 import shutil
 import signal
 import threading
+import time
 import uuid
 
 from flask import current_app, g, jsonify, request
@@ -24,6 +25,12 @@ from app import db
 
 JOURNAL_VERSION = 1
 DB_LOCK = 1768389421
+# A restore or permanent deletion waits this long for running requests and jobs (audit L-13).
+EXCLUSIVE_REQUEST_WAIT_SECONDS = 10
+LEASE_RETRY_SECONDS = 0.1
+RETRY_AFTER_SECONDS = 5
+SERVER_BUSY_CODE = 'SERVER_BUSY'
+SERVER_BUSY_MESSAGE = 'The server is busy right now. Try again in a few seconds.'
 _local = threading.local()
 _open_fds = set()
 _fd_lock = threading.Lock()
@@ -109,12 +116,47 @@ def digest(path):
     return value.hexdigest()
 
 
+def _locked(fd, mode):
+    try:
+        fcntl.flock(fd, mode | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def _waited_for_lease(fd, root, mode, wait):
+    """Retry for up to `wait` seconds. One waiter at a time across workers: exclusive requests
+    wait before authentication, so anonymous ones must not be able to park every worker."""
+    waiter = os.open(root / 'waiter', os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if not _locked(waiter, fcntl.LOCK_EX):
+            return False
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            time.sleep(LEASE_RETRY_SECONDS)
+            if _locked(fd, mode):
+                return True
+        return False
+    finally:
+        os.close(waiter)
+
+
+def _take_lease(fd, root, mode, *, blocking, wait):
+    if blocking:
+        fcntl.flock(fd, mode)
+        return
+    if _locked(fd, mode) or (wait and _waited_for_lease(fd, root, mode, wait)):
+        return
+    raise RestoreLockHeld('Restore maintenance is active. Retry shortly.')
+
+
 @contextmanager
-def activity_guard(*, exclusive=False, pending=False, blocking=False):
+def activity_guard(*, exclusive=False, pending=False, blocking=False, wait=0):
     """Reentrant within a thread; flock coordinates workers and background jobs.
 
     Never upgrade a shared lease: two upgraders can deadlock or lose exclusion.
     Restore HTTP routes acquire their exclusive lease before authentication.
+    A non-blocking caller may wait up to `wait` seconds for the lease.
     """
     root = state_root()
     key = (os.getpid(), str(root))
@@ -130,11 +172,7 @@ def activity_guard(*, exclusive=False, pending=False, blocking=False):
         fd = os.open(root / 'lock', os.O_CREAT | os.O_RDWR, 0o600)
         _open_fds.add(fd)
     try:
-        try:
-            fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) |
-                        (0 if blocking else fcntl.LOCK_NB))
-        except BlockingIOError:
-            raise RestoreLockHeld('Restore maintenance is active. Retry shortly.') from None
+        _take_lease(fd, root, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH, blocking=blocking, wait=wait)
         if not pending and (root / 'active.json').exists():
             raise RestoreBusy('An interrupted restore requires recovery before data can be used.')
         leases[key] = (fd, exclusive)
@@ -479,6 +517,15 @@ def recovery_status():
         return {'maintenance': True, 'phase': 'validating'}
 
 
+def _refusal(exc):
+    """Name restore maintenance only when there is some; otherwise the application is just busy (audit L-13)."""
+    status = recovery_status()
+    retry = {'Retry-After': str(RETRY_AFTER_SECONDS)}
+    if status['maintenance']:
+        return jsonify(error=str(exc), recovery={'state': 'maintenance', **status}), 503, retry
+    return jsonify(error=SERVER_BUSY_MESSAGE, code=SERVER_BUSY_CODE), 503, retry
+
+
 def init_restore_coordination(app):
     """Gate requests before auth writes; install explicit operator recovery."""
     def enter():
@@ -491,11 +538,12 @@ def init_restore_coordination(app):
         exclusive = exclusive or (request.method == 'DELETE' and (
             request.endpoint in {'admin.delete_user', 'auth.delete_account', 'attachments.delete_attachment'} or (request.endpoint == 'vehicles.delete_vehicle'
             and request.args.get('hard', 'false').lower() == 'true')))
-        lease = activity_guard(exclusive=exclusive)
+        # Exclusive requests wait for running work instead of failing on any brief overlap.
+        lease = activity_guard(exclusive=exclusive, wait=EXCLUSIVE_REQUEST_WAIT_SECONDS if exclusive else 0)
         try:
             lease.__enter__()
         except RestoreBusy as exc:
-            return jsonify(error=str(exc), recovery={'state': 'maintenance', **recovery_status()}), 503, {'Retry-After': '5'}
+            return _refusal(exc)
         g._restore_activity_lease = lease
 
     app.before_request_funcs.setdefault(None, []).insert(0, enter)

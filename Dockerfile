@@ -56,6 +56,10 @@ WORKDIR /app
 # TARGETARCH is provided by buildx (amd64 / arm64) for multi-arch builds.
 ARG TARGETARCH
 ARG S6_OVERLAY_VERSION=3.2.0.2
+# SHA-256 of that release's archives (its *.tar.xz.sha256 files): change them with the version.
+ARG S6_OVERLAY_NOARCH_SHA256=6dbcde158a3e78b9bb141d7bcb5ccb421e563523babbe2c64470e76f4fd02dae
+ARG S6_OVERLAY_X86_64_SHA256=59289456ab1761e277bd456a95e737c06b03ede99158beb24f12b165a904f478
+ARG S6_OVERLAY_AARCH64_SHA256=8b22a2eaca4bf0b27a43d36e65c89d2701738f628d1abd0cea5569619f66f785
 
 # IDs of the two service users. The database and cache files on the host volumes belong to
 # these numbers, so they are part of the upgrade contract: every release must keep them.
@@ -108,12 +112,14 @@ RUN set -eux; \
     pg_dropcluster --stop 16 main || true; \
     # --- s6-overlay v3 (noarch + arch-specific) ---
     case "$TARGETARCH" in \
-        amd64) S6_ARCH=x86_64 ;; \
-        arm64) S6_ARCH=aarch64 ;; \
+        amd64) S6_ARCH=x86_64; S6_ARCH_SHA256="$S6_OVERLAY_X86_64_SHA256" ;; \
+        arm64) S6_ARCH=aarch64; S6_ARCH_SHA256="$S6_OVERLAY_AARCH64_SHA256" ;; \
         *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     curl -fsSL "https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-noarch.tar.xz" -o /tmp/s6-noarch.tar.xz; \
     curl -fsSL "https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-${S6_ARCH}.tar.xz" -o /tmp/s6-arch.tar.xz; \
+    echo "$S6_OVERLAY_NOARCH_SHA256  /tmp/s6-noarch.tar.xz" | sha256sum -c -; \
+    echo "$S6_ARCH_SHA256  /tmp/s6-arch.tar.xz" | sha256sum -c -; \
     tar -C / -Jxpf /tmp/s6-noarch.tar.xz; \
     tar -C / -Jxpf /tmp/s6-arch.tar.xz; \
     rm -f /tmp/s6-*.tar.xz; \
@@ -121,16 +127,18 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*
 
 # ------------------------------------------------------------
-# Python dependencies (same requirements as the backend image)
+# Python dependencies: the exact, hashed versions in requirements.txt (generated
+# from requirements.in), the ones CI tested, also in a weekly no-cache rebuild.
 # ------------------------------------------------------------
-COPY backend/requirements.txt .
-# pip is upgraded before it installs anything (the base ships 24.0, which Trivy
-# flags for sdist symlink extraction, CVE-2025-8869 et al), then removed along
-# with wheel/setuptools: nothing in the running container installs packages, and
-# leaving pip behind also leaves its vendored msgpack/pkg_resources — which pip
-# declares in its own SBOM, so the scanner reports them as image findings.
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt && \
+COPY backend/requirements-pip.txt backend/requirements.txt ./
+# pip is upgraded to the hashed version in requirements-pip.txt before it installs
+# anything (the base ships 24.0, which Trivy flags for sdist symlink extraction,
+# CVE-2025-8869 et al), then removed along with wheel/setuptools: nothing in the
+# running container installs packages, and leaving pip behind also leaves its
+# vendored msgpack/pkg_resources — which pip declares in its own SBOM, so the
+# scanner reports them as image findings.
+RUN pip install --no-cache-dir --require-hashes -r requirements-pip.txt && \
+    pip install --no-cache-dir --require-hashes -r requirements.txt && \
     { pip uninstall -y wheel setuptools || true; } && \
     { python -m pip uninstall -y pip || true; } && \
     # R4-29: the toolchain only exists so pip can fall back to building a

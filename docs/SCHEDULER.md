@@ -94,7 +94,9 @@ An external backup upload that has used all eight attempts sends its account one
 push notification, when the schedule's "Notify on failure" is on. The delivery
 job sends it at once. Other exhausted deliveries stay silent and are counted by
 `flask scheduler-status`. The backup mirror announces a day of failures to the
-administrators as a queued push; see [Backup mirror](BACKUP_MIRROR.md).
+administrators as a queued push; see [Backup mirror](BACKUP_MIRROR.md). A daily or
+weekly system backup whose last attempt fails sends every administrator one push
+notification as well.
 
 SMTP, Web Push and external upload services do not offer a common transactional
 acknowledgement protocol. If a process loses its connection or dies after the

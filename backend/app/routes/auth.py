@@ -17,6 +17,7 @@ from functools import wraps
 
 from flask import Blueprint, request, jsonify, current_app, g
 from markupsafe import escape  # M10: HTML-escape user-controlled values in f-string email bodies
+from sqlalchemy import or_, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 import jwt
 
@@ -25,6 +26,9 @@ from app import db, redis_client
 from app.models import User, ActivityLog, BlockedIP, BlockedDevice
 from app.utils.branding import app_mark_path
 from app.utils.security_audit import security_audit
+from app.services.cookie_csrf import LINK_TOKEN_AUTH
+from app.services.administrators import lock_administrators
+from app.services.proxy_trust import TRUSTED_PROXY_KEY
 from app.services.offline_identity import offline_identity, offline_headers_match
 from app.services.session_availability import SessionStoreUnavailable
 from app.services import passkey_service
@@ -226,10 +230,8 @@ def _strip_port(hostname):
 
 
 def _request_host():
-    """Resolve the external host from reverse-proxy aware headers."""
-    forwarded_host = request.headers.get('X-Forwarded-Host')
-    host = _normalize_host(forwarded_host or request.host or request.headers.get('Host', ''))
-    return host
+    """The host the request was sent to. Only a trusted proxy's X-Forwarded-Host sets it (proxy_trust)."""
+    return _normalize_host(request.host)
 
 
 def _config_domain(key):
@@ -1147,6 +1149,46 @@ def _set_totp_secret(user, plaintext_secret: str) -> None:
     user.two_factor_secret = encrypt_field(plaintext_secret)
 
 
+# R4-26: a code of the adjacent 30 s step on either side counts too (a phone clock a little off, or a code read
+# as it rolls over).
+TOTP_ADJACENT_STEPS = 1
+
+
+def _matching_totp_step(secret, code):
+    """The 30 s step whose code `code` is, newest first within the accepted window, or None."""
+    totp = pyotp.TOTP(secret)
+    current_step = totp.timecode(datetime.now(timezone.utc))
+    for step in range(current_step + TOTP_ADJACENT_STEPS, current_step - TOTP_ADJACENT_STEPS - 1, -1):
+        if pyotp.utils.strings_equal(str(code), totp.generate_otp(step)):
+            return step
+    return None
+
+
+def _spend_totp_step(user, step):
+    """Record `step` as the user's last accepted one unless it is not newer; True when this request spent it.
+
+    One conditional UPDATE, committed at once: of two requests bringing the same code, the second finds the step
+    recorded (on PostgreSQL it first waits for the other's row lock), so a code never works twice.
+    """
+    newer_than_last = or_(User.two_factor_last_step.is_(None), User.two_factor_last_step < step)
+    spent = db.session.execute(
+        update(User).where(User.id == user.id, newer_than_last).values(two_factor_last_step=step)
+        .execution_options(synchronize_session=False))
+    db.session.commit()
+    return spent.rowcount == 1
+
+
+def _accept_totp_code(user, code, secret=None):
+    """M-4: True when `code` is the user's one-time code and no code of its step or a later one was accepted.
+
+    `secret` defaults to the user's stored one; 2FA setup passes the secret it staged.
+    """
+    step = _matching_totp_step(secret or _get_totp_secret(user), code)
+    if step is None:
+        return False
+    return _spend_totp_step(user, step)
+
+
 # ============================================================
 # EMAIL OTP SECRET ENCRYPTION HELPERS (S15 — email 2FA seed moved out of plaintext)
 # ============================================================
@@ -1208,6 +1250,21 @@ def _decode_access_token(token):
     return payload
 
 
+PASSWORD_CHANGE_REQUIRED_CODE = 'PASSWORD_CHANGE_REQUIRED'
+# Audit L-5: all an account with a temporary password may do until it sets its own.
+PASSWORD_CHANGE_ENDPOINTS = frozenset({
+    'auth.change_password', 'auth.validate_password',
+    'auth.get_current_user', 'auth.get_offline_identity',  # the profile; signing in reads both
+    'auth.logout',
+})
+
+
+def _refuse_until_password_changed(user):
+    if not user.must_change_password or request.endpoint in PASSWORD_CHANGE_ENDPOINTS:
+        return None
+    return jsonify({'error': 'Change your temporary password first.', 'code': PASSWORD_CHANGE_REQUIRED_CODE}), 403
+
+
 def token_required(f):
     """Decorator to require a valid JWT access token.
 
@@ -1259,6 +1316,9 @@ def token_required(f):
                 return domain_policy_error
             g.offline_identity = offline_identity(current_user, data)
             g.current_session_jti = token_jti
+            refusal = _refuse_until_password_changed(current_user)
+            if refusal:
+                return refusal
             if request.method in {'POST', 'PUT', 'PATCH', 'DELETE'} and not offline_headers_match(request.headers, g.offline_identity):
                 return jsonify({'error': 'This offline change belongs to another sign-in session.',
                                 'code': 'OFFLINE_IDENTITY_MISMATCH'}), 409
@@ -1346,6 +1406,9 @@ def token_required_query_param(f):
             domain_policy_error = _enforce_login_domain_policy(current_user)
             if domain_policy_error:
                 return domain_policy_error
+            refusal = _refuse_until_password_changed(current_user)
+            if refusal:
+                return refusal
                 
         except SQLAlchemyError as exc:
             _session_unavailable('user lookup', exc)
@@ -1438,6 +1501,21 @@ def generate_tokens(user, invalidate_existing=True, absolute_expires_at=None, of
     return access_token, refresh_token
 
 
+def _public_signup_closed():
+    return jsonify({'error': 'Public signup is disabled. Ask an admin to create your account.'}), 403
+
+
+UNVERIFIED_ADMIN_DOMAIN_WARNING = (
+    'Initial registration refused: ADMIN_DOMAIN is set, but the request did not come through a proxy named in '
+    'TRUSTED_PROXIES or TRUSTED_PROXY_COUNT, so its host is whatever the client sent. Register through that '
+    'reverse proxy, or create the administrator with ADMIN_EMAIL and ADMIN_PASSWORD.'
+)
+
+
+def _registration_off_admin_domain():
+    return jsonify({'error': 'Initial registration is only allowed on the admin domain'}), 403
+
+
 @auth_bp.route('/register', methods=['POST'])
 def register():
     """Register a new user."""
@@ -1455,11 +1533,16 @@ def register():
     
     # Public signup is closed once an admin exists.
     if User.query.filter_by(is_admin=True).first():
-        return jsonify({'error': 'Public signup is disabled. Ask an admin to create your account.'}), 403
+        return _public_signup_closed()
 
-    # Initial bootstrap signup can only happen from admin domain when configured.
-    if _config_domain('ADMIN_DOMAIN') and not _is_request_on_domain('ADMIN_DOMAIN'):
-        return jsonify({'error': 'Initial registration is only allowed on the admin domain'}), 403
+    # Initial bootstrap signup can only happen from admin domain when configured. Only a trusted proxy can
+    # vouch for the host: a client that reaches the app port directly chooses its own Host header.
+    admin_domain_configured = bool(_config_domain('ADMIN_DOMAIN'))
+    if admin_domain_configured and not request.environ.get(TRUSTED_PROXY_KEY):
+        current_app.logger.warning(UNVERIFIED_ADMIN_DOMAIN_WARNING)
+        return _registration_off_admin_domain()
+    if admin_domain_configured and not _is_request_on_domain('ADMIN_DOMAIN'):
+        return _registration_off_admin_domain()
 
     # Explicitly block registration from user domain when configured.
     if _is_request_on_domain('USER_DOMAIN'):
@@ -1519,13 +1602,6 @@ def register():
     if field_error:
         return field_error
 
-    # Check if this is the first user (make them admin)
-    # SECURITY: Only the first user in the system can become admin through self-registration
-    # After first admin exists, new admins can ONLY be created by existing admins
-    is_first_user = User.query.count() == 0
-    
-    # Create user - SECURITY: is_admin is NEVER taken from request data
-    # It's only True for the very first user, or when created by an admin via /admin/users
     user = User(
         email=email,
         username=username,
@@ -1533,9 +1609,18 @@ def register():
         last_name=last_name,
         language=data.get('language', 'en'),
         timezone=data.get('timezone', 'UTC'),
-        is_admin=is_first_user,  # ONLY first user becomes admin - this is NOT from request data
     )
     user.set_password(password)
+
+    # The check at the top runs without a lock, and several first registrations pass it together while
+    # their passwords hash. Decide again under the lock; the commit or rollback below releases it.
+    lock_administrators()
+    if User.query.filter_by(is_admin=True).first():
+        db.session.rollback()
+        return _public_signup_closed()
+    # SECURITY: Only the first user in the system can become admin through self-registration, and
+    # is_admin is NEVER taken from request data. Later admins are created by existing admins only.
+    user.is_admin = User.query.count() == 0
 
     db.session.add(user)
     try:
@@ -1709,7 +1794,7 @@ def login():
     
     # Check if device is blocked  
     try:
-        device_blocked, blocked_device_record = BlockedDevice.is_blocked(user_agent, ip_address)
+        device_blocked, blocked_device_record = BlockedDevice.is_blocked(user_agent)
     except Exception as e:
         current_app.logger.error(f'Database error checking blocked device: {e}')
         db.session.rollback()
@@ -1756,7 +1841,8 @@ def login():
         db.session.rollback()
         return jsonify({'error': 'Database error. Please try again or contact support.'}), 500
     
-    if not user or not user.check_password(password):
+    password_matches = user.check_password(password) if user else User.check_password_of_unknown_account(password)
+    if not password_matches:
         # Record failed attempt and check for lockout (by email)
         is_locked, lockout_time, attempts = record_failed_login(email)
         
@@ -1777,24 +1863,6 @@ def login():
             db.session.rollback()
             ip_now_blocked, _, ip_attempts = False, None, 0
         
-        # Parse device info for device tracking
-        device_info = parse_user_agent(user_agent) if user_agent else None
-        
-        # Record failed attempt for device (auto-blocks after 3 attempts)
-        try:
-            device_now_blocked, _, device_attempts = BlockedDevice.record_failed_attempt(
-                user_agent=user_agent,
-                ip_address=ip_address,
-                email=email,
-                user_id=user.id if user else None,
-                device_info=device_info,
-                max_attempts=3
-            )
-        except Exception as e:
-            current_app.logger.error(f'Failed to record device attempt: {e}')
-            db.session.rollback()
-            device_now_blocked, _, device_attempts = False, None, 0
-        
         # Log failed login attempt
         ActivityLog.log(
             event_type='login_failed',
@@ -1807,26 +1875,17 @@ def login():
                 'email': email, 
                 'attempt_number': attempts,
                 'ip_attempts': ip_attempts,
-                'device_attempts': device_attempts,
-                'ip_blocked': ip_now_blocked,
-                'device_blocked': device_now_blocked
+                'ip_blocked': ip_now_blocked
             }
         )
         security_audit.login_failed(email, 'Invalid credentials', attempts)
         
-        # Check if IP or device just got blocked
+        # Check if IP just got blocked
         if ip_now_blocked:
             return jsonify({
                 'error': 'Too many failed attempts from this IP address. Access has been blocked.',
                 'blocked': True,
                 'block_type': 'ip'
-            }), 403
-        
-        if device_now_blocked:
-            return jsonify({
-                'error': 'Too many failed attempts from this device. Access has been blocked.',
-                'blocked': True,
-                'block_type': 'device'
             }), 403
         
         if is_locked:
@@ -1881,14 +1940,11 @@ def login():
         code_valid = False
         used_backup_code = False
         
-        # Try TOTP code first. R4-26: valid_window=1 accepts the adjacent 30 s
-        # step, so a code read as it rolls over — or a phone clock a few seconds
-        # off — is not rejected. Matches every other TOTP gate in this module;
-        # login was the strictest check guarding the most-used flow, and a
-        # rejection here also counts toward the M7 account lockout.
+        # Try TOTP code first, through the check every TOTP gate shares: the
+        # adjacent 30 s step counts too (R4-26) and each code works once (M-4).
+        # A rejection here also counts toward the M7 account lockout.
         if totp_code:
-            totp = pyotp.TOTP(_get_totp_secret(user))
-            code_valid = totp.verify(totp_code, valid_window=1)
+            code_valid = _accept_totp_code(user, totp_code)
         
         # Try backup code if TOTP failed or wasn't provided
         if not code_valid and backup_code and user.two_factor_backup_codes:
@@ -1942,9 +1998,8 @@ def login():
     # Clear failed login attempts on successful login
     clear_failed_logins(email)
     
-    # Clear IP and device failed attempts (if not blocked)
+    # Clear IP failed attempts (if not blocked)
     BlockedIP.clear_attempts(ip_address)
-    BlockedDevice.clear_attempts(user_agent, ip_address)
     
     # Check for new device / suspicious location only when user has not opted out (S18)
     if user.login_alerts_enabled:
@@ -2258,6 +2313,17 @@ def _refuse_account_deletion(user, error, message_key):
     return jsonify({'error': error, 'message_key': message_key}), 403
 
 
+def _last_active_administrator(user):
+    """Whether no other active administrator would remain without this account."""
+    return user.is_admin and User.query.filter(User.id != user.id).filter_by(
+        is_admin=True, is_active=True).first() is None
+
+
+def _refuse_last_administrator_deletion():
+    return jsonify({'error': 'The last active administrator cannot delete their own account',
+                    'message_key': MESSAGE_DELETE_LAST_ADMIN}), 400
+
+
 @auth_bp.route('/account', methods=['DELETE'])
 @token_required
 def delete_account(current_user):
@@ -2269,16 +2335,19 @@ def delete_account(current_user):
     body = request.get_json(silent=True)
     data = body if isinstance(body, dict) else {}
     password = data.get('password')
-    last_active_admin = current_user.is_admin and User.query.filter(User.id != current_user.id).filter_by(
-        is_admin=True, is_active=True).first() is None
-    if last_active_admin:
-        return jsonify({'error': 'The last active administrator cannot delete their own account',
-                        'message_key': MESSAGE_DELETE_LAST_ADMIN}), 400
+    if _last_active_administrator(current_user):
+        return _refuse_last_administrator_deletion()
     if not password or not current_user.check_password(password):
         return _refuse_account_deletion(current_user, 'Password verification failed', MESSAGE_DELETE_PASSWORD_INVALID)
     if current_user.two_factor_enabled and not _second_factor_valid(current_user, data):
         return _refuse_account_deletion(current_user, 'Invalid or missing 2FA code', MESSAGE_DELETE_CODE_INVALID)
 
+    # Audit L-14: decide again under the administrator lock, which the deletion's commit releases.
+    lock_administrators()
+    db.session.refresh(current_user)
+    if _last_active_administrator(current_user):
+        db.session.rollback()
+        return _refuse_last_administrator_deletion()
     account_id, account_email = current_user.id, current_user.email
     from app.services.deletion import DeletionConflict, delete_owned_data, finish_cleanup
     try:
@@ -2351,8 +2420,7 @@ def update_profile(current_user):
                     'requires_2fa': True
                 }), 401
             
-            totp = pyotp.TOTP(_get_totp_secret(current_user))
-            if not totp.verify(totp_code, valid_window=1):
+            if not _accept_totp_code(current_user, totp_code):
                 return jsonify({'error': 'Invalid 2FA code'}), 401
     
     # Updateable profile fields.
@@ -2521,8 +2589,7 @@ def change_password(current_user):
                 'requires_2fa': True
             }), 401
         
-        totp = pyotp.TOTP(_get_totp_secret(current_user))
-        if not totp.verify(totp_code, valid_window=1):
+        if not _accept_totp_code(current_user, totp_code):
             return jsonify({'error': 'Invalid 2FA code'}), 401
     
     # Validate password strength
@@ -2542,7 +2609,10 @@ def change_password(current_user):
     
     current_user.set_password(new_password)
     current_user.must_change_password = False  # Clear the forced password change flag
-    db.session.commit()
+    # M-3: a new password ends every other session (a stolen one is why people change it); this one stays.
+    # The revocation commits the new password with it, so neither lands without the other.
+    _db_revoke_all_sessions(current_user.id, except_jti=g.current_session_jti)
+    _clear_cached_sessions(current_user.id)
     
     # Log password change
     ActivityLog.log(
@@ -2767,8 +2837,7 @@ def verify_2fa(current_user):
 
     if pending_secret:
         # Happy path: secret was staged in Redis.
-        totp = pyotp.TOTP(pending_secret)
-        if not totp.verify(code, valid_window=1):
+        if not _accept_totp_code(current_user, code, secret=pending_secret):
             return jsonify({'error': 'Invalid verification code'}), 401
         # TOTP verified — now encrypt and persist the secret.
         _set_totp_secret(current_user, pending_secret)
@@ -2781,8 +2850,7 @@ def verify_2fa(current_user):
         # in DB (Redis was down at setup time).
         if not current_user.two_factor_secret:
             return jsonify({'error': 'Please setup 2FA first'}), 400
-        totp = pyotp.TOTP(_get_totp_secret(current_user))
-        if not totp.verify(code, valid_window=1):
+        if not _accept_totp_code(current_user, code):
             return jsonify({'error': 'Invalid verification code'}), 401
     
     # Generate backup codes
@@ -2820,10 +2888,8 @@ def _second_factor_valid(user, data):
     (disabling 2FA wipes every code, account deletion removes the account).
     """
     totp_code = data.get('totp_code')
-    # Live TOTP first (valid_window=1 tolerates minor clock skew, matching the
-    # other sensitive-action gates in this module).
-    if totp_code and user.two_factor_secret and pyotp.TOTP(_get_totp_secret(user)).verify(
-            totp_code, valid_window=1):
+    # Live TOTP first, through the check every TOTP gate shares (adjacent step, each code once).
+    if totp_code and user.two_factor_secret and _accept_totp_code(user, totp_code):
         return True
     # Same normalization and hash loop as login. Skipped while empty: every
     # check is a deliberately slow hash.
@@ -2982,28 +3048,45 @@ def _password_reset_cooldown_elapsed(user):
     return (datetime.now(timezone.utc) - issued_at) >= PASSWORD_RESET_COOLDOWN
 
 
+PASSWORD_RESET_TASK = 'password reset e-mail'
+
+
+def send_password_reset(email):
+    """Issue a reset token and e-mail it, when the address has an account and its cooldown allows.
+
+    Runs from the task queue. Within the cooldown it skips BOTH the send and the token rotation, so a
+    repeat request can never be used to invalidate a link the user is still holding.
+    """
+    from app.services.email_service import PasswordResetEmailService
+    user = User.query.filter_by(email=email).first()
+    if not user or not _password_reset_cooldown_elapsed(user):
+        return
+    token = user.generate_reset_token()
+    db.session.commit()
+    PasswordResetEmailService.send_password_reset_email(user, token)
+
+
 @auth_bp.route('/password-reset/request', methods=['POST'])
 def request_password_reset():
     """Request password reset email."""
-    from app.services.email_service import PasswordResetEmailService
-    
+    from app.services import task_queue
+
     data = request.get_json()
     email = data.get('email', '').lower()
-    
+
     if not email:
         return jsonify({'error': 'Email is required'}), 400
-    
-    user = User.query.filter_by(email=email).first()
-    
-    # Always return success to prevent email enumeration. Within the cooldown we
-    # skip BOTH the send and the token rotation, so a repeat request can never be
-    # used to invalidate a link the user is still holding.
-    if user and current_app.config.get('MAIL_ENABLED') and _password_reset_cooldown_elapsed(user):
-        token = user.generate_reset_token()
-        db.session.commit()
-        # Send password reset email
-        PasswordResetEmailService.send_password_reset_email(user, token)
-    
+
+    # Always the same answer, after the same work for every address (audit L-16): the account lookup,
+    # the token and the e-mail happen in the background, so the answer time cannot tell which
+    # addresses have an account.
+    if current_app.config.get('MAIL_ENABLED'):
+        try:
+            task_queue.enqueue_task(send_password_reset, email, description=PASSWORD_RESET_TASK)
+        except task_queue.QueueUnavailable:
+            # Sending here would make the answer slower for an account; the person can ask again.
+            current_app.logger.warning('Password reset e-mail not sent: the task queue is unavailable')
+
     return jsonify({
         'message': 'If that email exists, a reset link has been sent'
     })
@@ -3025,7 +3108,7 @@ def verify_reset_token():
         return jsonify({'error': 'Invalid or expired reset token'}), 401
 
     # S03: enforce the full password policy (length / common / breached),
-    # consistent with /change-password and the security-question reset path.
+    # consistent with /change-password.
     is_valid, pw_errors, pw_score, pw_strength = validate_password_strength(new_password)
     if not is_valid:
         return jsonify({
@@ -3490,18 +3573,49 @@ def resend_notification_verification(current_user):
     return jsonify({'message': 'Verification email resent'})
 
 
-@auth_bp.route('/unsubscribe', methods=['GET'])
-def unsubscribe_email():
-    """One-click unsubscribe via signed token. Public endpoint (no auth)."""
-    from app.models.email_consent_log import EmailConsentLog
+UNSUBSCRIBE_PAGE = ('<html><body style="background:#0f172a;color:#e2e8f0;font-family:sans-serif;'
+                    'text-align:center;padding:60px">{}</body></html>')
+UNSUBSCRIBE_BUTTON_STYLE = ('background:#ef4444;color:#fff;border:0;border-radius:8px;'
+                            'padding:12px 24px;font-size:16px;cursor:pointer')
 
+
+def _unsubscribe_page(content, status):
+    return UNSUBSCRIBE_PAGE.format(content), status
+
+
+def _unsubscribing_user():
+    """The account whose link this is, or the page that refuses the link."""
     token = request.args.get('token', '').strip()
     if not token:
-        return '<html><body style="background:#0f172a;color:#e2e8f0;font-family:sans-serif;text-align:center;padding:60px"><h1>Missing Token</h1><p>Invalid unsubscribe link.</p></body></html>', 400
-
+        return None, _unsubscribe_page('<h1>Missing Token</h1><p>Invalid unsubscribe link.</p>', 400)
     user = User.find_by_unsubscribe_token(token)
     if not user:
-        return '<html><body style="background:#0f172a;color:#e2e8f0;font-family:sans-serif;text-align:center;padding:60px"><h1>Invalid Link</h1><p>This unsubscribe link is no longer valid.</p></body></html>', 404
+        return None, _unsubscribe_page('<h1>Invalid Link</h1><p>This unsubscribe link is no longer valid.</p>', 404)
+    return user, None
+
+
+@auth_bp.route('/unsubscribe', methods=['GET'])
+def unsubscribe_email():
+    """The link from the e-mail only asks: mail scanners open links, so notifications stay on until
+    the POST below (audit L-10). Public endpoint (no auth)."""
+    _, refusal = _unsubscribing_user()
+    if refusal:
+        return refusal
+    return _unsubscribe_page(
+        '<h1 style="color:#3b82f6">Unsubscribe?</h1>'
+        '<p>Stop GearCargo email notifications for this account.</p>'
+        f'<form method="post"><button type="submit" style="{UNSUBSCRIBE_BUTTON_STYLE}">Unsubscribe</button></form>',
+        200)
+
+
+@auth_bp.route('/unsubscribe', methods=['POST'])
+def unsubscribe_email_confirmed():
+    """The button of that page, or a mail client's RFC 8058 one-click POST (List-Unsubscribe-Post)."""
+    from app.models.email_consent_log import EmailConsentLog
+
+    user, refusal = _unsubscribing_user()
+    if refusal:
+        return refusal
 
     # S11: request.remote_addr is set by ProxyFix to the real client IP.
     ip_address = request.remote_addr or 'Unknown'
@@ -3535,12 +3649,16 @@ def unsubscribe_email():
 
     from app.services.email_service import link_domain_for
     user_domain = link_domain_for(user)
-    return f'''<html><body style="background:#0f172a;color:#e2e8f0;font-family:sans-serif;text-align:center;padding:60px">
+    return _unsubscribe_page(f'''
     <h1 style="color:#3b82f6">Unsubscribed</h1>
     <p>You have been successfully unsubscribed from GearCargo email notifications.</p>
     <p style="color:#94a3b8;margin-top:20px">You can re-enable notifications at any time in your
     <a href="{user_domain}/settings" style="color:#3b82f6">app settings</a>.</p>
-    </body></html>''', 200
+    ''', 200)
+
+
+# The secret token in its link authorizes this route, which never reads cookies: no browser proof.
+unsubscribe_email_confirmed._csrf_auth = LINK_TOKEN_AUTH
 
 
 @auth_bp.route('/consent-history', methods=['GET'])
@@ -3842,423 +3960,6 @@ def remove_current_avatar(current_user):
     return jsonify({
         'message': 'Avatar removed successfully',
         'avatar_history': [sign_upload_url(u) for u in avatar_history]
-    })
-
-
-# ============================================================
-# SECURITY QUESTIONS FOR ACCOUNT RECOVERY
-# ============================================================
-
-# Predefined security questions for consistency
-SECURITY_QUESTIONS = [
-    "What was the name of your first pet?",
-    "What is your mother's maiden name?",
-    "What was the name of your first school?",
-    "In what city were you born?",
-    "What is the name of your favorite childhood friend?",
-    "What was your childhood nickname?",
-    "What is your oldest sibling's middle name?",
-    "What is the name of the first street you lived on?",
-    "What was the make of your first car?",
-    "What was your dream job as a child?",
-    "What is your favorite movie?",
-    "What was the first concert you attended?",
-    "What is your favorite book?",
-    "What is your favorite sports team?",
-    "What was the name of your first employer?",
-]
-
-
-@auth_bp.route('/security-questions/available', methods=['GET'])
-def get_available_security_questions():
-    """Get list of available predefined security questions."""
-    return jsonify({
-        'questions': SECURITY_QUESTIONS
-    })
-
-
-@auth_bp.route('/security-questions', methods=['GET'])
-@token_required
-def get_user_security_questions(current_user):
-    """Get user's configured security questions (without answers)."""
-    if not current_user.has_security_questions():
-        return jsonify({
-            'configured': False,
-            'questions': []
-        })
-    
-    return jsonify({
-        'configured': True,
-        'questions': current_user.get_security_questions(),
-        'set_at': isoformat_utc(current_user.security_questions_set_at) if current_user.security_questions_set_at else None
-    })
-
-
-@auth_bp.route('/security-questions', methods=['POST'])
-@token_required
-def set_security_questions(current_user):
-    """
-    Set or update security questions for account recovery.
-    Requires password verification.
-    """
-    data = request.get_json()
-    
-    password = data.get('password')
-    questions = data.get('questions', [])  # [{question: str, answer: str}, ...]
-    
-    if not password or not current_user.check_password(password):
-        return jsonify({'error': 'Password verification failed'}), 401
-    
-    # Require at least 2 questions
-    if len(questions) < 2:
-        return jsonify({'error': 'At least 2 security questions are required'}), 400
-    
-    # Validate each question has both fields
-    for q in questions:
-        if not q.get('question') or not q.get('answer'):
-            return jsonify({'error': 'Each security question must have both question and answer'}), 400
-        
-        # Validate answer is meaningful (at least 2 characters)
-        if len(q['answer'].strip()) < 2:
-            return jsonify({'error': 'Answer must be at least 2 characters'}), 400
-    
-    # Check 2FA if enabled
-    if current_user.two_factor_enabled:
-        totp_code = data.get('totp_code')
-        if not totp_code:
-            return jsonify({
-                'error': '2FA code required',
-                'requires_2fa': True
-            }), 401
-        
-        totp = pyotp.TOTP(_get_totp_secret(current_user))
-        if not totp.verify(totp_code, valid_window=1):
-            return jsonify({'error': 'Invalid 2FA code'}), 401
-    
-    # Set the security questions
-    current_user.set_security_questions(questions)
-    
-    # Security audit log
-    security_audit.log(
-        security_audit.EVENT_PROFILE_UPDATED,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        details={'action': 'security_questions_set', 'question_count': len(questions)}
-    )
-    
-    # Log activity
-    ActivityLog.log(
-        event_type='security_questions_set',
-        event_category='auth',
-        user_id=current_user.id,
-        description=f'Security questions set for: {current_user.email}',
-        success=True,
-        extra_data={'question_count': len(questions)}
-    )
-    
-    return jsonify({
-        'message': 'Security questions set successfully',
-        'question_count': len(questions)
-    })
-
-
-@auth_bp.route('/security-questions/first-time', methods=['POST'])
-@token_required
-def set_security_questions_first_time(current_user):
-    """
-    Set security questions for first-time setup (after forced password change).
-    Does NOT require password re-entry since the user just authenticated.
-    This endpoint should only be used right after password change flow.
-    """
-    data = request.get_json()
-    
-    questions = data.get('questions', [])  # [{question: str, answer: str}, ...]
-    
-    # Only allow if user doesn't already have security questions
-    # This prevents abuse of the simpler endpoint
-    if current_user.has_security_questions():
-        return jsonify({'error': 'Security questions already configured. Use the regular endpoint to update.'}), 400
-    
-    # Require at least 2 questions
-    if len(questions) < 2:
-        return jsonify({'error': 'At least 2 security questions are required'}), 400
-    
-    # Validate each question has both fields
-    for q in questions:
-        if not q.get('question') or not q.get('answer'):
-            return jsonify({'error': 'Each security question must have both question and answer'}), 400
-        
-        # Validate answer is meaningful (at least 2 characters)
-        if len(q['answer'].strip()) < 2:
-            return jsonify({'error': 'Answer must be at least 2 characters'}), 400
-    
-    # Set the security questions
-    current_user.set_security_questions(questions)
-    
-    # Security audit log
-    security_audit.log(
-        security_audit.EVENT_PROFILE_UPDATED,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        details={'action': 'security_questions_first_time', 'question_count': len(questions)}
-    )
-    
-    # Log activity
-    ActivityLog.log(
-        event_type='security_questions_set',
-        event_category='auth',
-        user_id=current_user.id,
-        description=f'Security questions set (first time) for: {current_user.email}',
-        success=True,
-        extra_data={'question_count': len(questions), 'first_time': True}
-    )
-    
-    return jsonify({
-        'message': 'Security questions set successfully',
-        'question_count': len(questions)
-    })
-
-
-@auth_bp.route('/password/recover/questions', methods=['POST'])
-def get_recovery_questions():
-    """
-    Get security questions for an email address (for password recovery).
-    Rate limited to prevent enumeration.
-    """
-    data = request.get_json()
-    email = data.get('email', '').lower().strip()
-    
-    if not email:
-        return jsonify({'error': 'Email is required'}), 400
-    
-    user = User.query.filter_by(email=email).first()
-    
-    # Always return same structure to prevent user enumeration
-    if not user or not user.has_security_questions():
-        # Add small delay to make timing attacks harder
-        import time
-        time.sleep(0.3)
-        return jsonify({
-            'available': False,
-            'message': 'Security questions not available for this account'
-        })
-    
-    return jsonify({
-        'available': True,
-        'questions': user.get_security_questions()
-    })
-
-
-@auth_bp.route('/password/recover/verify-answers', methods=['POST'])
-def verify_recovery_answers():
-    """
-    Verify security question answers and issue a password reset token.
-    Rate limited to prevent brute force attacks.
-
-    S21: Two independent Redis counters protect this endpoint:
-      1. Per-email counter  ``security_answer_attempts:{email}``    — max 5 per 15 min.
-         Prevents exhaustive enumeration of answers for a *specific* account.
-      2. Per-IP counter     ``security_answer_attempts:ip:{ip}``    — max 20 per 15 min.
-         Prevents an attacker with N target accounts from making 5×N attempts from
-         a single IP by cycling through accounts (bypassing the per-email limit).
-    Both counters are incremented on *every* failed verification (including
-    non-existent users) and cleared for the email counter on success.
-    """
-    data = request.get_json()
-    email = data.get('email', '').lower().strip()
-    answers = data.get('answers', [])  # List of answers in order
-    
-    if not email or not answers:
-        return jsonify({'error': 'Email and answers are required'}), 400
-    
-    client_ip = get_real_client_ip()
-
-    # S21's per-email/per-IP counters live only in Redis. M8: when Redis is
-    # unavailable (down at boot → redis_client is None, or a live call raises),
-    # fall back to the shared DB login-lockout so security answers can't be
-    # brute-forced without limit during an outage — mirroring how password login
-    # already fails over to the DB.
-    ip_attempts_key = f'security_answer_attempts:ip:{client_ip}'
-    attempts_key = f'security_answer_attempts:{email}'
-    redis_ok = bool(redis_client)
-
-    if redis_ok:
-        try:
-            # --- S21 per-IP check (20 attempts / 15 min across all target emails) ---
-            ip_attempts = redis_client.get(ip_attempts_key)
-            if ip_attempts and int(ip_attempts) >= 20:
-                current_app.logger.warning(
-                    f"[Security] Security-question IP lockout: {client_ip} reached 20 attempts"
-                )
-                return jsonify({
-                    'error': 'Too many failed attempts. Please try again later.',
-                    'locked': True
-                }), 429
-            # --- S21 per-email check (5 attempts / 15 min for this specific account) ---
-            attempts = redis_client.get(attempts_key)
-            if attempts and int(attempts) >= 5:
-                return jsonify({
-                    'error': 'Too many failed attempts. Please try again later.',
-                    'locked': True
-                }), 429
-        except Exception as e:
-            current_app.logger.error(f"Redis error checking answer attempts: {e}")
-            redis_ok = False  # fall through to the DB pre-check below
-
-    if not redis_ok:
-        # M8 fallback: reuse the per-account DB lockout (MAX_LOGIN_ATTEMPTS /
-        # LOCKOUT_DURATION — the SAME counter/columns as password login, so a
-        # lockout here also locks login, and vice versa; that is acceptable
-        # under attack and is flagged in the review). The per-IP, cross-account
-        # limit is Redis-only and is NOT replicated here (it would need new
-        # columns); the per-account limit is the key protection against
-        # brute-forcing one account's low-entropy answers.
-        current_app.logger.warning(
-            '[Security] Redis unavailable for security-answer rate limit — '
-            'using DB login-lockout fallback (M8)'
-        )
-        locked, _remaining = _db_is_account_locked(email)
-        if locked:
-            return jsonify({
-                'error': 'Too many failed attempts. Please try again later.',
-                'locked': True
-            }), 429
-
-    def _record_failed_answer():
-        """Count one failed verification: Redis S21 counters when available,
-        else the shared DB login-lockout (M8). A no-op DB call for unknown
-        emails (no row to lock) is fine — the brute-force target is a real
-        account's answers."""
-        if redis_client:
-            try:
-                redis_client.incr(attempts_key)
-                redis_client.expire(attempts_key, 900)  # 15 min window
-                redis_client.incr(ip_attempts_key)
-                redis_client.expire(ip_attempts_key, 900)
-                return
-            except Exception as e:
-                current_app.logger.error(f"Redis error recording answer attempt: {e}")
-        _db_record_failed_login(email)
-
-    user = User.query.filter_by(email=email).first()
-    
-    if not user:
-        # Record attempt even for non-existent users (prevents enumeration).
-        # S21: increment both counters so IP-cycling through fake emails still
-        # burns the IP's global budget. M8: under a Redis outage this is a DB
-        # no-op (no account row), which is acceptable — see _record_failed_answer.
-        _record_failed_answer()
-        return jsonify({'error': 'Verification failed'}), 401
-    
-    if not user.has_security_questions():
-        return jsonify({'error': 'Security questions not configured'}), 400
-    
-    # Verify the answers
-    if not user.verify_security_answers(answers):
-        # Record failed attempt — Redis S21 counters, or the DB login-lockout
-        # fallback (M8) when Redis is unavailable.
-        _record_failed_answer()
-
-        # Log failed verification
-        security_audit.log(
-            security_audit.EVENT_PASSWORD_RESET_REQUEST,
-            user_id=user.id,
-            user_email=user.email,
-            success=False,
-            details={'method': 'security_questions', 'reason': 'wrong_answers'}
-        )
-        
-        return jsonify({'error': 'One or more answers are incorrect'}), 401
-    
-    # Clear failed attempts on success (email counter only — IP counter is not
-    # cleared on success to prevent using a valid account as a "reset token"
-    # to clear the IP budget after burning attempts on other accounts).
-    if redis_client:
-        try:
-            redis_client.delete(attempts_key)
-        except Exception:
-            pass
-    
-    # Generate a one-time password reset token
-    reset_token = user.generate_reset_token(expires_hours=1)  # Only 1 hour for security question recovery
-    
-    # Log successful security question verification
-    security_audit.log(
-        security_audit.EVENT_PASSWORD_RESET_REQUEST,
-        user_id=user.id,
-        user_email=user.email,
-        success=True,
-        details={'method': 'security_questions'}
-    )
-    
-    return jsonify({
-        'success': True,
-        'message': 'Security questions verified. You can now reset your password.',
-        'reset_token': reset_token,
-        'expires_in': 3600  # 1 hour
-    })
-
-
-@auth_bp.route('/password/recover/reset', methods=['POST'])
-def reset_password_with_token():
-    """
-    Reset password using the token from security question verification.
-    """
-    data = request.get_json()
-    reset_token = data.get('reset_token')
-    new_password = data.get('new_password')
-    confirm_password = data.get('confirm_password')
-    
-    if not reset_token or not new_password:
-        return jsonify({'error': 'Reset token and new password are required'}), 400
-    
-    if confirm_password and new_password != confirm_password:
-        return jsonify({'error': 'Passwords do not match'}), 400
-    
-    user = User.verify_reset_token(reset_token)
-    if not user:
-        return jsonify({'error': 'Invalid or expired reset token'}), 401
-    
-    # Validate password strength
-    is_valid, errors, score, strength = validate_password_strength(new_password)
-    
-    if not is_valid:
-        return jsonify({
-            'error': errors[0] if errors else 'Password is too weak',
-            'password_errors': errors,
-            'strength_score': score,
-            'strength': strength
-        }), 400
-    
-    # Set the new password
-    user.set_password(new_password)
-    user.password_reset_token = None
-    user.password_reset_expires = None
-    user.must_change_password = False
-    # Commit the password change and revocation together.
-    invalidate_user_sessions(user.id)
-    
-    # Log password reset
-    security_audit.log(
-        security_audit.EVENT_PASSWORD_RESET_COMPLETE,
-        user_id=user.id,
-        user_email=user.email,
-        details={'method': 'security_questions'}
-    )
-    
-    security_audit.password_change(user.id, user.email, success=True)
-    
-    ActivityLog.log(
-        event_type='password_reset',
-        event_category='auth',
-        user_id=user.id,
-        description=f'Password reset via security questions: {user.email}',
-        success=True
-    )
-    
-    return jsonify({
-        'message': 'Password reset successfully. Please login with your new password.',
-        'strength': strength
     })
 
 

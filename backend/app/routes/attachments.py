@@ -21,6 +21,7 @@ from app.utils.entryparse import (
 )
 from app.routes.auth import token_required, token_required_query_param
 from app.utils.timeutils import utc_today
+from app.services import account_storage
 from app.services.decoder_slots import DecoderBusy
 
 attachments_bp = Blueprint('attachments', __name__)
@@ -121,6 +122,19 @@ def allowed_file(filename):
     """Check if file extension is allowed."""
     return '.' in filename and \
            filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+
+ORIGINAL_FILENAME_LENGTH = Attachment.__table__.c.original_filename.type.length
+
+
+def fit_original_filename(name):
+    """The name cut to its column, keeping the extension (audit L-6: a longer one failed as a 500)."""
+    if len(name) <= ORIGINAL_FILENAME_LENGTH:
+        return name
+    stem, dot, extension = name.rpartition('.')
+    if not dot:
+        return name[:ORIGINAL_FILENAME_LENGTH]
+    return stem[:ORIGINAL_FILENAME_LENGTH - len(dot + extension)] + dot + extension
 
 
 # Magic-byte signatures used to verify actual file content (prevents extension spoofing).
@@ -371,8 +385,10 @@ def upload_attachment(current_user):
         if not Vehicle.query.filter_by(id=vehicle_id, user_id=current_user.id).first():
             return jsonify({'error': 'Receipt parent has inconsistent vehicle ownership.', 'code': 'RECEIPT_PARENT_MISMATCH'}), 409
 
+    account_storage.ensure_room(current_user, size)
+
     # Generate unique filename
-    original_filename = secure_filename(file.filename)
+    original_filename = fit_original_filename(secure_filename(file.filename))
     ext = original_filename.rsplit('.', 1)[1].lower() if '.' in original_filename else ''
     # ext is also set earlier for the magic-byte check; re-derive from secure name to be safe
     unique_filename = f"{uuid.uuid4().hex}.{ext}"
@@ -800,6 +816,30 @@ def update_attachment(current_user, attachment_id):
     return jsonify(result)
 
 
+DOCUMENTS_QUERY_PARAMETER = 'documents'
+DELETE_DOCUMENTS = 'delete'
+
+
+def documents_deletion_requested():
+    """Whether a record's DELETE asks for its documents to go with it (?documents=delete, audit L-12)."""
+    return request.args.get(DOCUMENTS_QUERY_PARAMETER) == DELETE_DOCUMENTS
+
+
+def remove_attachments(attachments):
+    """Delete these attachments and queue their files for removal in the same transaction.
+
+    The scheduled deletion cleanup removes the files; a request holding the exclusive activity
+    lease (deleting one document) can finish the returned operation itself after its commit.
+    """
+    from app.services.deletion import queue_file
+    operation_id = uuid.uuid4().hex
+    queued = set()
+    for attachment in attachments:
+        queue_file(operation_id, 'attachments', attachment.filepath, queued)
+        db.session.delete(attachment)
+    return operation_id
+
+
 @attachments_bp.route('/<int:attachment_id>', methods=['DELETE'])
 @token_required
 @mutation_endpoint(Attachment, 'attachment_id')
@@ -813,10 +853,8 @@ def delete_attachment(current_user, attachment_id):
     if not attachment:
         return jsonify({'error': 'Attachment not found'}), 404
     
-    from app.services.deletion import queue_file, finish_cleanup
-    operation_id = uuid.uuid4().hex
-    queue_file(operation_id, 'attachments', attachment.filepath, set())
-    db.session.delete(attachment)
+    from app.services.deletion import finish_cleanup
+    operation_id = remove_attachments([attachment])
     commit_mutation()
     defer_after_commit(lambda: finish_cleanup(operation_id))
 

@@ -43,6 +43,45 @@ def test_ready_route_reports_current_schema_and_timestamps(ready_app):
     assert response.json['checks']['scheduler']['status'] == 'disabled'
 
 
+ELSEWHERE = '203.0.113.7'
+FROM_ELSEWHERE = [
+    {'environ_base': {'REMOTE_ADDR': ELSEWHERE}},
+    # A reverse proxy on this host connects from loopback but forwards the visitor's address.
+    {'headers': {'X-Forwarded-For': ELSEWHERE}},
+]
+
+
+@pytest.mark.parametrize('request_options', FROM_ELSEWHERE)
+def test_callers_from_elsewhere_get_only_the_verdict(ready_app, request_options):
+    ready_app.extensions['readiness'].expires = 0
+    response = ready_app.test_client().get('/health/ready', **request_options)
+    assert response.status_code == 200 and response.headers['Cache-Control'] == 'no-store'
+    assert response.json == {'ready': True, 'status': 'ready'}
+
+
+@pytest.mark.parametrize('request_options', FROM_ELSEWHERE)
+def test_callers_from_elsewhere_get_only_the_verdict_when_not_ready(ready_app, request_options):
+    folder = Path(ready_app.config['BACKUP_FOLDER']) / '.restore'
+    folder.mkdir(exist_ok=True)
+    journal = folder / 'active.json'
+    journal.write_text('{}')
+    ready_app.extensions['readiness'].expires = 0
+    try:
+        response = ready_app.test_client().get('/health/ready', **request_options)
+    finally:
+        journal.unlink()
+    assert response.status_code == 503 and response.headers['Retry-After']
+    assert response.json == {'ready': False, 'status': 'not_ready'}
+
+
+@pytest.mark.parametrize('loopback', ['127.0.0.1', '::1', '::ffff:127.0.0.1'])
+def test_probes_on_this_host_keep_the_details(ready_app, loopback):
+    ready_app.extensions['readiness'].expires = 0
+    response = ready_app.test_client().get('/health/ready', environ_base={'REMOTE_ADDR': loopback})
+    assert response.json['checks']['schema']['status'] == 'ready'
+    assert response.json['version'] and response.json['cache_seconds']
+
+
 @pytest.mark.parametrize('path', ['/health', '/health/live'])
 def test_liveness_bypasses_sessions_request_hooks_and_database(app, monkeypatch, path):
     def forbidden(*args, **kwargs):

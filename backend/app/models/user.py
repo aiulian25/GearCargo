@@ -5,6 +5,7 @@ GearCargo - User Model
 from datetime import datetime, timedelta, timezone
 from app.utils.timeutils import utc_naive_now, isoformat_utc
 import base64
+import functools
 import hashlib
 import hmac
 import re
@@ -31,6 +32,15 @@ def _prehash_password(password: str) -> str:
     """
     digest = hashlib.sha256((password or '').encode('utf-8')).digest()
     return base64.b64encode(digest).decode('ascii')
+
+
+UNKNOWN_ACCOUNT_SECRET_BYTES = 32
+
+
+@functools.cache
+def _unknown_account_password_hash():
+    """A bcrypt hash of a secret nobody knows, made on first use with the app's bcrypt cost (audit M-2)."""
+    return bcrypt.generate_password_hash(secrets.token_urlsafe(UNKNOWN_ACCOUNT_SECRET_BYTES)).decode('utf-8')
 
 
 # Lifetime of an email-verification token. Shared so callers can derive when a
@@ -110,6 +120,7 @@ class User(UserMixin, db.Model):
     two_factor_secret = db.Column(db.Text)  # Encrypted (Fernet) — S06
     two_factor_enabled = db.Column(db.Boolean, default=False)
     two_factor_backup_codes = db.Column(db.JSON)
+    two_factor_last_step = db.Column(db.Integer)  # M-4: 30 s step of the last accepted code; only newer ones count
     email_otp_secret = db.Column(db.Text)  # Encrypted (Fernet) — S15; widened from String(32)
     email_verified = db.Column(db.Boolean, default=False)
     email_verification_token = db.Column(db.String(255))
@@ -117,10 +128,6 @@ class User(UserMixin, db.Model):
     password_reset_token = db.Column(db.String(255))
     password_reset_expires = db.Column(db.DateTime)
     last_password_change = db.Column(db.DateTime)
-    
-    # Security Questions for account recovery
-    security_questions = db.Column(db.JSON)  # [{question: str, answer_hash: str}, ...]
-    security_questions_set_at = db.Column(db.DateTime)
     
     # Status
     is_active = db.Column(db.Boolean, default=True)
@@ -240,6 +247,16 @@ class User(UserMixin, db.Model):
             pass
 
         return False
+
+    @staticmethod
+    def check_password_of_unknown_account(password):
+        """For an address without an account: do the work check_password does for a wrong password, then refuse.
+
+        M-2: a missing account used to be refused at once and an existing one after two bcrypt checks, so the
+        answer time told which addresses have accounts.
+        """
+        User(password_hash=_unknown_account_password_hash()).check_password(password)
+        return False
     
     @staticmethod
     def _hash_reset_token(raw_token: str) -> str:
@@ -308,61 +325,6 @@ class User(UserMixin, db.Model):
         self.email_verification_token = None
         self.email_verification_expires = None
         db.session.commit()
-    
-    def set_security_questions(self, questions_and_answers):
-        """
-        Set security questions for account recovery.
-        
-        Args:
-            questions_and_answers: List of dicts with 'question' and 'answer' keys
-        """
-        from werkzeug.security import generate_password_hash
-        
-        hashed_qs = []
-        for qa in questions_and_answers:
-            # Normalize the answer: lowercase, strip whitespace
-            normalized_answer = qa['answer'].lower().strip()
-            hashed_qs.append({
-                'question': qa['question'],
-                'answer_hash': generate_password_hash(normalized_answer, method='pbkdf2:sha256')
-            })
-        
-        self.security_questions = hashed_qs
-        self.security_questions_set_at = datetime.now(timezone.utc)
-        db.session.commit()
-    
-    def verify_security_answers(self, answers):
-        """
-        Verify security question answers.
-        
-        Args:
-            answers: List of answer strings in the same order as stored questions
-        
-        Returns:
-            True if all answers match, False otherwise
-        """
-        from werkzeug.security import check_password_hash
-        
-        if not self.security_questions or len(answers) != len(self.security_questions):
-            return False
-        
-        for i, qa in enumerate(self.security_questions):
-            # Normalize the answer
-            normalized_answer = answers[i].lower().strip()
-            if not check_password_hash(qa['answer_hash'], normalized_answer):
-                return False
-        
-        return True
-    
-    def has_security_questions(self):
-        """Check if user has security questions set up."""
-        return bool(self.security_questions and len(self.security_questions) >= 2)
-    
-    def get_security_questions(self):
-        """Get the security questions (without answers) for display during recovery."""
-        if not self.security_questions:
-            return []
-        return [qa['question'] for qa in self.security_questions]
     
     @property
     def display_name(self):
@@ -528,12 +490,6 @@ class User(UserMixin, db.Model):
             'must_change_password': self.must_change_password,
             'two_factor_enabled': self.two_factor_enabled,
             'email_verified': self.email_verified,
-            'security_questions_configured': self.has_security_questions(),
-            'security_questions_status': {
-                'configured': self.has_security_questions(),
-                'count': len(self.security_questions) if self.security_questions else 0,
-                'set_at': isoformat_utc(self.security_questions_set_at) if self.security_questions_set_at else None
-            },
             'vehicle_limit': self.vehicle_limit,
             # R4-17: callers listing many users pass a pre-computed count so
             # this does not issue one query per serialized user.

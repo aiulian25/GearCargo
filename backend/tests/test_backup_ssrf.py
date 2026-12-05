@@ -32,12 +32,16 @@ def _fake_getaddrinfo(mapping):
     '127.0.0.1', '10.0.0.5', '192.168.1.10', '172.16.0.1',
     '169.254.169.254',            # cloud metadata (link-local)
     '::1', 'fe80::1', '0.0.0.0', 'not-an-ip',
+    # Audit L-7: the shared address space 100.64.0.0/10 is not public either.
+    '100.64.0.1', '100.100.100.200', '100.127.255.254', '::ffff:100.64.0.1',
+    '224.0.0.1', 'ff02::1',       # multicast counts as global in ipaddress
 ])
 def test_internal_ips_flagged(ip):
     assert bk._ip_is_internal(ip) is True
 
 
-@pytest.mark.parametrize('ip', ['8.8.8.8', '1.1.1.1', '2606:4700:4700::1111'])
+@pytest.mark.parametrize('ip', ['8.8.8.8', '1.1.1.1', '2606:4700:4700::1111',
+                                '100.63.255.255', '100.128.0.1'])  # either side of 100.64.0.0/10
 def test_public_ips_allowed(ip):
     assert bk._ip_is_internal(ip) is False
 
@@ -55,6 +59,7 @@ def test_rejects_non_https():
 def test_rejects_internal_ip_literal():
     assert bk._is_allowed_webdav_url('https://169.254.169.254/latest/meta-data') is False
     assert bk._is_allowed_webdav_url('https://10.1.2.3/dav') is False
+    assert bk._is_allowed_webdav_url('https://100.64.0.7:8443/') is False
 
 
 def test_allows_public_ip_literal():
@@ -95,6 +100,16 @@ def test_safe_request_refuses_rebind_host(monkeypatch):
                         _fake_getaddrinfo({'rebind.attacker.com': ['169.254.169.254']}))
     with pytest.raises(requests.exceptions.ConnectionError):
         bk._safe_webdav_request('GET', 'https://rebind.attacker.com/dav', timeout=5)
+
+
+def test_safe_request_refuses_a_host_in_the_shared_address_space(monkeypatch):
+    monkeypatch.setattr(bk.socket, 'getaddrinfo',
+                        _fake_getaddrinfo({'metadata.attacker.com': ['100.100.100.200']}))
+    sessions_opened = []
+    monkeypatch.setattr(bk.requests, 'Session', lambda: sessions_opened.append('session'))
+    with pytest.raises(requests.exceptions.ConnectionError):
+        bk._safe_webdav_request('GET', 'https://metadata.attacker.com/dav', timeout=5)
+    assert sessions_opened == []  # refused before any connection, not a failed one
 
 
 def test_safe_request_pins_ip_and_forbids_redirects(monkeypatch):

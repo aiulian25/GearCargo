@@ -6,10 +6,11 @@ See app/utils/logging_config.py. Pure-function tests — no app context needed.
 import json
 import logging
 import sys
+import time
 
 import pytest
 
-from log_sanitization import CapabilitySafeFormatter, redact_capabilities
+from log_sanitization import MAX_LOG_TEXT_LENGTH, CapabilitySafeFormatter, bounded_log_text, redact_capabilities
 
 from app.utils.logging_config import (
     redact,
@@ -188,3 +189,73 @@ def test_request_identity_uses_route_template_and_ignores_supplied_id(app):
     request_id = response.headers['X-Request-ID']
     assert len(request_id) == 32 and int(request_id, 16) >= 0
     assert response.json['request_id'] == request_id
+
+
+# ── redaction cost and log text size (audit C-1) ───────────────────────────────
+# Whoever gets text into a log line chooses its length. With the earlier patterns 64 KB of
+# letters took about half a minute to redact, and four such lines stopped every web worker.
+
+LONG_TEXT_LENGTH = 64 * 1024
+REDACTION_SECONDS_ALLOWED = 2
+JWT = 'eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyX2lkIjoxfQ.abcDEF123456_-xyz'
+
+
+def seconds_to(action):
+    started = time.perf_counter()
+    result = action()
+    return time.perf_counter() - started, result
+
+
+@pytest.mark.parametrize('repeated, ending', [
+    ('A', ''),                # one run of scheme and local-part characters
+    ('aaaaaaaa.', '@'),       # the same run, ending as an address would
+    ('a-', ''),               # a word boundary at every other character
+    ('%41', ''),
+    ('a1', '://x'),
+])
+def test_redaction_time_grows_with_the_text_not_with_its_square(repeated, ending):
+    text = (repeated * LONG_TEXT_LENGTH)[:LONG_TEXT_LENGTH] + ending
+    elapsed, _ = seconds_to(lambda: redact(text))
+    assert elapsed < REDACTION_SECONDS_ALLOWED
+
+
+def test_length_limits_inside_the_patterns_leave_no_secret_behind():
+    beyond_scheme_limit = 'x' * 200 + '://test.invalid/api/reports/shared/Short-secret_Q?sig=Other-secret_R'
+    assert 'Short-secret_Q' not in redact_capabilities(beyond_scheme_limit)
+    assert 'Other-secret_R' not in redact_capabilities(beyond_scheme_limit)
+    assert redact('y' * 200 + '@example.com').endswith('y***@example.com')
+    # An address glued to the previous one is still masked: the search may start inside a run.
+    assert redact('a@b.com%2Cbob@example.org') == 'a***@b.com%***@example.org'
+    assert JWT not in redact(f'token -{JWT}')
+
+
+def test_oversized_log_text_keeps_whole_tokens_from_both_ends():
+    oversized = 'start ' + 'x' * (4 * MAX_LOG_TEXT_LENGTH) + ' /api/reports/shared/Short-secret_Q end'
+    bounded = bounded_log_text(oversized)
+    assert len(bounded) <= MAX_LOG_TEXT_LENGTH
+    assert bounded.startswith('start [') and bounded.endswith('characters omitted] /api/reports/shared/Short-secret_Q end')
+    assert bounded_log_text(bounded) == bounded
+    assert bounded_log_text('short') == 'short'
+    assert bounded_log_text('') == '' and bounded_log_text(None) is None
+
+
+def test_a_secret_cut_by_the_size_limit_leaves_no_piece_behind():
+    # Tokens fill the text, so each place where it is cut lies inside one. Half a token would
+    # not be recognised as one and would be written as it is.
+    text = ' '.join([JWT] * (4 * MAX_LOG_TEXT_LENGTH // len(JWT)))
+    record = logging.LogRecord('app', logging.ERROR, __file__, 1, text, (), None)
+    rendered = CapabilitySafeFormatter(None, redact).format(record)
+    assert '[redacted-token]' in rendered
+    header, payload, signature = JWT.split('.')
+    assert not any(piece in rendered for piece in (header[:8], payload[:8], signature[-8:]))
+
+
+def test_formatter_and_filter_bound_the_text_they_redact():
+    oversized = 'plain words nothing to redact ' * (LONG_TEXT_LENGTH // 30)
+    record = logging.LogRecord('app', logging.ERROR, __file__, 1, oversized, (), None)
+    record.exc_text = oversized
+    record.stack_info = oversized
+    rendered = CapabilitySafeFormatter(None, redact).format(record)
+    assert len(rendered) < 3 * MAX_LOG_TEXT_LENGTH  # message, traceback and stack, each bounded
+    RedactionFilter().filter(record)
+    assert len(record.getMessage()) <= MAX_LOG_TEXT_LENGTH and len(record.exc_text) <= MAX_LOG_TEXT_LENGTH

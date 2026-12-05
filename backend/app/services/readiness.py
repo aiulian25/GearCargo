@@ -15,9 +15,23 @@ import time
 from alembic.script import ScriptDirectory
 from werkzeug.wrappers import Response
 
+from app.services.proxy_trust import readable_address
+
 CACHE_SECONDS = 5
 PROBE_TIMEOUT = 4
 HEALTH_PATHS = frozenset(('/health', '/health/live', '/health/ready'))
+# Audit L-15: callers from elsewhere learn whether to send traffic, not what runs here or its version.
+PUBLIC_READINESS_FIELDS = ('ready', 'status')
+# A reverse proxy on this host connects from loopback too, but adds one of these.
+FORWARDING_HEADER_KEYS = frozenset(('HTTP_FORWARDED', 'HTTP_X_REAL_IP', 'HTTP_CF_CONNECTING_IP'))
+FORWARDING_HEADER_PREFIX = 'HTTP_X_FORWARDED_'
+
+
+def probe_on_this_host(environ):
+    """A probe from this host itself (docker exec, the CI boot check): a loopback peer, nothing forwarded."""
+    address = readable_address(environ.get('REMOTE_ADDR'))
+    forwarded = any(key in FORWARDING_HEADER_KEYS or key.startswith(FORWARDING_HEADER_PREFIX) for key in environ)
+    return address is not None and address.is_loopback and not forwarded
 
 
 def unavailable(reason):
@@ -120,6 +134,8 @@ class HealthMiddleware:
             payload = {'status': 'healthy' if path == '/health' else 'alive'}
             status = 200
         payload.update(app='GearCargo', version=_load_build_info().get('version', '0.0.0'))
+        if path == '/health/ready' and not probe_on_this_host(environ):
+            payload = {field: payload.get(field) for field in PUBLIC_READINESS_FIELDS}
         return Response(json.dumps(payload), status=status, mimetype='application/json', headers=headers)(environ, start_response)
 
 

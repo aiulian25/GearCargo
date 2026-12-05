@@ -6,6 +6,8 @@ from flask_wtf.csrf import generate_csrf, validate_csrf
 from wtforms.validators import ValidationError
 
 SAFE_METHODS = {'GET', 'HEAD', 'OPTIONS'}
+# A route authorized by the secret token in its link, which never reads cookies (audit L-10).
+LINK_TOKEN_AUTH = 'link-token'
 
 
 def _origin(value, *, referer=False):
@@ -85,6 +87,8 @@ def init_cookie_csrf(app, csrf):
         # Only an endpoint that actually authenticates the explicit credential
         # may bypass browser proof. An extra header cannot override cookie auth.
         if auth_kind == 'api-key' and request.headers.get('X-API-Key'):
+            return None
+        if auth_kind == LINK_TOKEN_AUTH and request.args.get('token'):
             return None
         if (auth_kind == 'bearer-or-cookie' and not has_auth_cookie
                 and len(auth) == 2 and auth[0].lower() == 'bearer'):

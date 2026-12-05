@@ -11,6 +11,9 @@
 set -euo pipefail
 
 IMAGE="ghcr.io/aiulian25/gearcargo:latest"
+# Compose mounts secrets/ read-only at /run/secrets; the app reads secrets/ as this user.
+BACKUP_PASSPHRASE_SECRET="/run/secrets/backup_passphrase"
+APP_UID=1000
 
 RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; BLUE=$'\033[0;34m'; NC=$'\033[0m'
 say()  { printf '%s\n' "$*"; }
@@ -40,7 +43,8 @@ ok "Image pulled"
 # ── .env + secrets (generated once, never overwritten) ──────
 mkdir -p secrets
 if [ ! -f .env ]; then
-    cp .env.example .env
+    # Readable by its owner only (audit L-11): every secret below goes into it.
+    ( umask 077; cp .env.example .env )
 
     say "${YELLOW}Generating secrets inside the image …${NC}"
     # --entrypoint python3 bypasses the s6 init so nothing else starts.
@@ -54,6 +58,7 @@ print("WTF_CSRF_SECRET_KEY="+t())
 print("ENCRYPTION_KEY="+Fernet.generate_key().decode())
 print("DB_PASSWORD="+secrets.token_urlsafe(24))
 print("REDIS_PASSWORD="+secrets.token_urlsafe(24))
+print("BACKUP_PASSPHRASE="+secrets.token_urlsafe(32))
 from py_vapid import Vapid
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 v=Vapid(); v.generate_keys()
@@ -75,11 +80,23 @@ print("VAPID_PUBLIC_KEY="+pub)
         [ -n "$line" ] || continue
         k="${line%%=*}"; v="${line#*=}"
         case "$k" in
-            VAPID_PRIVATE_KEY) printf '%s' "$v" > secrets/vapid_private_key; chmod 600 secrets/vapid_private_key ;;
+            VAPID_PRIVATE_KEY) ( umask 077; printf '%s' "$v" > secrets/vapid_private_key ); chmod 600 secrets/vapid_private_key ;;
+            # Audit L-16: system backups are encrypted from the start on a new install.
+            BACKUP_PASSPHRASE)
+                ( umask 077; printf '%s' "$v" > secrets/backup_passphrase ); chmod 600 secrets/backup_passphrase
+                set_env BACKUP_PASSPHRASE_FILE "$BACKUP_PASSPHRASE_SECRET" ;;
             * ) set_env "$k" "$v" ;;
         esac
     done <<< "$GEN"
     ok "Secrets generated (ENCRYPTION_KEY is a Fernet key; VAPID private key → secrets/vapid_private_key)"
+    warn "System backups are encrypted with secrets/backup_passphrase. Keep a copy of it somewhere else (a password manager): without it they cannot be restored."
+    current_uid="$(id -u)"
+    if [ "$current_uid" = "0" ]; then
+        chown -R "$APP_UID:$APP_UID" secrets
+        ok "secrets/ now belongs to user $APP_UID, the user the app reads it as"
+    elif [ "$current_uid" != "$APP_UID" ]; then
+        warn "The app reads secrets/ as user $APP_UID: run  sudo chown -R $APP_UID:$APP_UID secrets  (or push notifications and backups fail)."
+    fi
 
     # ── URL + port ──────────────────────────────────────────
     printf 'App URL (how you will reach GearCargo) [http://localhost:5000]: '
@@ -106,6 +123,9 @@ print("VAPID_PUBLIC_KEY="+pub)
     esac
 else
     ok ".env already exists — keeping it (no secrets changed)"
+    # Only reported: docker compose may run as another user than the file's owner.
+    [ -z "$(find .env \( -perm -040 -o -perm -004 \))" ] \
+        || warn ".env can be read by other users of this machine — run: chmod 600 .env"
     [ -f secrets/vapid_private_key ] || warn "secrets/vapid_private_key is missing — push notifications will be disabled."
 fi
 

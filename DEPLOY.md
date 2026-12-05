@@ -107,7 +107,7 @@ Copy the template (written by the image install in §2) and edit it — or let
 `./setup.sh` fill in every secret for you:
 
 ```bash
-cp .env.example .env
+cp .env.example .env && chmod 600 .env   # it will hold secrets: owner only
 nano .env     # or vi, micro, etc.  (full option list: examples/.env.reference)
 ```
 
@@ -203,7 +203,7 @@ USER_DOMAIN=
 
 Nothing to configure for the data volumes, on Synology or anywhere else. The image starts as root under s6-overlay, re-owns the data directories ([§3](#3-create-data-directories)), and runs each service under its own user through `s6-setuidgid`: gunicorn, the scheduler and the OCR workers as `gearcargo` (UID 1000), PostgreSQL as `postgres`, Redis as `redis`. Volume ownership does not depend on your host UID/GID, and there is no `PUID`/`PGID` setting.
 
-The push key is the exception. Compose mounts `secrets/vapid_private_key` with its host owner and mode (`setup.sh` writes it with mode 600), and the app reads it as UID 1000 when it starts. After `sudo ./setup.sh`, or when your host UID is not 1000, run `sudo chown 1000:1000 secrets/vapid_private_key` and then `docker compose restart gearcargo`; otherwise push notifications stay off, with no warning at startup.
+The push key and the backup passphrase are the exception. Compose mounts the `secrets/` folder read-only at `/run/secrets`, with the host owner and mode of its files (`setup.sh` writes `vapid_private_key` and `backup_passphrase` there with mode 600), and the app reads them as UID 1000. Compose starts without either file. Run with `sudo`, `setup.sh` hands `secrets/` to UID 1000 itself. Run as another user whose UID is not 1000, it says so: then run `sudo chown -R 1000:1000 secrets` and `docker compose restart gearcargo`; otherwise push notifications stay off, with no warning at startup, and system backups fail.
 
 Do not add a `user:` line to the compose file. s6-overlay must start as root to drop each service to its own user; with a `user:` line the services cannot switch users and first-boot database setup fails.
 
@@ -332,7 +332,9 @@ ADMIN_PASSWORD=YourStrongPassword123!
 3. The first account that registers becomes admin
 4. After that, registration closes automatically
 
-If `ADMIN_DOMAIN` is configured, you **must** register from the admin domain URL.
+If `ADMIN_DOMAIN` is configured, you **must** register from the admin domain URL, through the reverse proxy
+GearCargo trusts ([§9](#9-reverse-proxy-setup)); a request that reaches the app port directly is refused,
+because its client chooses the host it claims. Without such a proxy, use Option A.
 
 ---
 
@@ -364,15 +366,11 @@ docker compose pull
 docker compose up -d
 ```
 
-This starts three containers:
-- **gearcargo-backend** — the application (Flask + Gunicorn)
-- **gearcargo-db** — PostgreSQL 16 database
-- **gearcargo-redis** — Redis 7 cache and session store
-
-The backend will wait for the database and Redis to be healthy before starting, then:
-1. Apply database schema updates
-2. Verify all tables and columns exist
-3. Start the Gunicorn web server
+This starts one container, `gearcargo`, which runs PostgreSQL 16, Redis 7, the application (Flask +
+Gunicorn), the scheduler and the backup jobs. At each start it:
+1. Waits until its database accepts queries
+2. Applies pending database schema updates (with a dump first, see [§10](#10-updating-to-a-new-version))
+3. Starts the Gunicorn web server
 
 ---
 
@@ -381,14 +379,12 @@ The backend will wait for the database and Redis to be healthy before starting, 
 Wait about 60-90 seconds for the health checks to pass, then:
 
 ```bash
-# Check all containers are healthy
+# Check the container is healthy
 docker compose ps
 
-# Expected output:
-# NAME                STATUS                  IMAGE
-# gearcargo-backend   Up 2 minutes (healthy)  ghcr.io/aiulian25/gearcargo:latest
-# gearcargo-db        Up 2 minutes (healthy)  postgres:16-alpine
-# gearcargo-redis     Up 2 minutes (healthy)  redis:7-alpine
+# Expected output (abridged):
+# NAME        IMAGE                                STATUS
+# gearcargo   ghcr.io/aiulian25/gearcargo:latest   Up 2 minutes (healthy)
 ```
 
 Test the health endpoint:
@@ -397,26 +393,21 @@ Test the health endpoint:
 curl http://localhost:5000/health
 ```
 
-Check the backend logs for any errors:
+Check the logs for any errors:
 
 ```bash
-docker compose logs backend
+docker compose logs gearcargo
 ```
 
-A successful startup shows:
+A successful startup includes:
 
 ```
-Starting GearCargo...
-Fixing volume permissions...
-Waiting for database...
-ok
-Database is ready.
-Applying database schema updates...
-All tables and columns verified.
-Database setup complete.
-[INFO] Booting worker with pid: 10
-[INFO] Booting worker with pid: 11
-...
+[migrate] Waiting for database to accept queries (127.0.0.1:5432)...
+[migrate] Database ready (accepting queries, not in recovery).
+[migrate] Recovering any interrupted restore before schema changes ...
+[migrate] Running flask db upgrade ...
+[migrate] Database setup complete.
+... [INFO] Booting worker with pid: ...
 ```
 
 ---
@@ -434,6 +425,16 @@ Database setup complete.
 ## 9. Reverse Proxy Setup
 
 For production use with HTTPS, put a reverse proxy in front of GearCargo.
+
+The app answers with a few synchronous workers and gives each request up to 360 seconds, so a client
+that sends its request slowly holds a worker that long. An instance reachable from the internet belongs
+behind a proxy that buffers requests (Caddy and nginx do by default), with `APP_BIND_IP=127.0.0.1` so the
+port is reachable only through it.
+
+Then tell GearCargo which proxy may report the visitor's address, or every visitor counts as the proxy
+(shared rate limits, one IP block for everyone). For a proxy on this host that reaches `127.0.0.1:5000`
+(the examples below), set `TRUSTED_PROXY_COUNT=1` with `APP_BIND_IP=127.0.0.1`, as `setup.sh` does. For a
+proxy container or another machine, set `TRUSTED_PROXIES` to its address or network.
 
 **Caddy (simplest — auto HTTPS):**
 
@@ -466,7 +467,7 @@ server {
 }
 ```
 
-> **Important:** The `X-Forwarded-Host` header is what GearCargo uses for domain-based access control. Your reverse proxy **must** pass the original `Host` header through. Caddy does this automatically. For Nginx, the `proxy_set_header X-Forwarded-Host $host;` line is essential.
+> **Important:** For domain-based access control GearCargo reads the host from the `Host` header, or from `X-Forwarded-Host` when the request comes from a proxy named in `TRUSTED_PROXY_COUNT` or `TRUSTED_PROXIES` (above); from anyone else that header is ignored. Your reverse proxy **must** set both itself, so a visitor cannot choose them: Caddy does this automatically; for Nginx keep the `proxy_set_header Host $host;` and `proxy_set_header X-Forwarded-Host $host;` lines. With `ADMIN_DOMAIN` set, the first registration is accepted only through such a trusted proxy.
 
 **Two-domain setup** (admin + user):
 
@@ -504,14 +505,42 @@ cd ~/gearcargo
 # Pull the new image
 docker compose pull
 
-# Recreate the backend with the new image
+# Recreate the container with the new image
 docker compose up -d --force-recreate
 
 # Check logs for schema-update output
-docker compose logs -f backend
+docker compose logs -f gearcargo
 ```
 
+`:latest` is the newest release; pushes to the main branch publish `:main` instead. To stay on one version,
+use its tag (for example `ghcr.io/aiulian25/gearcargo:1.11.1`) in `docker-compose.yml`.
+
 The entrypoint automatically applies database schema updates on every startup, so changes land seamlessly.
+
+When updates are pending on an existing database, it first writes a dump of it to
+`volumes/backups/pre-migration/pre-migration-<UTC time>-<previous revision>.dump` (PostgreSQL custom
+format, owner-only) and keeps the newest three. With system-backup encryption on (`BACKUP_PASSPHRASE_FILE`,
+see [docs/BACKUP_ENCRYPTION.md](docs/BACKUP_ENCRYPTION.md)), it is kept only encrypted with that
+passphrase, as `….dump.tar.gz.gcb`. That dump is the way back from an update. Restore it while the new
+version is still running (the previous image refuses a database the update has changed), then put the
+previous release's version tag in `docker-compose.yml` and recreate the container.
+
+An encrypted dump needs unpacking first. This writes the plain `.dump` next to it; delete that after the
+restore:
+
+```bash
+docker compose exec -u gearcargo gearcargo sh -c 'cd /app/volumes/backups/pre-migration && python /app/backup_crypto.py decrypt --passphrase-file "$BACKUP_PASSPHRASE_FILE" --input "$1" --output restore.tar.gz && tar -xzf restore.tar.gz && rm restore.tar.gz' sh <dump file>.dump.tar.gz.gcb
+```
+
+Then restore the `.dump`:
+
+```bash
+docker compose exec gearcargo sh -c 'pg_restore --single-transaction --clean --if-exists --dbname="$DATABASE_URL" /app/volumes/backups/pre-migration/<dump file>.dump'
+```
+
+The restore replaces every table in the dump; a table the update added stays, so drop it before updating
+again. If the dump fails, for example on a full disk, the update stops before changing anything and the
+new version does not start until there is room. `PRE_MIGRATION_DUMP=false` in `.env` skips it.
 
 ---
 
@@ -520,27 +549,24 @@ The entrypoint automatically applies database schema updates on every startup, s
 **Manual backup:**
 
 ```bash
-# Database dump
-docker compose exec db pg_dump -U gearcargo gearcargo | gzip > backup_$(date +%Y%m%d).sql.gz
+# Database dump (PostgreSQL custom format)
+docker compose exec -T gearcargo sh -c 'pg_dump --format=custom "$DATABASE_URL"' > gearcargo_$(date +%Y%m%d).dump
 
 # Volumes (attachments, uploads)
 tar czf volumes_$(date +%Y%m%d).tar.gz volumes/attachments volumes/uploads volumes/logs
 ```
 
-**Manual restore:**
+**Manual restore** (the container stays running: its database lives inside it):
 
 ```bash
-# Stop backend
-docker compose stop backend
-
-# Restore database
-gunzip -c backup_20260320.sql.gz | docker compose exec -T db psql -U gearcargo gearcargo
+# Restore database: copy the dump into volumes/backups/ first
+docker compose exec gearcargo sh -c 'pg_restore --single-transaction --clean --if-exists --dbname="$DATABASE_URL" /app/volumes/backups/gearcargo_20260320.dump'
 
 # Restore volumes
 tar xzf volumes_20260320.tar.gz
 
-# Start backend
-docker compose start backend
+# Restart so the app starts from the restored data
+docker compose restart gearcargo
 ```
 
 > GearCargo also has a built-in backup feature accessible from the admin panel (Settings → Backups), which saves backups to the `volumes/backups` directory.
@@ -552,7 +578,7 @@ docker compose start backend
 ### Container keeps restarting
 
 ```bash
-docker compose logs backend --tail 50
+docker compose logs gearcargo --tail 50
 ```
 
 **Common errors:**
@@ -561,8 +587,8 @@ docker compose logs backend --tail 50
 |-------|-------|-----|
 | `Read-only file system: '/app/volumes/logs'` | Missing logs volume mount | Add `./volumes/logs:/app/volumes/logs` to compose volumes |
 | `Permission denied: 'security_audit.log'` | Wrong ownership on volumes | `sudo chown -R 1000:1000 volumes/logs` |
-| `Connection refused` to database | DB not ready yet | Wait — entrypoint retries for 60 seconds |
-| `FATAL: password authentication failed` | Wrong `DB_PASSWORD` | Wipe `volumes/db` and restart to re-initialize |
+| `Connection refused` to database | DB not ready yet | Wait — the start retries for two minutes |
+| `FATAL: password authentication failed` | `DB_PASSWORD` differs from the one the database was created with | Put the original `DB_PASSWORD` back in `.env`. Only on a new install with no data: delete `volumes/pgdata` and restart to re-initialize |
 | `NanoCPUs can not be set, as your kernel does not support CPU CFS scheduler` | Synology/older kernels lack CFS | Remove all `deploy:` resource limit blocks from compose |
 
 ### Redis health check fails
@@ -592,7 +618,7 @@ docker compose restart gearcargo
 If domain-based access control is enabled and you get "Access denied for this domain":
 - Admins must use the `ADMIN_DOMAIN` URL
 - Regular users must use the `USER_DOMAIN` URL
-- Check your reverse proxy is passing the correct `Host` / `X-Forwarded-Host` header
+- Check your reverse proxy is passing the correct `Host` / `X-Forwarded-Host` header; `X-Forwarded-Host` counts only from a proxy named in `TRUSTED_PROXY_COUNT` or `TRUSTED_PROXIES`
 
 ---
 
@@ -650,9 +676,8 @@ automatically (no PUID/PGID juggling), and it carries no hard resource limits
    ```
    > If Docker CLI isn't handy, download the files on your PC and upload via DSM File Station.
 
-5. **Configure `.env`** — run `sudo ./setup.sh` to generate all secrets (then
-   `sudo chown 1000:1000 secrets/vapid_private_key` and `sudo docker compose restart gearcargo`,
-   or push notifications stay off; see [§4.4](#44-user--group-ids-important-for-synology--nas)), **or** copy
+5. **Configure `.env`** — run `sudo ./setup.sh` to generate all secrets (it hands `secrets/` to
+   UID 1000, the app's user; see [§4.4](#44-user--group-ids-important-for-synology--nas)), **or** copy
    `.env.example` to `.env` and edit it. Set `APP_PORT=5050` (DSM uses 5000/5001) and
    point `APP_URL` / `CORS_ORIGINS` at your Synology. See [Section 4](#4-configure-environment-variables):
    ```bash
@@ -808,7 +833,7 @@ mkdir -p ~/gearcargo && cd ~/gearcargo
 docker run --rm ghcr.io/aiulian25/gearcargo:latest install > gearcargo-install.sh
 sh gearcargo-install.sh        # writes docker-compose.yml, .env.example, setup.sh
 
-cp .env.example .env && nano .env    # or run ./setup.sh to generate everything
+cp .env.example .env && chmod 600 .env && nano .env    # or run ./setup.sh to generate everything
 mkdir -p secrets && nano secrets/vapid_private_key   # setup.sh does this for you
 
 docker compose up -d
@@ -827,6 +852,19 @@ Data lives under `./volumes/`:
 4 gunicorn workers + cron). Tune with `PG_SHARED_BUFFERS`, `REDIS_MAXMEMORY`,
 `GUNICORN_WORKERS` in `.env`.
 
+**Database roles:** the app signs in with the role from `DATABASE_URL`, an ordinary
+role that owns its database and may create databases (system restore checks an
+upload in a temporary one); it is not a superuser. The superuser is `postgres`; it
+has no password and is reached only through the container's postgres account:
+
+```bash
+docker compose exec -u postgres gearcargo psql -h /tmp -d gearcargo
+```
+
+A database created by an earlier version, where the app's role was the superuser,
+is switched over once at the first start of this version (`[postgres-setup]` lines
+in the log); `DATABASE_URL` stays as it is.
+
 ### 15.2 Dual-mode (external database / Redis)
 
 The same image also works with an **external** PostgreSQL or Redis. Point the URL
@@ -838,6 +876,10 @@ REDIS_URL=redis://:pass@redis.internal:6379/0
 ```
 
 You can also force it explicitly with `EMBEDDED_DB=false` / `EMBEDDED_REDIS=false`.
+Give the app an ordinary role that owns its database, with `CREATEDB` for system
+restore; it needs no superuser rights. The external server must be PostgreSQL 16, the
+version the image bundles and tests: the image's `pg_dump` 16 cannot dump a newer server,
+so system backups and the pre-migration dump ([§10](#10-updating-to-a-new-version)) would fail.
 
 ### 15.3 Backups
 
@@ -848,6 +890,11 @@ the in-app Backup page restores from. Disable with `BACKUP_ENABLED=false`. Run o
 ```bash
 docker compose exec gearcargo /etc/gearcargo/scripts/run-backup.sh manual
 ```
+
+While it runs, a backup needs free space in `./volumes/backups` for a copy of all
+attachments and uploads plus the finished archive; it uses no memory for them. When a
+scheduled backup still fails after its last retry, every administrator gets a push
+notice.
 
 These archives are on the same disk as the data. To keep a second copy on a NAS
 share or another disk, mount it into the container and set `BACKUP_MIRROR_FOLDER`;

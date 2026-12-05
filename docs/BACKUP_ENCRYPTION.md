@@ -4,7 +4,8 @@ GearCargo supports two explicit artifact states. **Unencrypted** JSON, ZIP and
 system tar.gz files are readable by anyone who obtains them. **Encrypted** files
 end in `.gcb` (for example, `.zip.gcb` or `.tar.gz.gcb`) and require their original
 backup passphrase. Plaintext remains the default for existing installations;
-upgrading does not encrypt old files. HTTPS protects transfer, not stored copies.
+upgrading does not encrypt old files. New installs made with `setup.sh` encrypt
+system archives ([below](#system-archives-administrators)). HTTPS protects transfer, not stored copies.
 Use access-restricted encrypted destination storage even when artifact encryption
 is enabled. CSV spreadsheet exports remain unencrypted.
 
@@ -59,7 +60,17 @@ a passphrase also prevents fallback to plaintext if an encrypted file was rename
 
 ## System archives (administrators)
 
-Set `BACKUP_PASSPHRASE_FILE` to the **container path** of a separately mounted,
+A new install made with `setup.sh` encrypts system archives from the start: it writes a random passphrase
+to `secrets/backup_passphrase` (mode 600), the shipped Compose file mounts the `secrets/` folder read-only at
+`/run/secrets`, and `.env` sets `BACKUP_PASSPHRASE_FILE=/run/secrets/backup_passphrase`. Keep a copy of the
+passphrase outside the server; without it those archives cannot be restored. An existing install keeps its
+setting. To switch it on, write a passphrase to `secrets/backup_passphrase` with mode 600, set
+`BACKUP_PASSPHRASE_FILE=/run/secrets/backup_passphrase` in `.env` (with a Compose file that mounts `./secrets`
+there, as the shipped one does) and recreate the container. The app reads the file as UID 1000; on another host
+UID run `sudo chown -R 1000:1000 secrets`. The dump written before an update with pending migrations is then
+kept only encrypted with the same passphrase (`….dump.tar.gz.gcb`); DEPLOY.md §10 shows how to restore it.
+
+Otherwise, set `BACKUP_PASSPHRASE_FILE` to the **container path** of a separately mounted,
 readable secret file containing the passphrase, with an optional final newline.
 Do not mount the key under attachments, uploads or backups. Compose passes this
 path to GearCargo; you must supply the corresponding read-only mount, for example

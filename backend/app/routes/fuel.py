@@ -289,6 +289,9 @@ def delete_fuel_entry(current_user, entry_id):
     
     vehicle_id = entry.vehicle_id
     previous_position = (entry.date, entry.id)
+    from app.routes.attachments import documents_deletion_requested, remove_attachments
+    if documents_deletion_requested():
+        remove_attachments(entry.attachments)
     db.session.delete(entry)
     db.session.flush()
     _recalculate_vehicle_current_mileage(current_user.id, vehicle_id)

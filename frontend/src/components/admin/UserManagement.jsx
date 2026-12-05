@@ -301,10 +301,13 @@ export default function UserManagement() {
                     )}
                   </div>
                   <p className="text-xs text-(--color-text-secondary) truncate">{user.email}</p>
-                  <div className="flex items-center gap-4 mt-2 text-xs text-(--color-text-muted)">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-2 text-xs text-(--color-text-muted)">
                     <span className="flex items-center gap-1">
                       {Icons.car}
                       {user.vehicle_count || 0}{user.vehicle_limit ? `/${user.vehicle_limit}` : ''} {t('admin.vehicles') || 'vehicles'}
+                    </span>
+                    <span>
+                      {user.storage_used_human}{user.storage_limit_human ? ` / ${user.storage_limit_human}` : ''} {t('admin.storage') || 'storage'}
                     </span>
                     <span>
                       {t('admin.joined') || 'Joined'} {formatDate(user.created_at)}

@@ -16,10 +16,14 @@ revive a revoked session. A database error is never interpreted as a cache miss.
 Issuance must commit before a token is delivered. Refresh atomically revokes the
 old session and creates its replacement, preserving the original absolute
 expiry and offline identity. Concurrent refreshes of one session have one winner.
+In the web client, the tabs and the installed app of one browser take turns (Web
+Locks): a tab whose turn comes after another refresh finds the session working and
+does not refresh again, so the person is not signed out.
 Single-device eviction and issuance commit together. Logout and bulk invalidation
-commit revocation before best-effort Redis cleanup. Both password-reset paths
-commit the password change with revocation, so a failed revocation cannot leave
-the password changed while reporting a failed reset. Expired rows can be pruned;
+commit revocation before best-effort Redis cleanup. A password reset (every
+session) and a password change (every session but the one making the change)
+commit the new password with revocation, so a failed revocation cannot leave
+the password changed while reporting a failure. Expired rows can be pruned;
 recent revocation records remain available until expiry or daily cleanup.
 
 ## Browser proof and rate limiting

@@ -13,6 +13,7 @@ from app.models import BackupSchedule, User
 DEFAULT_LANGUAGE = 'en'
 EXTERNAL_COPY_FAILED = 'external-copy-failed'
 MIRROR_FAILING = 'mirror-failing'
+SYSTEM_BACKUP_FAILED = 'system-backup-failed'
 NOTICE_TAG_PREFIX = 'backup-'
 NOTICE_DATA = {'type': 'backup', 'status': 'failure', 'url': '/settings'}
 
@@ -36,6 +37,17 @@ NOTICE_TEXT = {
         'es': ('La segunda copia de seguridad está fallando',
                'La copia al segundo almacenamiento sigue fallando. Las copias nuevas se quedan solo en este '
                'servidor. Comprueba que el almacenamiento esté conectado y permita escribir.'),
+    },
+    SYSTEM_BACKUP_FAILED: {
+        'en': ('Server backup failed',
+               'The scheduled full backup of the server failed on every attempt. '
+               'Check the free disk space and the server log.'),
+        'ro': ('Backupul serverului a eșuat',
+               'Backupul complet programat al serverului a eșuat la fiecare încercare. '
+               'Verifică spațiul liber pe disc și jurnalul serverului.'),
+        'es': ('La copia del servidor ha fallado',
+               'La copia completa programada del servidor ha fallado en todos los intentos. '
+               'Comprueba el espacio libre en disco y el registro del servidor.'),
     },
 }
 
@@ -73,8 +85,18 @@ def notify_external_copy_failed(user_id):
         _send(user, EXTERNAL_COPY_FAILED)
 
 
+def _tell_administrators(notice):
+    for administrator in User.query.filter_by(is_admin=True, is_active=True).all():
+        _send(administrator, notice)
+
+
 @_best_effort
 def notify_mirror_failing():
     """Every administrator hears that the second copy has stopped working."""
-    for administrator in User.query.filter_by(is_admin=True, is_active=True).all():
-        _send(administrator, MIRROR_FAILING)
+    _tell_administrators(MIRROR_FAILING)
+
+
+@_best_effort
+def notify_system_backup_failed():
+    """Every administrator hears that a scheduled full backup failed on its last attempt."""
+    _tell_administrators(SYSTEM_BACKUP_FAILED)

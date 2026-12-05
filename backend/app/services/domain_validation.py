@@ -15,7 +15,7 @@ from sqlalchemy import Boolean, Date, DateTime, Float, Integer, JSON, Numeric, S
 from sqlalchemy.orm import Session
 
 from app.utils.entryparse import (
-    InvalidFieldError, INVALID_NUMBER_KEY, INVALID_DATE_KEY, REQUIRED_FIELD_KEY,
+    InvalidFieldError, INVALID_NUMBER_KEY, INVALID_DATE_KEY, REQUIRED_FIELD_KEY, check_plausible_date,
     parse_amount, parse_optional_int, parse_currency_code, parse_iso_date, parse_recognized_currency_code,
 )
 
@@ -114,9 +114,13 @@ def validate_field(model, field, value, *, exact=False):
         elif isinstance(typ, DateTime):
             if not isinstance(value, datetime):
                 value = datetime.fromisoformat(value.replace('Z', '+00:00'))
+            if not exact:
+                check_plausible_date(value.date())
         elif isinstance(typ, Date):
             if not isinstance(value, date):
                 value = parse_iso_date(value)
+            if not exact:
+                check_plausible_date(value.date() if isinstance(value, datetime) else value)
         elif isinstance(typ, JSON):
             json.dumps(value, allow_nan=False)
             if field in {'service_types', 'repair_types'}:

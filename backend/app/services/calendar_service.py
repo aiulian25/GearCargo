@@ -8,6 +8,7 @@ from flask import current_app
 from typing import Optional, Dict, List, Any, Tuple
 import logging
 import ipaddress
+import socket
 from urllib.parse import urlparse
 import caldav
 from icalendar import Calendar, Event, Alarm
@@ -239,6 +240,56 @@ def _is_allowed_caldav_url(url: str) -> bool:
     return False
 
 
+# Audit L-8: CalDAV servers on the local network. With several accounts, the three answers of a
+# connection test (authentication failed / not found / unavailable) would let any account look
+# around the operator's network, so CALDAV_ALLOW_LOCAL_NETWORK decides: empty or 'auto' allows them
+# while the instance has a single account, 'true' always, any other value never.
+AUTOMATIC_LOCAL_NETWORK = ('', 'auto')
+ALLOW_LOCAL_NETWORK = 'true'
+SINGLE_ACCOUNT = 1
+DEFAULT_PORTS = {'http': 80, 'https': 443}
+LOCAL_NETWORK_DISABLED_KEY = 'calendar.source.local_network_disabled'
+LOCAL_NETWORK_DISABLED_MESSAGE = 'Calendar servers on the local network are turned off on this instance.'
+
+
+def local_network_allowed() -> bool:
+    from app.models import User
+    setting = str(current_app.config.get('CALDAV_ALLOW_LOCAL_NETWORK') or '').strip().lower()
+    if setting == ALLOW_LOCAL_NETWORK:
+        return True
+    if setting not in AUTOMATIC_LOCAL_NETWORK:
+        return False
+    return User.query.count() <= SINGLE_ACCOUNT
+
+
+def _url_port(parsed) -> Optional[int]:
+    try:
+        return parsed.port or DEFAULT_PORTS.get(parsed.scheme)
+    except ValueError:
+        return None
+
+
+def _resolved_addresses(host: str, port: Optional[int]) -> List[str]:
+    try:
+        return [info[4][0] for info in socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)]
+    except (OSError, UnicodeError, ValueError):
+        return []  # Unresolvable: connecting to it fails anyway.
+
+
+def _targets_local_network(url: str) -> bool:
+    """A local name, or an address that is not public, also when a name resolves to one."""
+    from app.routes.backup import _ip_is_internal
+    parsed = urlparse(url or '')
+    host = (parsed.hostname or '').lower().rstrip('.')
+    if _host_is_private_or_local(host):
+        return True
+    return any(_ip_is_internal(address) for address in _resolved_addresses(host, _url_port(parsed)))
+
+
+def local_network_refused(url: str) -> bool:
+    return not local_network_allowed() and _targets_local_network(url)
+
+
 def get_user_calendar_sources(user, include_secrets: bool = False) -> List[Dict[str, Any]]:
     """Return normalized calendar sources for the user with legacy fallback."""
     preferences = user.preferences or {}
@@ -323,6 +374,8 @@ def validate_calendar_source(source: Dict[str, Any]) -> Optional[str]:
         return 'calendar.source.invalid_url'
     if not _is_allowed_caldav_url(url):
         return 'calendar.source.https_required'
+    if local_network_refused(url):
+        return LOCAL_NETWORK_DISABLED_KEY
     if not username or len(username) > 255:
         return 'calendar.source.invalid_username'
 
@@ -391,6 +444,9 @@ class CalendarService:
         """Connect to the CalDAV server."""
         if not self.is_configured:
             return False, "Calendar not configured"
+        # Also for saved sources: the setting or the number of accounts may have changed since.
+        if local_network_refused(self.source.get('url', '')):
+            return False, LOCAL_NETWORK_DISABLED_MESSAGE
         
         try:
             password = decrypt_password(self.source.get('password') or '')

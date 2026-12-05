@@ -9,8 +9,12 @@ tell which style produced it.
 The message keys already exist in en/ro/es under the ``validation.*`` namespace.
 """
 
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+
+from dateutil.relativedelta import relativedelta
+
+from app.utils.timeutils import utc_today
 
 # ISO 4217 code snapshot from the system iso-codes dataset (iso_4217.json).
 # Unknown/test markers XXX/XTS are not usable currencies. The existing client
@@ -59,6 +63,19 @@ def parse_iso_date(value):
         return datetime.fromisoformat(str(value).replace('Z', '+00:00')).date()
     except (TypeError, ValueError):
         raise InvalidFieldError(INVALID_DATE_KEY, 'Invalid date format')
+
+
+# Audit L-3: the dates a record may carry. Others are typing mistakes (year 1, a two-digit
+# year), and the expense ledger counts no insurance instalment before EARLIEST_DATE.
+EARLIEST_DATE = date(1900, 1, 1)
+LATEST_YEARS_AHEAD = 50
+
+
+def check_plausible_date(value):
+    """Refuse a date before EARLIEST_DATE or more than LATEST_YEARS_AHEAD years from today."""
+    latest = utc_today() + relativedelta(years=LATEST_YEARS_AHEAD)
+    if not EARLIEST_DATE <= value <= latest:
+        raise InvalidFieldError(INVALID_DATE_KEY, f'Date must be between {EARLIEST_DATE.isoformat()} and {latest.isoformat()}')
 
 
 def parse_optional_date(value):

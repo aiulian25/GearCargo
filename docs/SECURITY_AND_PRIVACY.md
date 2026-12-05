@@ -67,6 +67,9 @@ same-host HTTPS proxy, set `APP_BIND_IP=127.0.0.1`. Other proxy topologies requi
 appropriate firewall/private-network access. Read [the Compose ports and mounts](../docker-compose.yml),
 [PostgreSQL startup/shutdown](../docker/rootfs/etc/gearcargo/scripts/postgres-run.sh)
 and [Redis startup](../docker/rootfs/etc/gearcargo/scripts/redis-run.sh).
+The app's database role is an ordinary owner of its database, not a superuser; the
+superuser `postgres` has no password and is reached only as the container's postgres
+account ([setup](../docker/rootfs/etc/gearcargo/scripts/postgres-setup.sh)).
 A crash/forced stop can still require database recovery. Production Compose sets
 no hard CPU/memory cap; development Compose has limits. Set capacity for your host.
 No production start/stop, read-only-root boot, TLS or firewall test was performed
@@ -88,17 +91,25 @@ and [decoder tests](../backend/tests/test_image_decoder_limits.py).
 
 ## Network and proxy boundaries
 
-CalDAV intentionally permits LAN/loopback HTTP endpoints and requires HTTPS for
-public hosts. Its validator rejects known metadata names and certain IP literals.
+CalDAV permits LAN/loopback endpoints (HTTP too) while the instance has a single
+account, and requires HTTPS for public hosts. With several accounts, a connection
+test would let any of them look around this network, so local names, addresses that
+are not public and names resolving to one are refused unless
+`CALDAV_ALLOW_LOCAL_NETWORK=true` (`false` refuses them always). The check is repeated
+before every connection but does not pin the resolved address, so it does not stop
+DNS rebinding. Its validator rejects known metadata names and certain IP literals.
 It is not a complete DNS-resolution, redirect or network-egress boundary. Use trusted destinations, authenticated TLS
 where needed and an egress policy appropriate to your network. Do not describe
 this as blocking all private/internal destinations.
 
 Evidence: [CalDAV policy](../backend/app/services/calendar_service.py) and
 [tests](../backend/tests/test_caldav_url_policy.py). External backup destinations
-have a separate [resolve/validate/pin policy](../backend/app/routes/backup.py) and
-[SSRF tests](../backend/tests/test_backup_ssrf.py); that stronger policy must not
-be attributed to every integration.
+and Web Push deliveries have a separate [resolve/validate/pin policy](../backend/app/routes/backup.py)
+(HTTPS to public addresses only, connected to the address checked, no redirects; the
+shared range 100.64.0.0/10 of carrier-grade NAT and Tailscale is not public) with
+[SSRF tests](../backend/tests/test_backup_ssrf.py) and
+[push tests](../backend/tests/test_push_endpoint_policy.py); that stronger policy must
+not be attributed to every integration.
 
 No CalDAV server or SMTP delivery was exercised for this documentation change.
 
@@ -124,6 +135,10 @@ and records revocation. With ordinary notifications still enabled,
 [`get_effective_notification_email`](../backend/app/models/user.py) falls back to
 the account email. Use notification preferences or unsubscribe to opt out;
 account recovery/verification and security messages are separate workflows.
+The unsubscribe link in each email only asks: opening it, as a mail scanner does,
+changes nothing. Notifications go off on its POST, from the page's button or from a
+mail client's RFC 8058 one-click request (`List-Unsubscribe-Post`); the token in
+the link authorizes it, without cookies or a CSRF token.
 [Token tests](../backend/tests/test_verification_token_hashing.py) exercise custom
 address verification; [unsubscribe-token tests](../backend/tests/test_unsubscribe_token_hashing.py)
 cover token storage/replay, not every email-client behavior.
@@ -142,9 +157,6 @@ does not change that meaning.
 
 Known implementation limits are intentionally documented, not fixed here:
 
-- The unsubscribe route handles a public token-bearing **GET** link. The sender
-  advertises a `List-Unsubscribe-Post` header, but the route has no POST handler;
-  do not claim RFC 8058 one-click POST support.
 - Verification endpoints check recent consent rows, but resends do not append a
   send-attempt record. This does not establish a strict three-sends-per-hour
   guarantee. General route limits still depend on limiter configuration.

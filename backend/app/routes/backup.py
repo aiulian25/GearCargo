@@ -43,7 +43,7 @@ from app.services.backup_schema import (
 
 from app.services import restore_transaction as restore_tx
 from app.services import backup_encryption as backup_crypto
-from app.services import backup_mirror
+from app.services import backup_mirror, account_storage
 from app.services.system_restore_budget import Budget, CHUNK
 
 backup_bp = Blueprint('backup', __name__)
@@ -724,6 +724,9 @@ def save_backup_to_disk(user, zip_buffer, include_attachments=True):
     suffix = '.zip.gcb' if backup_crypto.is_encrypted(zip_buffer) else '.zip'
     filename = f'{safe_app}_{safe_user}_{timestamp}{suffix}'
     filepath = os.path.join(user_folder, filename)
+    position = zip_buffer.tell()
+    account_storage.ensure_room(user, zip_buffer.seek(0, os.SEEK_END) - position, replacing=filepath)
+    zip_buffer.seek(position)
     
     # Write file
     backup_crypto.atomic_write(zip_buffer, filepath,
@@ -736,15 +739,21 @@ def save_backup_to_disk(user, zip_buffer, include_attachments=True):
 
 
 def _ip_is_internal(ip_str: str) -> bool:
-    """True if *ip_str* is a private / loopback / link-local / reserved /
-    multicast / unspecified address (i.e. NOT safe to reach outbound).
+    """True if *ip_str* is not a public address (i.e. NOT safe to reach outbound):
+    private / loopback / link-local / reserved / multicast / unspecified, or any
+    other range that is not globally reachable, such as the shared address space
+    100.64.0.0/10 that holds cloud metadata services (audit L-7). Multicast counts
+    as global in ``ipaddress``, hence both tests. An IPv4-mapped IPv6 address is
+    judged as its IPv4 address, whatever the Python version.
 
     Unparseable input is treated as internal (fail closed)."""
     try:
         addr = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
-    return (addr.is_private or addr.is_loopback or addr.is_link_local
+    if addr.version == 6 and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return (not addr.is_global or addr.is_private or addr.is_loopback or addr.is_link_local
             or addr.is_reserved or addr.is_multicast or addr.is_unspecified)
 
 
@@ -778,8 +787,8 @@ def _is_allowed_webdav_url(url: str) -> bool:
 
     Rules:
     - Scheme must be 'https' — no plain-HTTP WebDAV.
-    - IP address literals in private / loopback / link-local / reserved /
-      multicast ranges are blocked entirely.  This rejects the obvious direct
+    - IP address literals that are not public (``_ip_is_internal``) are
+      blocked entirely.  This rejects the obvious direct
       SSRF via cloud metadata endpoints (169.254.169.254, 100.100.100.200,
       fd00::ec2:…) and RFC-1918 internal services at the front door.
 
@@ -1286,36 +1295,14 @@ def get_backup_status(current_user):
                 created = datetime.fromtimestamp(stat.st_mtime, timezone.utc)
                 raw_backups.append({
                     'filename': f,
-                    'filepath': filepath,
                     'size': stat.st_size,
                     'mtime': stat.st_mtime,
                     'created': created,
                     **backup_crypto.file_protection(filepath),
                 })
 
-    # Deduplicate: if multiple files share the same size AND were created within
-    # the same minute (race-condition duplicates from multi-worker gunicorn),
-    # keep only the oldest one (first written) and auto-delete the rest.
-    seen = {}  # key -> kept entry
-    duplicates_to_delete = []
-    for entry in sorted(raw_backups, key=lambda x: x['mtime']):
-        # A damaged envelope must also remain available for recovery/diagnosis.
-        minute_key = (entry['filename'] if entry['encrypted'] or entry['filename'].lower().endswith('.gcb') else
-                      (entry['size'], entry['created'].strftime('%Y%m%d%H%M')))
-        if minute_key not in seen:
-            seen[minute_key] = entry
-        else:
-            duplicates_to_delete.append(entry)
-
-    for dup in duplicates_to_delete:
-        try:
-            os.remove(dup['filepath'])
-            current_app.logger.info(f"Removed duplicate backup: {dup['filename']}")
-        except Exception as e:
-            current_app.logger.warning(f"Could not remove duplicate backup {dup['filename']}: {e}")
-
     available_backups = []
-    for entry in sorted(seen.values(), key=lambda x: x['mtime'], reverse=True):
+    for entry in sorted(raw_backups, key=lambda x: x['mtime'], reverse=True):
         label = _backup_display_label(entry['filename'], entry['created'])
         available_backups.append({
             'filename': entry['filename'],
@@ -1487,6 +1474,12 @@ def export_data(current_user):
         backup.completed_at = datetime.now(timezone.utc)
         db.session.commit()
         return _schema_error_response(exc)
+    except account_storage.StorageLimitReached as exc:
+        backup.status = 'failed'
+        backup.error_message = str(exc)
+        backup.completed_at = datetime.now(timezone.utc)
+        db.session.commit()
+        raise
     except Exception as e:
         backup.status = 'failed'
         # S12: Store a generic sentinel in the DB field — never expose raw exception
@@ -1523,6 +1516,8 @@ def import_data(current_user):
         security_audit.data_import(current_user.id, current_user.email, 'unknown', success=False)
         current_app.logger.error(f'Backup import JSON error: {e}')
         return jsonify({'error': 'Invalid backup file format. Please ensure the file is a valid JSON or ZIP backup.'}), 400
+    except account_storage.StorageLimitReached:
+        raise
     except Exception as e:
         security_audit.data_import(current_user.id, current_user.email, 'unknown', success=False)
         current_app.logger.error(f'Backup import failed: {e}')
@@ -1686,6 +1681,8 @@ def import_lubelog(current_user):
         # S12: ValueError from lubelog_import is always a safe user-facing validation
         # message (e.g. "No vehicles found"). Still log it but pass through as-is.
         return jsonify({'error': 'LubeLogger import validation failed. Check that the file is a valid LubeLogger backup ZIP.'}), 400
+    except account_storage.StorageLimitReached:
+        raise
     except Exception as e:
         db.session.rollback()
         security_audit.data_import(current_user.id, current_user.email, 'lubelog', success=False)
@@ -1834,7 +1831,7 @@ def _perform_personal_restore(user, data, prepared, merge_mode, media=None, arch
         names = _attachment_restore_paths(prepared, media)
         folder = os.path.join(get_attachment_folder(), str(user.id))
         photos = {}
-        planned = set()
+        planned = {}
         media_paths = {}
         for (collection, source_id), item in media.items():
             decision = plan.actions[(collection, source_id)]
@@ -1870,9 +1867,11 @@ def _perform_personal_restore(user, data, prepared, merge_mode, media=None, arch
                 path = os.path.join(get_uploads_folder(), 'vehicles', filename)
                 photos[source_id] = filename
             media_paths[(collection, source_id)] = path
-            if path not in planned:
-                journal.stage_file(archive.read(item['member']), path)
-                planned.add(path)
+            planned.setdefault(path, (collection, item))
+        account_storage.ensure_room(user, sum(item['size'] for collection, item in planned.values()
+                                              if collection == 'attachments'))
+        for path, (_, item) in planned.items():
+            journal.stage_file(archive.read(item['member']), path)
         journal.data['db_started'] = True
         journal.save('importing')
         restore_tx.lock_database_transaction()
@@ -1915,9 +1914,9 @@ def _perform_personal_restore(user, data, prepared, merge_mode, media=None, arch
             from app.services.attachment_consistency import AttachmentParentError
             if isinstance(exc, AttachmentParentError):
                 raise BackupSchemaError(exc.error, 'attachments.' + (exc.field or 'parent')) from None
-            if isinstance(exc, BackupSchemaError):
-                # Destination-dependent schema conflicts are discovered during
-                # import. Report them only after recovery confirms rollback.
+            if isinstance(exc, (BackupSchemaError, account_storage.StorageLimitReached)):
+                # Destination-dependent schema conflicts and a full account are discovered
+                # during import. Report them only after recovery confirms rollback.
                 raise
             raise restore_tx.RestoreFailure(journal.data['id'], 'rolled_back') from None
     imported['recovery'] = {'id': journal.data['id'], 'state': 'completed'}
@@ -1968,26 +1967,31 @@ def restore_from_json(user, file, merge_mode='merge'):
         return _restore_failure_response(exc)
 
 
+def _read_backup_archive(zf):
+    """Validate a personal ZIP backup completely, before it is stored or restored."""
+    _check_zip_budget(zf)
+    if 'backup_data.json' not in zf.namelist():
+        raise BackupSchemaError('Invalid backup file: missing backup_data.json')
+    raw = zf.read('backup_data.json')
+    data = json.loads(raw.decode('utf-8'))
+    prepared = prepare_backup(data)
+    if prepared.version not in LEGACY_VERSIONS and 'manifest.json' not in zf.namelist():
+        raise BackupSchemaError('Version-4 ZIP is missing its manifest.', 'manifest')
+    if 'manifest.json' in zf.namelist():
+        manifest = json.loads(zf.read('manifest.json').decode('utf-8'))
+        if prepared.version not in LEGACY_VERSIONS:
+            if not isinstance(manifest, dict) or manifest.get('version') != prepared.version:
+                raise BackupSchemaError('Manifest and data versions disagree.', 'manifest')
+            if manifest.get('checksum') != calculate_checksum(raw):
+                raise BackupSchemaError('Backup data failed its integrity check.', 'manifest.checksum')
+    return data, prepared, _backup_media(zf, data, prepared)
+
+
 def restore_from_zip(user, file, merge_mode='merge'):
     """Validate the complete archive, stage files, then publish and commit once."""
     try:
         with restore_tx.activity_guard(exclusive=True), zipfile.ZipFile(BytesIO(file.read()), 'r') as zf:
-            _check_zip_budget(zf)
-            if 'backup_data.json' not in zf.namelist():
-                raise BackupSchemaError('Invalid backup file: missing backup_data.json')
-            raw = zf.read('backup_data.json')
-            data = json.loads(raw.decode('utf-8'))
-            prepared = prepare_backup(data)
-            if prepared.version not in LEGACY_VERSIONS and 'manifest.json' not in zf.namelist():
-                raise BackupSchemaError('Version-4 ZIP is missing its manifest.', 'manifest')
-            if 'manifest.json' in zf.namelist():
-                manifest = json.loads(zf.read('manifest.json').decode('utf-8'))
-                if prepared.version not in LEGACY_VERSIONS:
-                    if not isinstance(manifest, dict) or manifest.get('version') != prepared.version:
-                        raise BackupSchemaError('Manifest and data versions disagree.', 'manifest')
-                    if manifest.get('checksum') != calculate_checksum(raw):
-                        raise BackupSchemaError('Backup data failed its integrity check.', 'manifest.checksum')
-            media = _backup_media(zf, data, prepared)
+            data, prepared, media = _read_backup_archive(zf)
             _fingerprint_media(prepared, media)
             preview = _personal_import_review(user, prepared)
             if preview is not None:
@@ -2072,6 +2076,8 @@ def restore_from_storage(current_user, filename):
                                           (request.get_json(silent=True) or {}).get('passphrase'))
     except backup_crypto.BackupEncryptionError as exc:
         return _encryption_error(exc)
+    except account_storage.StorageLimitReached:
+        raise
     except Exception as e:
         current_app.logger.error(f'Restore from storage failed: {e}')
         return jsonify({'error': 'Restore failed. Please try again later.'}), 500
@@ -2375,6 +2381,12 @@ def run_backup_now(current_user):
         
         return jsonify(response_data)
     
+    except account_storage.StorageLimitReached as exc:
+        backup.status = 'failed'
+        backup.error_message = str(exc)
+        backup.completed_at = datetime.now(timezone.utc)
+        db.session.commit()
+        raise
     except Exception as e:
         backup.status = 'failed'
         # S12: Never store raw exception text in the DB — it is returned via to_dict().
@@ -2731,11 +2743,15 @@ def restore_from_external(current_user):
                 raise backup_crypto.BackupEncryptionError('Use a ZIP backup for external restore.')
             if data.get('preview') not in (True, 'true'):
                 user_folder = os.path.join(get_backup_folder(), str(current_user.id))
+                local_copy = os.path.join(user_folder, filename)
+                account_storage.ensure_room(current_user, len(file_content), replacing=local_copy)
                 os.makedirs(user_folder, exist_ok=True)
-                backup_crypto.atomic_write(BytesIO(file_content), os.path.join(user_folder, filename))
+                backup_crypto.atomic_write(BytesIO(file_content), local_copy)
             return restore_from_zip(current_user, plaintext, merge_mode)
     except backup_crypto.BackupEncryptionError as exc:
         return _encryption_error(exc)
+    except account_storage.StorageLimitReached:
+        raise
     except requests.exceptions.Timeout:
         return jsonify({'error': 'Download timed out. The external server did not respond in time.'}), 504
     except requests.exceptions.RequestException as e:
@@ -2770,9 +2786,8 @@ def upload_backup(current_user):
             if inner_format != 'zip':
                 raise backup_crypto.BackupEncryptionError('Use a ZIP backup for stored uploads.')
             with zipfile.ZipFile(plaintext, 'r') as zf:
-                _check_zip_budget(zf)
-                if 'backup_data.json' not in zf.namelist():
-                    return jsonify({'error': 'Invalid backup file: missing backup_data.json'}), 400
+                _read_backup_archive(zf)
+        account_storage.ensure_room(current_user, len(content))
 
         # Save to backup storage
         backup_folder = get_backup_folder()
@@ -2807,6 +2822,8 @@ def upload_backup(current_user):
     except ValueError as e:
         # M6: decompression-bomb rejection — surface the specific reason.
         return jsonify({'error': str(e)}), 400
+    except account_storage.StorageLimitReached:
+        raise
     except Exception as e:
         current_app.logger.error(f'Upload backup failed: {e}')
         return jsonify({'error': 'Upload failed'}), 500

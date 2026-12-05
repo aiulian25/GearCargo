@@ -117,6 +117,18 @@ startup recovery, system archives and operator instructions. Checksums detect
 accidental corruption, not authenticity or encryption. Existing ZIP size/path
 safeguards remain.
 
+## Storage per account
+
+Each account that is not an administrator may keep `USER_STORAGE_LIMIT_MB` (default
+10 GB, `0` turns it off) of attachments and stored backups together. A new file that
+would go over it is refused with HTTP 413 and code `STORAGE_LIMIT_REACHED`: an
+attachment, a stored upload, a scheduled backup, Back up now, an export saved to
+storage, the local copy of an external restore, and the files a restore or import
+adds. Nothing is deleted to make room. A full backup holds every attachment, so
+keeping ten needs about twelve times the attachments. Administrators see each
+account's usage in User Management. A stored upload passes the same checks as a
+restore before it is kept.
+
 ## Restore result
 
 All personal restore entry points (upload, stored backup and external ZIP) return

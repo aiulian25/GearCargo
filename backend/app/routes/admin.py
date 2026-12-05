@@ -5,6 +5,7 @@ GearCargo - Admin Routes
 from datetime import datetime, timedelta, timezone
 from flask import Blueprint, request, jsonify, current_app
 from sqlalchemy import func, desc
+from sqlalchemy.exc import IntegrityError
 
 from app import db
 from app.utils.entryparse import (
@@ -13,9 +14,24 @@ from app.utils.entryparse import (
     parse_optional_int,
 )
 from app.models import User, Vehicle, Entry, Backup, ActivityLog, BlockedIP, BlockedDevice
-from app.routes.auth import admin_required, MIN_PASSWORD_LENGTH
+from app.routes.auth import admin_required, MIN_PASSWORD_LENGTH, _identity_field_error
+from app.routes.backup import format_file_size
+from app.services import account_storage
+from app.services.administrators import lock_administrators
 
 admin_bp = Blueprint('admin', __name__)
+ADMIN_CREATE_TEXT_FIELDS = ('email', 'password', 'username', 'display_name')
+
+
+def _storage_usage(user):
+    """The account's attachments plus stored backups, and its limit (None when it is not limited)."""
+    used = account_storage.used_bytes(user.id)
+    limit = account_storage.limit_for(user)
+    return {
+        'storage_used': used,
+        'storage_used_human': format_file_size(used),
+        'storage_limit_human': format_file_size(limit) if limit else None,
+    }
 
 
 @admin_bp.route('/scheduler', methods=['GET'])
@@ -98,7 +114,7 @@ def get_users(current_user):
     ) if listed_user_ids else {}
 
     return jsonify({
-        'users': [u.to_dict(vehicle_count=vehicle_counts.get(u.id, 0))
+        'users': [{**u.to_dict(vehicle_count=vehicle_counts.get(u.id, 0)), **_storage_usage(u)}
                   for u in users.items],
         'total': users.total,
         'pages': users.pages,
@@ -111,6 +127,10 @@ def get_users(current_user):
 def create_user(current_user):
     """Create a new user (admin only)."""
     data = request.get_json()
+    if not isinstance(data, dict) or any(
+            data.get(field) is not None and not isinstance(data[field], str) for field in ADMIN_CREATE_TEXT_FIELDS):
+        return jsonify({'error': 'Email, password, user name and display name must be text',
+                        'message_key': 'validation.invalidText'}), 400
     
     # Validate required fields
     if not data.get('email') or not data.get('password'):
@@ -122,8 +142,14 @@ def create_user(current_user):
     if len(data['password']) < MIN_PASSWORD_LENGTH:
         return jsonify({'error': f'Password must be at least {MIN_PASSWORD_LENGTH} characters'}), 400
 
+    # Audit L-6: the checks register makes, so that any text is no longer taken as an e-mail address.
+    email = data['email'].strip().lower()
+    email_error = _identity_field_error(email=email)
+    if email_error:
+        return email_error
+
     # Check if email already exists
-    if User.query.filter_by(email=data['email'].lower()).first():
+    if User.query.filter_by(email=email).first():
         return jsonify({'error': 'Email already registered'}), 400
     
     # Parse display_name into first_name and last_name
@@ -134,6 +160,10 @@ def create_user(current_user):
         parts = display_name.split(' ', 1)
         first_name = parts[0]
         last_name = parts[1] if len(parts) > 1 else None
+    username = data.get('username') or email.split('@')[0]
+    field_error = _identity_field_error(username=username, first_name=first_name, last_name=last_name)
+    if field_error:
+        return field_error
     
     # Parse vehicle_limit. R4-32: junk from the admin form used to reach int()
     # and escape as a 500.
@@ -150,8 +180,8 @@ def create_user(current_user):
 
     # Create new user
     user = User(
-        email=data['email'].lower(),
-        username=data.get('username', data['email'].split('@')[0]),
+        email=email,
+        username=username,
         first_name=first_name,
         last_name=last_name,
         is_admin=bool(data.get('is_admin', False)),
@@ -162,7 +192,13 @@ def create_user(current_user):
     user.must_change_password = True  # S25: admin-set passwords are temporary; force change on first login
     
     db.session.add(user)
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        # User names are unique too, and only the e-mail address is checked above.
+        db.session.rollback()
+        return jsonify({'error': 'Username or email already registered',
+                        'message_key': 'auth.usernameOrEmailTaken'}), 409
     
     # Log user creation
     ActivityLog.log(
@@ -220,6 +256,13 @@ def update_user(current_user, user_id):
     
     data = request.get_json()
     
+    # Audit L-14: a change that could leave no active administrator is decided and committed under the
+    # administrator lock, so two administrators removing each other at once cannot both pass the count.
+    if 'is_admin' in data or 'is_active' in data:
+        lock_administrators()
+        db.session.refresh(user)
+    admin_status_changed = False
+
     # Handle is_admin field with security checks
     if 'is_admin' in data:
         new_is_admin = bool(data['is_admin'])
@@ -230,17 +273,7 @@ def update_user(current_user, user_id):
             if admin_count <= 1:
                 return jsonify({'error': 'Cannot remove admin status from the last admin'}), 400
         
-        # Log admin status changes
-        if user.is_admin != new_is_admin:
-            ActivityLog.log(
-                event_type='admin_status_change',
-                event_category='admin',
-                user_id=current_user.id,
-                description=f'Admin status for {user.email} changed to {new_is_admin} by {current_user.email}',
-                success=True,
-                extra_data={'target_user_id': user.id, 'new_is_admin': new_is_admin}
-            )
-        
+        admin_status_changed = user.is_admin != new_is_admin
         user.is_admin = new_is_admin
     
     # Handle is_active field with security checks
@@ -269,6 +302,17 @@ def update_user(current_user, user_id):
     
     db.session.commit()
     
+    # Logged once committed: ActivityLog.log commits too, which would release the lock before the change.
+    if admin_status_changed:
+        ActivityLog.log(
+            event_type='admin_status_change',
+            event_category='admin',
+            user_id=current_user.id,
+            description=f'Admin status for {user.email} changed to {user.is_admin} by {current_user.email}',
+            success=True,
+            extra_data={'target_user_id': user.id, 'new_is_admin': user.is_admin}
+        )
+
     return jsonify({
         'message': 'User updated',
         'user': user.to_dict()
@@ -284,7 +328,10 @@ def delete_user(current_user, user_id):
     if user.id == current_user.id:
         return jsonify({'error': 'Cannot delete your own account'}), 400
     
-    # SECURITY: Prevent deleting the last admin
+    # SECURITY: Prevent deleting the last admin. Audit L-14: decided under the administrator lock,
+    # which the deletion's commit releases.
+    lock_administrators()
+    db.session.refresh(user)
     if user.is_admin:
         admin_count = User.query.filter_by(is_admin=True, is_active=True).count()
         if admin_count <= 1:

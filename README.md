@@ -31,7 +31,6 @@ A comprehensive vehicle management Progressive Web App (PWA) for tracking fuel c
   </tr>
   <tr>
     <td width="50%" valign="top"><img src="docs/screenshots/change-password.png" alt="Change password"><br><sub><b>Change password</b></sub></td>
-    <td width="50%" valign="top"><img src="docs/screenshots/security-questions.png" alt="Security questions"><br><sub><b>Security questions</b></sub></td>
   </tr>
 </table>
 
@@ -176,8 +175,9 @@ for each area, including the [upgrade boundary](docs/SECURITY_AND_PRIVACY.md#upg
   (AES-128-CBC plus HMAC-SHA256). This does not encrypt the whole database or
   uploads. Backup artifact encryption is optional; JSON/ZIP/tar.gz files
   are unencrypted by default, and CSV exports remain unencrypted. See [backup protection](docs/BACKUP_ENCRYPTION.md).
-- **Outbound services** — LAN/loopback CalDAV endpoints are deliberately
-  allowed. URL checks reject certain dangerous literals/metadata destinations;
+- **Outbound services** — LAN/loopback CalDAV endpoints are allowed while the
+  instance has a single account (`CALDAV_ALLOW_LOCAL_NETWORK` decides otherwise).
+  URL checks reject certain dangerous literals/metadata destinations;
   they are not a private-network firewall or a complete DNS-rebinding defense.
 - **Container boundary** — the bundled Compose root filesystem is writable.
   The supervisor starts as root and drops service privileges; capability
@@ -205,7 +205,7 @@ for each area, including the [upgrade boundary](docs/SECURITY_AND_PRIVACY.md#upg
 - Attachment import linked to corresponding entries
 - **Import deduplication** — prevents duplicate entries on re-import
 - **Backup deduplication** — eliminates duplicate attachment files in ZIP exports
-- **Configurable upload limit** — up to 200 MB by default (adjustable via `MAX_UPLOAD_SIZE_MB`)
+- **Configurable upload limit** — backup files up to 200 MB by default (adjustable via `MAX_UPLOAD_SIZE_MB`)
 
 ### Integrations
 - **Gethomepage widget** — customapi widget with vehicle stats, service records, reminders
@@ -267,15 +267,15 @@ HTTPS. On this machine, `http://localhost:<APP_PORT>` also works when that exact
 `APP_URL` (while `CSRF_TRUSTED_ORIGINS` is empty) or an entry in `CSRF_TRUSTED_ORIGINS`; see
 [Sign-in fails with "Login failed" or "Request verification failed"](#sign-in-fails-with-login-failed-or-request-verification-failed).
 
-Client IP addresses (rate limits, IP blocks, audit log) follow `TRUSTED_PROXY_COUNT`:
-`setup.sh` writes `1` for a proxy on this host and `0` (no proxy: forwarded headers
-are ignored) otherwise, and the default `auto` trusts one proxy hop only from a
-non-public address (loopback, Docker, LAN or Tailscale). If your proxy runs on
-another machine on your LAN or Tailscale network, change the `0` that `setup.sh`
-wrote to `auto`. Behind a CDN or a proxy on a public address, set the number of
-proxies; a log `WARNING` (once per worker) names the setting when traffic contradicts it.
+Client IP addresses (rate limits, IP blocks, audit log) come from `X-Forwarded-For`
+only when you name the proxy; nothing is trusted by default. `setup.sh` writes
+`TRUSTED_PROXY_COUNT=1` for a proxy on this host (with the port bound to `127.0.0.1`,
+so only that proxy can reach it) and `0` otherwise. For a proxy in a Docker network,
+on another machine or on Tailscale, put its address or network in `TRUSTED_PROXIES`.
+Behind a CDN plus a proxy, also set `TRUSTED_PROXY_COUNT=2`. The former value `auto`
+trusts nobody. A log `WARNING` names the setting when traffic contradicts it.
 
-> **Prefer to do it by hand?** `cp .env.example .env`, fill the `REQUIRED` block
+> **Prefer to do it by hand?** `cp .env.example .env && chmod 600 .env`, fill the `REQUIRED` block
 > (see [Credential Generation](#credential-generation)), `mkdir -p secrets` and add
 > your VAPID key, then `docker compose up -d`.
 >
@@ -292,7 +292,7 @@ docker compose -f docker-compose.dev.yml up -d --build   # rebuilds from this ch
 
 `setup.sh` initialises and migrates `./volumes/pgdata` with the published image, and migrations
 have no automatic downgrade. For a checkout older than `:latest`, skip `setup.sh` and start from
-an empty `./volumes`: `cp .env.example .env`, fill the `REQUIRED` block
+an empty `./volumes`: `cp .env.example .env && chmod 600 .env`, fill the `REQUIRED` block
 ([Credential Generation](#credential-generation)), add `secrets/vapid_private_key`, then run the
 last two commands. `docker-compose.dev.yml` publishes the port on every interface; it ignores
 `APP_BIND_IP`.
@@ -345,7 +345,9 @@ tracebacks. Gunicorn suppresses raw request targets in debug messages and raw
 HTTP-parser error details. `LOG_FORMAT=json` still produces valid application
 JSON; `LOG_REDACT_PII=false` disables optional email/IP masking but **does not
 disable capability redaction**. Traceback locations and exception types remain
-available. This is URL/header sanitation, not a guarantee that arbitrary code
+available. A message, traceback or stack longer than 16 KB is logged with its
+start and its end; a note in between says how many characters were left out.
+This is URL/header sanitation, not a guarantee that arbitrary code
 can safely log a bare secret: do not log credentials, request bodies or tokens.
 The separate restricted `security_audit` log retains its existing PII policy.
 
@@ -576,8 +578,10 @@ VAPID_PUBLIC_KEY=your-vapid-public-key
 VAPID_PRIVATE_KEY=your-vapid-private-key
 VAPID_SUBJECT=mailto:admin@yourdomain.com
 
-# Reverse proxy: auto = 1 hop from a non-public (loopback/Docker/LAN/Tailscale) proxy only; 0 = direct; N = N proxies
-TRUSTED_PROXY_COUNT=auto
+# Reverse proxy: list its address or network; empty = no proxy (forwarded headers ignored)
+TRUSTED_PROXIES=
+# Proxies in the chain (empty = 1 with TRUSTED_PROXIES); without a list, N trusts every address
+TRUSTED_PROXY_COUNT=
 
 # GeoIP (optional — download GeoLite2-City.mmdb from MaxMind)
 GEOIP_DB_PATH=
@@ -616,6 +620,8 @@ ADMIN_PASSWORD=YourSecurePassword123!
 
 **Security Notes:**
 - **Change default password immediately after first login!**
+- Until it is changed, the account can only read its profile, change the password and sign out; the API answers
+  every other request with 403 `PASSWORD_CHANGE_REQUIRED`. The same applies to accounts an administrator creates.
 - Password must be at least 8 characters
 - The admin user has full admin privileges (`is_admin=true`)
 - After login, update credentials in Settings → Account
@@ -636,14 +642,14 @@ If no `ADMIN_EMAIL`/`ADMIN_PASSWORD` environment variables are set:
 3. **The first user to register automatically becomes the admin**
 4. After an admin exists, public self-registration is automatically disabled
 
-**Security Note:** This method is bootstrap-only and should be completed immediately after deployment. If `ADMIN_DOMAIN` is configured, first registration is only accepted from that domain.
+**Security Note:** This method is bootstrap-only and should be completed immediately after deployment. If `ADMIN_DOMAIN` is configured, first registration is only accepted from that domain, through a reverse proxy named in `TRUSTED_PROXIES` or `TRUSTED_PROXY_COUNT`.
 
 ### Verifying Admin Status
 
 After creating the admin, verify in the logs:
 
 ```bash
-docker compose logs backend | grep -i admin
+docker compose logs gearcargo | grep -i admin
 
 # Expected output:
 # Default admin user created: admin@yourdomain.com
@@ -685,10 +691,12 @@ The admin user can:
 | `ADMIN_PASSWORD` | Optional | Auto-create admin password | - |
 | `MAIL_ENABLED` | Optional | Enable email features | `false` |
 | `VAPID_PUBLIC_KEY` | Optional | Push notification public key | - |
-| `VAPID_PRIVATE_KEY` | Optional | Push notification private key (prefer Docker secret) | - |
-| `MAX_UPLOAD_SIZE_MB` | Optional | Max file upload size in MB | `200` |
+| `VAPID_PRIVATE_KEY` | Optional | Push notification private key (prefer the file `secrets/vapid_private_key`) | - |
+| `MAX_UPLOAD_SIZE_MB` | Optional | Largest backup file that can be uploaded (restore, import, stored backups), in MB. Other requests are limited to 2 MB, pictures and documents to 10 MB (avatars 2 MB) | `200` |
+| `USER_STORAGE_LIMIT_MB` | Optional | Attachments plus stored backups each account may keep, in MB; uploads and new stored backups over it are refused. Administrators are not limited; `0` turns it off | `10240` (10 GB) |
 | `GUNICORN_WORKERS` | Optional | Gunicorn worker process count | `4` |
-| `TRUSTED_PROXY_COUNT` | Optional | Proxy hops whose `X-Forwarded-*` headers set the client IP: `auto` = one hop, only from a non-public (loopback, private, link-local or Tailscale/CGNAT) peer; `0` = none (direct); `N` = N hops from every peer | `auto` |
+| `TRUSTED_PROXIES` | Optional | Addresses or networks (comma-separated) of the proxies whose `X-Forwarded-*` headers set the client IP; nobody else's are used | empty (none) |
+| `TRUSTED_PROXY_COUNT` | Optional | Proxy hops in the chain (`2` = CDN + proxy; empty = 1 with `TRUSTED_PROXIES`). Without `TRUSTED_PROXIES`, `N` trusts N hops from every address: only when nothing but the proxy reaches the app port. `auto` (former default) trusts nobody | empty (none) |
 | `GEOIP_DB_PATH` | Optional | Container path to GeoLite2-City.mmdb for login country detection | empty |
 | `WIDGET_CORS_ORIGINS` | Optional | CORS origin allowlist for widget API endpoints | `*` |
 | `BACKUP_KEEP_LAST` | Optional | Number of daily/weekly backup archives to retain | `7` |
@@ -962,7 +970,8 @@ gearcargo/
 │   │   ├── services/         # Background services
 │   │   ├── templates/        # Email templates
 │   │   └── utils/            # Utilities
-│   └── requirements.txt
+│   ├── requirements.in       # Allowed version ranges
+│   └── requirements.txt      # Exact, hashed versions (pip-compile), installed everywhere
 ├── frontend/
 │   ├── src/
 │   │   ├── pages/            # React pages
@@ -1049,29 +1058,30 @@ does not undo schema changes.
 ### Container won't start
 ```bash
 # Check logs
-docker compose logs backend
+docker compose logs gearcargo
 
 # Check web-process liveness (restart-oriented)
 docker compose ps
 
-# Restart all services
+# Recreate the container
 docker compose down && docker compose up -d
 ```
 
 ### Database connection errors
 ```bash
-# Check if DB is healthy
-docker compose exec db pg_isready -U gearcargo
+# Check if the database accepts connections (it runs inside the gearcargo container)
+docker compose exec gearcargo sh -c 'pg_isready -d "$DATABASE_URL"'
 
-# Check DB logs
-docker compose logs db
+# PostgreSQL's messages are in the container log
+docker compose logs gearcargo --tail 100
 ```
 
 ### Monitoring and deployment readiness
 
 Use `/health/live` for restart checks and `/health/ready` for traffic/deployment gates.
 Readiness checks current database/schema, required Redis stores and background consumers;
-HTTP 200 may report `degraded` when background work is unavailable. The legacy `/health`
+HTTP 200 may report `degraded` when background work is unavailable; which component, and the
+version, are shown only to probes from the host itself (for example `docker exec`). The legacy `/health`
 answers like `/health/live` and reports no dependency state. See [health policy, bounds and upgrade steps](docs/HEALTH_CHECKS.md).
 
 ### Redis connection errors
@@ -1082,8 +1092,8 @@ The GC-026 upgrade requires one fresh sign-in for existing sessions; see
 [session availability and upgrade steps](docs/SESSION_AVAILABILITY.md).
 
 ```bash
-# Test Redis connection
-docker compose exec redis redis-cli -a \$REDIS_PASSWORD ping
+# Test Redis connection (Redis runs inside the gearcargo container)
+docker compose exec gearcargo sh -c 'redis-cli -u "$REDIS_URL" ping'
 ```
 
 ### Permission errors on volumes

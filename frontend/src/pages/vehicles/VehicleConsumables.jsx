@@ -8,6 +8,8 @@ import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import { useDateFormat } from '../../hooks/useDateFormat'
 import { Skeleton, SkeletonList } from '../../components/ui/Skeleton'
 import EmptyState from '../../components/ui/EmptyState'
+import { useConfirm } from '../../components/ui/ConfirmDialog'
+import { documentsChoice, deleteRequestConfig } from '../../utils/expenseDocuments'
 
 const Icons = {
   back: (
@@ -50,6 +52,7 @@ export default function VehicleConsumables() {
   const { id } = useParams()
   const navigate = useNavigate()
   const { t } = useTranslation()
+  const askToConfirm = useConfirm()
   const { formatCurrency } = useCurrency()
 
   const [vehicle, setVehicle] = useState(null)
@@ -79,9 +82,13 @@ export default function VehicleConsumables() {
 
   const handleDelete = async (entry) => {
     const label = t(`consumableTypes.${entry.consumable_type}`) || entry.consumable_type
-    if (!window.confirm((t('consumables.deleteConfirm') || 'Delete this {item} entry?').replace('{item}', label))) return
+    const answer = await askToConfirm({
+      title: (t('consumables.deleteConfirm') || 'Delete this {item} entry?').replace('{item}', label),
+      confirmLabel: t('common.delete'), ...documentsChoice(entry, t),
+    })
+    if (!answer) return
     try {
-      await consumableApi.delete(entry.id, mutationOptions(entry))
+      await consumableApi.delete(entry.id, deleteRequestConfig(mutationOptions(entry), answer))
       setEntries((prev) => prev.filter((e) => e.id !== entry.id))
       toast.success(t('consumables.deleted') || 'Consumable deleted')
     } catch (err) {

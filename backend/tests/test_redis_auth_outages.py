@@ -284,14 +284,27 @@ def test_concurrent_refresh_can_replace_old_session_only_once(app, user, cache, 
     assert UserSession.query.filter_by(revoked=False).count() == 1
 
 
-@pytest.mark.parametrize('route', ['/api/auth/password-reset/verify','/api/auth/password/recover/reset'])
-def test_password_reset_and_revocation_roll_back_together(app,user,cache,fail_session_sql,monkeypatch,route):
+def test_password_reset_and_revocation_roll_back_together(app,user,cache,fail_session_sql,monkeypatch):
     access,_ = issue(app,user)
     reset = user.generate_reset_token(); db.session.commit()
     monkeypatch.setattr(auth,'validate_password_strength',lambda _: (True,[],100,'strong'))
     fail_session_sql.add('UPDATE')
-    response = app.test_client().post(route,json={'token':reset,'reset_token':reset,'new_password':'NewStrongerPass123!'})
+    response = app.test_client().post('/api/auth/password-reset/verify',json={'token':reset,'new_password':'NewStrongerPass123!'})
     assert response.status_code == 503
     fail_session_sql.clear(); db.session.refresh(user)
     assert user.check_password('StrongPass123!') and not user.check_password('NewStrongerPass123!')
     assert me(app,access).status_code == 200
+
+
+def test_password_change_and_revocation_roll_back_together(app,user,cache,fail_session_sql,monkeypatch):
+    """M-3: the new password and the end of the other sessions commit together, or neither does."""
+    access,_ = issue(app,user)
+    other,_ = issue(app,user)
+    monkeypatch.setattr(auth,'validate_password_strength',lambda _: (True,[],100,'strong'))
+    fail_session_sql.add('UPDATE')
+    response = app.test_client().put('/api/auth/password',headers={'Authorization':'Bearer '+access},
+                                     json={'current_password':'StrongPass123!','new_password':'NewStrongerPass123!'})
+    assert response.status_code == 503
+    fail_session_sql.clear(); db.session.refresh(user)
+    assert user.check_password('StrongPass123!') and not user.check_password('NewStrongerPass123!')
+    assert me(app,other).status_code == 200

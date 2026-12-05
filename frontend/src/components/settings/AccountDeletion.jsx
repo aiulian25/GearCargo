@@ -15,6 +15,7 @@ const OFFLINE_CHANGES_PATH = '/settings#offline-changes'
 const TOO_MANY_REQUESTS_STATUS = 429
 const SERVICE_UNAVAILABLE_STATUS = 503
 const AUTH_UNAVAILABLE_CODE = 'AUTH_UNAVAILABLE'
+const SERVER_BUSY_CODE = 'SERVER_BUSY'
 const CODE_INVALID_MESSAGE_KEY = 'profile.deleteAccountCodeInvalid'
 
 // Six digits are an authenticator code; anything else is tried as a backup code.
@@ -32,12 +33,18 @@ function deletionMayHaveCommitted(requestError) {
   return response?.status === SERVICE_UNAVAILABLE_STATUS && response.data?.code === AUTH_UNAVAILABLE_CODE
 }
 
+// The instance-wide deletion lease was busy: other requests or jobs were still running
+// after the server's short wait (SERVER_BUSY), or a restore was (recovery).
+function deletionLeaseBusy(response) {
+  if (response?.status !== SERVICE_UNAVAILABLE_STATUS) return false
+  return response.data?.code === SERVER_BUSY_CODE || Boolean(response.data?.recovery)
+}
+
 function refusalMessage(requestError, t) {
   const response = requestError?.response
   if (response?.status === TOO_MANY_REQUESTS_STATUS) return t('profile.deleteAccountTooManyAttempts')
   if (deletionMayHaveCommitted(requestError)) return t('profile.deleteAccountMayHaveCompleted')
-  // The instance-wide deletion lease was busy: other requests or a restore were running.
-  if (response?.status === SERVICE_UNAVAILABLE_STATUS && response.data?.recovery) return t('profile.deleteAccountBusy')
+  if (deletionLeaseBusy(response)) return t('profile.deleteAccountBusy')
   return serverMessage(requestError, t)
 }
 

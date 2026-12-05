@@ -47,8 +47,8 @@ sbom:
 
 ## Audit Python dependencies for known CVEs (needs: pip install pip-audit)
 audit-py:
-	@echo "==> pip-audit on backend/requirements.txt..."
-	pip-audit -r backend/requirements.txt --desc
+	@echo "==> pip-audit on backend/requirements.txt and backend/requirements-pip.txt..."
+	pip-audit -r backend/requirements.txt -r backend/requirements-pip.txt --desc
 
 ## Audit frontend dependencies for known CVEs (npm audit, fails on high+)
 audit-js:

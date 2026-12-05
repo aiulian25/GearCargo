@@ -1,0 +1,137 @@
+"""M-9: the scheduled system backup stages on the backups volume — never in /tmp, which is RAM in the container —
+and the administrators hear when its last attempt fails."""
+from datetime import datetime
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import tarfile
+import time
+
+from sqlalchemy import update
+
+from app import db
+from app.models import JobRun, User
+from app.services import backup_notices
+from app.services.scheduler_ownership import MAX_ATTEMPTS, run_due_job
+from tests.test_scheduler_coordination import definition
+
+SCRIPT = Path(__file__).resolve().parents[2] / 'scripts/docker-backup.sh'
+STAGING_PREFIX = '.staging.'
+OCCURRENCE = '20280101_030000'
+DAY_SECONDS = 24 * 60 * 60
+MINUTE_SECONDS = 60
+TIMEOUT_SECONDS = 30
+JOB_NAME = 'system_backup_daily'
+POSTGRESQL_URL = 'postgresql://gearcargo:fixture@127.0.0.1:5432/gearcargo'
+ARCHIVE_MEMBERS = {'manifest.json', 'database/database.sql.gz', 'media/attachments/receipt.pdf',
+                   'media/uploads/vehicles/car.jpg'}
+# Records where tempfile would put its files, and stands in for encryption and verification.
+CRYPTO_STUB = '''import os, shutil, sys, tempfile
+operation = sys.argv[1]
+with open(os.environ["GC_TEST_TEMP_RECORD"], "a") as record:
+    record.write(operation + " " + tempfile.gettempdir() + "\\n")
+if operation == "encrypt":
+    shutil.copyfile(sys.argv[sys.argv.index("--input") + 1], sys.argv[sys.argv.index("--output") + 1])
+'''
+
+
+def run_backup(tmp_path, script=SCRIPT, **settings):
+    """One run of the real script; pg_dump is a stub and every cp call is recorded."""
+    binaries = tmp_path / 'bin'
+    binaries.mkdir(exist_ok=True)
+    copies = tmp_path / 'copies'
+    (binaries / 'pg_dump').write_text('#!/bin/sh\nprintf "SELECT 1;\\n"\n')
+    (binaries / 'cp').write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(copies))}\nexec /bin/cp "$@"\n')
+    for stub in binaries.iterdir():
+        stub.chmod(0o755)
+    attachments, vehicles = tmp_path / 'attachments', tmp_path / 'uploads' / 'vehicles'
+    attachments.mkdir(exist_ok=True)
+    vehicles.mkdir(parents=True, exist_ok=True)
+    (attachments / 'receipt.pdf').write_bytes(b'%PDF-1.4 fixture')
+    (vehicles / 'car.jpg').write_bytes(b'photo fixture')
+    environment = {name: value for name, value in os.environ.items() if name != 'TMPDIR'}
+    environment.update(PATH=f'{binaries}{os.pathsep}{os.environ["PATH"]}', BACKUP_ROOT=str(tmp_path / 'archives'),
+                       ATTACHMENTS_DIR=str(attachments), UPLOADS_DIR=str(tmp_path / 'uploads'), KEEP_LAST='7',
+                       **settings)
+    result = subprocess.run(['sh', str(script), 'manual'], env=environment, capture_output=True, text=True,
+                            timeout=TIMEOUT_SECONDS)
+    assert result.returncode == 0, result.stderr
+    return copies.read_text().splitlines()
+
+
+def test_the_backup_stages_beside_its_archives_and_cleans_up(tmp_path):
+    archives = tmp_path / 'archives'
+
+    copies = run_backup(tmp_path)
+
+    assert copies and all(f'{archives}/{STAGING_PREFIX}' in copy for copy in copies)
+    (archive,) = archives.glob('manual/gearcargo_manual_*.tar.gz')
+    with tarfile.open(archive) as members:
+        assert ARCHIVE_MEMBERS <= set(members.getnames())
+    assert not list(archives.glob(STAGING_PREFIX + '*'))
+
+
+def test_encryption_and_verification_keep_their_temporary_files_in_the_staging_folder(tmp_path):
+    archives, record = tmp_path / 'archives', tmp_path / 'temporary-folders'
+    (tmp_path / 'scripts').mkdir()
+    script = tmp_path / 'scripts' / 'docker-backup.sh'
+    script.write_text(SCRIPT.read_text())
+    (tmp_path / 'backup_crypto.py').write_text(CRYPTO_STUB)
+    (tmp_path / 'key').write_text('fixture passphrase\n')
+    settings = dict(BACKUP_PASSPHRASE_FILE=str(tmp_path / 'key'), GC_TEST_TEMP_RECORD=str(record),
+                    BACKUP_OCCURRENCE=OCCURRENCE)
+
+    run_backup(tmp_path, script=script, **settings)
+    run_backup(tmp_path, script=script, **settings)
+
+    folders = [line.split(' ', 1) for line in record.read_text().splitlines()]
+    used = {operation: folder for operation, folder in folders if operation in ('encrypt', 'verify')}
+    assert set(used) == {'encrypt', 'verify'}
+    assert all(folder.startswith(f'{archives}/{STAGING_PREFIX}') for folder in used.values())
+    assert not list(archives.glob(STAGING_PREFIX + '*'))
+
+
+def test_a_staging_folder_left_by_a_killed_run_goes_after_a_day(tmp_path):
+    archives = tmp_path / 'archives'
+    killed, running = archives / f'{STAGING_PREFIX}killed', archives / f'{STAGING_PREFIX}running'
+    (killed / 'media').mkdir(parents=True)
+    running.mkdir()
+    over_a_day_ago = time.time() - DAY_SECONDS - MINUTE_SECONDS
+    os.utime(killed, (over_a_day_ago, over_a_day_ago))
+
+    run_backup(tmp_path)
+
+    assert not killed.exists() and running.exists()
+
+
+def test_the_administrators_hear_when_the_last_attempt_of_a_scheduled_backup_fails(app, user, monkeypatch):
+    from app.services.system_backup import daily_backup
+    administrator = User(username='administrator', email='administrator@example.invalid', is_active=True,
+                         is_admin=True)
+    administrator.set_password('TestOnlyPassword123!')
+    db.session.add(administrator)
+    db.session.commit()
+    administrator_id = administrator.id
+    monkeypatch.setitem(app.config, 'SQLALCHEMY_DATABASE_URI', POSTGRESQL_URL)
+    attempts = []
+
+    def failing_backup(command, **options):
+        attempts.append(command)
+        raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr('app.services.system_backup.subprocess.run', failing_backup)
+    notices = []
+    monkeypatch.setattr(backup_notices, '_send', lambda person, notice: notices.append((person.id, notice)))
+    jobs = definition(app, daily_backup, name=JOB_NAME)
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        assert not run_due_job(app, JOB_NAME, jobs)
+        expected = [(administrator_id, backup_notices.SYSTEM_BACKUP_FAILED)] if attempt == MAX_ATTEMPTS else []
+        assert notices == expected, attempt
+        with db.engine.begin() as connection:
+            connection.execute(update(JobRun).values(next_attempt_at=datetime(2000, 1, 1)))
+
+    assert len(attempts) == MAX_ATTEMPTS
+    db.session.remove()
+    assert db.session.get(JobRun, JOB_NAME).status == 'failed'

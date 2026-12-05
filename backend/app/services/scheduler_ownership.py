@@ -115,6 +115,7 @@ class Run:
     occurrence: datetime
     lock: ExecutionLock
     reported_error: bool = False
+    attempts: int = 1
 
 
 @event.listens_for(Session, 'after_begin')
@@ -171,7 +172,7 @@ def claim(connection, definition, lock):
     connection.execute(update(JobRun).where(JobRun.job_name == definition.name).values(status='running',
         owner_token=token, fence=row['fence'] + 1, occurrence_at=occurrence, attempts=attempts,
         lease_until=now + LEASE, last_started_at=now, next_attempt_at=None))
-    return Run(definition.name, token, row['fence'] + 1, occurrence, lock)
+    return Run(definition.name, token, row['fence'] + 1, occurrence, lock, attempts=attempts)
 
 
 def heartbeat(engine, run, stop):

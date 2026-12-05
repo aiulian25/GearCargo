@@ -18,7 +18,6 @@ import { useDateFormat } from '../../hooks/useDateFormat'
 import SecurityBlocking from '../../components/admin/SecurityBlocking'
 import TwoFactorSetup from '../../components/settings/TwoFactorSetup'
 import PasskeySettings from '../../components/settings/PasskeySettings'
-import SecurityQuestionsSetup from '../../components/settings/SecurityQuestionsSetup'
 import BackupSettings from '../../components/settings/BackupSettings'
 import ReportSharePreview from '../../components/settings/ReportSharePreview'
 import IntegrationSettings from '../../components/settings/IntegrationSettings'
@@ -204,7 +203,6 @@ export default function Settings() {
   const [showPushPriming, setShowPushPriming] = useState(false)
   
   const [show2FASetup, setShow2FASetup] = useState(false)
-  const [showSecurityQuestionsSetup, setShowSecurityQuestionsSetup] = useState(false)
   const [showBackupSettings, setShowBackupSettings] = useState(false)
   const [showIntegrations, setShowIntegrations] = useState(false)
   const [showEmailSettings, setShowEmailSettings] = useState(false)
@@ -2480,32 +2478,6 @@ export default function Settings() {
         </button>
         
         <button 
-          onClick={() => setShowSecurityQuestionsSetup(true)}
-          className="flex items-center gap-3 w-full py-2 text-left"
-        >
-          <span className={user?.security_questions_status?.configured ? 'text-green-500' : 'text-(--color-text-muted)'}>
-            <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
-              <path strokeLinecap="round" strokeLinejoin="round" d="M9.879 7.519c1.171-1.025 3.071-1.025 4.242 0 1.172 1.025 1.172 2.687 0 3.712-.203.179-.43.326-.67.442-.745.361-1.45.999-1.45 1.827v.75M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9 5.25h.008v.008H12v-.008z" />
-            </svg>
-          </span>
-          <div className="flex-1">
-            <span className="text-sm">{t('securityQuestions.title') || 'Security Questions'}</span>
-            <p className="text-2xs text-(--color-text-muted)">
-              {t('securityQuestions.accountRecovery') || 'Account recovery backup option'}
-            </p>
-          </div>
-          <span className={`px-2 py-0.5 rounded-full text-2xs font-medium ${
-            user?.security_questions_status?.configured 
-              ? 'bg-green-500/10 text-green-500' 
-              : 'bg-amber-500/10 text-amber-500'
-          }`}>
-            {user?.security_questions_status?.configured 
-              ? `${user?.security_questions_status?.count || 0} ${t('securityQuestions.configured') || 'Configured'}` 
-              : (t('common.notSet') || 'Not Set')}
-          </span>
-        </button>
-        
-        <button 
           onClick={() => navigate('/settings/profile')}
           className="flex items-center gap-3 w-full py-2 text-left"
         >
@@ -2917,13 +2889,6 @@ export default function Settings() {
         onClose={() => setShow2FASetup(false)}
         onSuccess={() => refreshUser()}
         isEnabled={user?.two_factor_enabled}
-      />
-      
-      {/* Security Questions Setup Modal */}
-      <SecurityQuestionsSetup
-        isOpen={showSecurityQuestionsSetup}
-        onClose={() => setShowSecurityQuestionsSetup(false)}
-        onSuccess={() => refreshUser()}
       />
       
       {/* Privacy Policy Modal */}

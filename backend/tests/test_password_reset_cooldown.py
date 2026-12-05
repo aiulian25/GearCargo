@@ -25,8 +25,11 @@ RESET_URL = '/api/auth/password-reset/request'
 
 
 @pytest.fixture()
-def mail_app(app):
+def mail_app(app, monkeypatch):
     app.config['MAIL_ENABLED'] = True
+    # The e-mail is sent from the task queue (audit L-16); run it inline so each request's effect is visible.
+    from app.services import task_queue
+    monkeypatch.setattr(task_queue, 'enqueue_task', lambda function, *args, description=None: function(*args))
     return app
 
 

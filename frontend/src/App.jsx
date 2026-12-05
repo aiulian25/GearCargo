@@ -30,7 +30,6 @@ const Register = lazy(() => import('./pages/auth/Register'))
 const ForgotPassword = lazy(() => import('./pages/auth/ForgotPassword'))
 const ResetPassword = lazy(() => import('./pages/auth/ResetPassword'))
 const ForcePasswordChange = lazy(() => import('./pages/auth/ForcePasswordChange'))
-const SetupSecurityQuestions = lazy(() => import('./pages/auth/SetupSecurityQuestions'))
 const VerifyEmail = lazy(() => import('./pages/auth/VerifyEmail'))
 
 // Main Pages
@@ -196,9 +195,6 @@ function App() {
         
         {/* Force Password Change - Protected but accessible when must_change_password is true */}
         <Route path="/change-password" element={<ProtectedRoute allowPasswordChange={true}><ForcePasswordChange /></ProtectedRoute>} />
-        
-        {/* Setup Security Questions - Protected, shown after first password change */}
-        <Route path="/setup-security-questions" element={<ProtectedRoute><SetupSecurityQuestions /></ProtectedRoute>} />
         
         {/* Protected App Routes */}
         <Route element={<ProtectedRoute><AppLayout /></ProtectedRoute>}>

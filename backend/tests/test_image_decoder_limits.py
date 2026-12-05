@@ -1,5 +1,6 @@
 """Normal image compatibility and safe limit checks; no advisory exploit samples."""
 from io import BytesIO
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -167,6 +168,8 @@ ImageOps = SimpleNamespace()
     assert values['RLIMIT_CORE'] == [0, 0]
 
 
+@pytest.mark.skipif(importlib.util.find_spec('pytesseract') is None,
+                    reason='pytesseract is not installed in this environment; requirements.txt installs it')
 def test_legacy_oversized_image_is_not_sent_to_tesseract(app, user, tmp_path, monkeypatch):
     from app.services.ocr_queue import enqueue_attachment, run_one
     import pytesseract

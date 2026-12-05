@@ -5,6 +5,7 @@ them outside a disposable container; no production logs or services are used.
 """
 from datetime import timedelta
 import http.client
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,8 @@ from types import SimpleNamespace
 
 import pytest
 
+pytestmark = pytest.mark.skipif(importlib.util.find_spec('gunicorn') is None,
+                                reason='gunicorn is not installed in this environment; requirements.txt installs it')
 
 BACKEND = Path(__file__).resolve().parents[1]
 FIXTURE = '''

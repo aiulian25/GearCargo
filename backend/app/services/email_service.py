@@ -101,7 +101,7 @@ BASE_TEMPLATE = """
             <p style="margin-top: 10px; font-size: 11px;">
                 You received this email because you have email notifications enabled.<br>
                 {% if unsubscribe_url %}
-                <a href="{{ unsubscribe_url }}" style="color: #ef4444;">One-click Unsubscribe</a> |
+                <a href="{{ unsubscribe_url }}" style="color: #ef4444;">Unsubscribe</a> |
                 {% endif %}
                 <a href="{{ app_url }}/settings">Manage Notifications</a>
             </p>

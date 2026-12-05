@@ -12,6 +12,12 @@ Use `GET /health/ready` for load-balancer admission and deployment gates:
 curl --fail --max-time 6 http://localhost:5000/health/ready
 ```
 
+Only a probe from the host itself gets the component state, timestamps and
+version described below: a loopback connection without forwarding headers, such
+as `docker exec <container> curl …` or the CI boot gate. Every other caller,
+traffic through a reverse proxy on the same host included, gets only
+`{"ready": …, "status": …}` with the same HTTP status.
+
 The CI boot gate checks this endpoint after migrations. Configure external
 load balancers to require HTTP 200 here; keep their restart/liveness check on
 `/health/live`. Docker Compose has only one health check, so its `healthy` status
@@ -21,7 +27,7 @@ alone is **not** a traffic-readiness guarantee.
 which probe it. It answers like `/health/live`, with `status: healthy` plus the
 application and version, and reports no dependency state. It no longer returns
 `redis_ok`, which only recorded whether the process reached Redis when it
-started. Read Redis state from `/health/ready`: `checks.redis_cache`, plus
+started. Read Redis state from `/health/ready` on the host: `checks.redis_cache`, plus
 `checks.browser_sessions` and `checks.rate_limiter` where those stores are
 required. Treat any 503 there as not ready, because a probe that is still
 checking, timed out or unavailable returns only `checks.probe`. A process that
@@ -47,7 +53,7 @@ cookies and return no-store JSON without setting cookies. Other methods return 4
 `ready: true` accompanies HTTP 200; `status` distinguishes `ready` from
 `degraded`. Ordinary application traffic remains useful while background work is
 stalled, so those warnings do not remove the instance from service. Alert on
-`degraded` and the component state as well as 503s. Heartbeats establish recent
+`degraded` as well as 503s, and read the component state on the host. Heartbeats establish recent
 consumer progress, not successful delivery of every email, backup or OCR job;
 use the authenticated scheduler/OCR status views for individual failures.
 
@@ -78,8 +84,8 @@ only the schema-version rows, one scheduler cursor and two OCR slots are read.
 RQ samples at most eight worker records. Poll no faster than every five seconds;
 with four Gunicorn workers, there can be at most four concurrent probes.
 
-Responses expose UTC `checked_at`, heartbeat `last_seen_at`, freshness thresholds,
-`cache_seconds` and `probe_timeout_seconds`. Dependency outages/recovery are
+Responses to probes from the host expose UTC `checked_at`, heartbeat `last_seen_at`,
+freshness thresholds, `cache_seconds` and `probe_timeout_seconds`. Dependency outages/recovery are
 reflected on the next check: allow five seconds of caching plus up to four
 seconds for the new probe. A component sampled early in the previous probe can
 add up to four seconds, for a conservative 13-second bound plus the monitor

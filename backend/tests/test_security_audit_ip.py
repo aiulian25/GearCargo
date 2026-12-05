@@ -4,8 +4,8 @@ client-controlled IP address.
 `_get_client_ip` returned the LEFTMOST X-Forwarded-For entry, which any caller
 can set to anything. app/services/proxy_trust.py (S11/GC-104) has already
 resolved the real client into `request.remote_addr`, peeling hops from the RIGHT
-only for a peer TRUSTED_PROXY_COUNT trusts as a proxy, so the header must not be
-re-read.
+only for a peer named as a proxy (TRUSTED_PROXIES here), so the header must not
+be re-read.
 
 The consequence was not cosmetic: every login failure, lockout, export and admin
 action could be attributed to an address the attacker chose, while the
@@ -25,17 +25,24 @@ import pytest
 
 import app.routes.auth as auth_module
 from app import db
+from app.config import TestingConfig
 from app.models import BlockedIP, User
-from app.services.proxy_trust import AUTOMATIC_PROXY_TRUST
 from app.utils.security_audit import security_audit
 
 
 SPOOFED = '1.1.1.1'          # what the caller claims
 TRUSTED_HOP = '9.9.9.9'      # what the trusted proxy appended — the real client
 DIRECT_PEER = '10.0.0.5'     # the proxy itself
+PROXY_NETWORK = '10.0.0.0/8'
 PUBLIC_PEER = '8.8.8.8'      # a client reaching the app port directly
 # Global addresses only: ipaddress counts the documentation ranges as non-public.
 ROTATED_SPOOFS = (SPOOFED, '1.0.0.1', '8.8.4.4')
+
+
+@pytest.fixture(autouse=True)
+def proxy_named(monkeypatch):
+    """Nothing is trusted unless named (audit M-1): here DIRECT_PEER is the proxy in front of the app."""
+    monkeypatch.setattr(TestingConfig, 'TRUSTED_PROXIES', PROXY_NETWORK)
 
 
 @pytest.fixture()
@@ -93,11 +100,11 @@ def test_the_helper_never_consults_the_forwarded_header(app):
 
 
 def test_a_failed_login_is_recorded_against_the_trusted_hop(app, client, audit_records):
-    """Integration: through the real WSGI stack, the default auto setting trusts
-    the private DIRECT_PEER as one proxy hop, so only the rightmost entry (the
-    one that proxy appended) is used and the caller cannot choose the address
-    written to the audit trail."""
-    assert app.config['TRUSTED_PROXY_COUNT'] == AUTOMATIC_PROXY_TRUST
+    """Integration: through the real WSGI stack, DIRECT_PEER is in TRUSTED_PROXIES
+    and is trusted as one proxy hop, so only the rightmost entry (the one that
+    proxy appended) is used and the caller cannot choose the address written to
+    the audit trail."""
+    assert app.config['TRUSTED_PROXIES'] == PROXY_NETWORK
     _make_victim(app)
 
     _failed_login(client)

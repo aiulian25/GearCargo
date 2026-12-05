@@ -4,17 +4,18 @@ GearCargo - Vehicles Routes
 
 from app.services.mutations import mutation_endpoint, commit_mutation
 
+import hashlib
 import os
 from datetime import datetime, date, timedelta, timezone
 from flask import Blueprint, request, jsonify, current_app
-from sqlalchemy import func
+from sqlalchemy import func, text
 from sqlalchemy.exc import IntegrityError
 
 from app import db
 from app.models import Vehicle, Entry, FuelEntry, ServiceEntry, RepairEntry
 from app.services import currency_review
 from app.services.currency import get_rates_cached
-from app.services.expense_ledger import load_expenses, aggregate, annualized_total, convert
+from app.services.expense_ledger import summarize_expenses, annualized_total, convert
 from app.models.insurance import InsurancePolicy
 from app.services.warranty import build_vehicle_warranties, warranty_summary
 from app.routes.auth import token_required
@@ -29,6 +30,23 @@ from app.utils.timeutils import utc_today, isoformat_utc
 vehicles_bp = Blueprint('vehicles', __name__)
 
 CURRENCY_REVIEW_ACTIONS = {'relabel': currency_review.relabel, 'keep': currency_review.keep}
+VEHICLE_LIMIT_LOCK_NAMESPACE = 'gearcargo:vehicle-limit'
+
+
+def _lock_vehicle_limit(user_id):
+    """Hold the account's vehicle-limit lock until this transaction ends (audit L-4).
+
+    Simultaneous creates then count one after another, each seeing the vehicles the previous one
+    committed. The pattern of import_identity.lock_imports.
+    """
+    if db.engine.dialect.name == 'postgresql':
+        name = f'{VEHICLE_LIMIT_LOCK_NAMESPACE}:{user_id}'.encode()
+        key = int.from_bytes(hashlib.sha256(name).digest()[:8], 'big', signed=True)
+        db.session.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': key})
+    elif db.engine.dialect.name == 'sqlite':
+        connection = db.session.connection()
+        if not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql('BEGIN IMMEDIATE')
 
 
 def _get_max_recorded_odometer(user_id, vehicle_id):
@@ -144,6 +162,7 @@ def create_vehicle(current_user):
     
     # Check vehicle limit (only for non-admin users, or admin-created managed users with a limit)
     if current_user.vehicle_limit is not None and current_user.vehicle_limit > 0:
+        _lock_vehicle_limit(current_user.id)
         current_vehicle_count = Vehicle.query.filter_by(
             user_id=current_user.id,
             archived=False
@@ -445,10 +464,9 @@ def get_vehicle_stats(current_user, vehicle_id):
 
     display_ccy = (current_user.currency or 'GBP').upper()
     rates = get_rates_cached(current_app._get_current_object())
-    rows = load_expenses([vehicle_id], end=today)
-    lifetime = aggregate(rows, display_ccy, rates, end=today)
-    ytd = aggregate(rows, display_ccy, rates, start=date(today.year, 1, 1), end=today)
-    monthly = aggregate(rows, display_ccy, rates, start=today.replace(day=1), end=today)
+    lifetime = summarize_expenses([vehicle_id], display_ccy, rates, end=today)
+    ytd = summarize_expenses([vehicle_id], display_ccy, rates, start=date(today.year, 1, 1), end=today)
+    monthly = summarize_expenses([vehicle_id], display_ccy, rates, start=today.replace(day=1), end=today)
     insurance_policies = InsurancePolicy.query.filter_by(vehicle_id=vehicle_id).all()
     annualized = annualized_total(insurance_policies, display_ccy, rates, today)
 
@@ -577,9 +595,8 @@ def get_expenses_summary(current_user, vehicle_id):
     except (ValueError, TypeError):
         return jsonify({'error': 'Invalid year or month'}), 400
     currency = (current_user.currency or 'GBP').upper()
-    rows = load_expenses([vehicle.id], start, end)
-    ledger = aggregate(rows, currency,
-                       get_rates_cached(current_app._get_current_object()), start, end)
+    ledger = summarize_expenses([vehicle.id], currency,
+                                get_rates_cached(current_app._get_current_object()), start, end)
     ledger['available_years'] = available_years(vehicle.id)
     ledger['categories'] = list(CATEGORIES)
     ledger['available_months'] = [int(row['month'][5:]) for row in ledger['monthly']]
@@ -662,7 +679,7 @@ def get_cost_analytics(current_user, vehicle_id):
 
     display_ccy = (current_user.currency or 'GBP').upper()
     rates = get_rates_cached(current_app._get_current_object())
-    ledger = aggregate(load_expenses([vehicle_id], end=today), display_ccy, rates, end=today)
+    ledger = summarize_expenses([vehicle_id], display_ccy, rates, end=today)
     fx_converted, fx_applied = ledger['converted'], ledger['fx_applied']
     monthly_cost = {tuple(map(int, row['month'].split('-'))): row['total'] for row in ledger['monthly']}
 
@@ -1288,7 +1305,7 @@ def get_vehicles_summary(current_user):
 
     display_ccy = (current_user.currency or 'GBP').upper()
     rates = get_rates_cached(current_app._get_current_object())
-    ledger = aggregate(load_expenses(vehicle_ids), display_ccy, rates)
+    ledger = summarize_expenses(vehicle_ids, display_ccy, rates)
     total_fuel = float(db.session.query(func.coalesce(func.sum(FuelEntry.liters), 0))
         .filter(FuelEntry.vehicle_id.in_(vehicle_ids), FuelEntry.date <= utc_today()).scalar() or 0)
 

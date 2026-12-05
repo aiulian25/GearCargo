@@ -41,6 +41,8 @@ DB_USER="${DB_USER:-gearcargo}"
 DB_NAME="${DB_NAME:-gearcargo}"
 KEEP_LAST="${KEEP_LAST:-7}"
 FREQUENCY="${1:-daily}"
+# ponytail: a staging folder older than a day belongs to a killed run; a lock per folder if backups ever run longer.
+STALE_STAGING_MINUTES=1440
 
 case "${FREQUENCY}" in
     daily|weekly|monthly|manual) ;;
@@ -56,6 +58,22 @@ backup_dir="${BACKUP_ROOT}/${FREQUENCY}"
 archive_name="gearcargo_${FREQUENCY}_${timestamp}.tar.gz"
 if [ "$protection" = encrypted ]; then archive_name="${archive_name}.gcb"; fi
 archive_path="${backup_dir}/${archive_name}"
+
+# Stage on the backups volume, never in /tmp: in the container /tmp is RAM (tmpfs), and the
+# staging holds the database dump and a copy of every attachment and upload. TMPDIR sends the
+# temporary files of backup_crypto.py (encryption, verification) there as well.
+mkdir -p "${backup_dir}"
+find "${BACKUP_ROOT}" -mindepth 1 -maxdepth 1 -type d -name '.staging.*' -mmin "+${STALE_STAGING_MINUTES}" \
+    -exec rm -rf {} + || echo '[backup] WARNING: an old staging folder could not be removed' >&2
+partial_archive=""
+temp_dir="$(mktemp -d "${BACKUP_ROOT}/.staging.XXXXXX")"
+export TMPDIR="${temp_dir}"
+
+cleanup() { rm -rf "${temp_dir}"; if [ -n "$partial_archive" ]; then rm -f "$partial_archive"; fi; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 if [ -n "${BACKUP_OCCURRENCE:-}" ] && [ -f "$archive_path" ]; then
     if [ "$protection" = encrypted ]; then
         # Authenticate the existing artifact before treating a retry as complete.
@@ -67,16 +85,8 @@ if [ -n "${BACKUP_OCCURRENCE:-}" ] && [ -f "$archive_path" ]; then
         exit 0
     fi
 fi
-partial_archive=""
-temp_dir="$(mktemp -d /tmp/gc-backup.XXXXXX)"
 
-cleanup() { rm -rf "${temp_dir}"; if [ -n "$partial_archive" ]; then rm -f "$partial_archive"; fi; }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-mkdir -p "${backup_dir}" \
-         "${temp_dir}/database" \
+mkdir -p "${temp_dir}/database" \
          "${temp_dir}/media/attachments" \
          "${temp_dir}/media/uploads"
 partial_archive="$(mktemp "${archive_path}.partial.XXXXXX")"

@@ -338,6 +338,9 @@ def delete_parking_entry(current_user, entry_id):
     # Before the row goes: the event UID is derived from entry.id.
     sync_entry_to_calendar_safe(current_user, 'parking', entry, 'delete')
 
+    from app.routes.attachments import documents_deletion_requested, remove_attachments
+    if documents_deletion_requested():
+        remove_attachments(entry.attachments)
     db.session.delete(entry)
     commit_mutation()
 

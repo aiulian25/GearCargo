@@ -32,6 +32,9 @@ preserve historical domain values so they can be backed up before review.
   recognized application options (including supported historical spellings).
   JSON booleans must be actual `true`/`false`; CSV also accepts its documented
   true/false, yes/no, on/off and 1/0 spellings.
+- No request may carry a NUL character, which PostgreSQL cannot store: one in
+  the path, the query, a form field or any JSON string (keys included) is
+  rejected with `validation.invalidText` on every route.
 - Currency codes must belong to the checked-in ISO 4217 snapshot in
   `backend/app/utils/entryparse.py`; unknown/test markers are excluded. Ordinary
   input is uppercased. Recognition does not promise an exchange rate. Archive
@@ -48,6 +51,11 @@ preserve historical domain values so they can be backed up before review.
   the purchase price changes, omit an unchanged code. An amount edited without
   resending the code is still rounded to two decimals. Keep the recorded code:
   it is the true source currency.
+- Dates, and the date of a date-time, lie between 1900-01-01 and 50 years from
+  today. Others (year 1, a two-digit year, 9999) are rejected with
+  `validation.invalidDate`. Personal backups restore stored dates outside that
+  range unchanged, and the repair report does not list them; expense statistics
+  count no insurance instalment before 1900.
 - Existing nullable-field and date-default behavior remains. `null`/empty
   optional numeric fields can clear a value. Zero odometers remain zero.
 
