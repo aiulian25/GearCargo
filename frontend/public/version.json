@@ -1,8 +1,13 @@
 {
-  "version": "1.12.0",
+  "version": "1.12.1",
   "date": "2026-12-05",
   "notes": {
     "en": [
+      {
+        "type": "security",
+        "title": "Updated libraries",
+        "desc": "Libraries the app is built with are updated to address newly published security advisories."
+      },
       {
         "type": "security",
         "title": "Safer sign-in",
@@ -62,6 +67,11 @@
     "ro": [
       {
         "type": "security",
+        "title": "Biblioteci actualizate",
+        "desc": "Bibliotecile cu care este construită aplicația sunt actualizate pentru a rezolva avertizări de securitate publicate recent."
+      },
+      {
+        "type": "security",
         "title": "Autentificare mai sigură",
         "desc": "Încercările eșuate ale altcuiva nu mai blochează browserul pentru toți cei care îl folosesc, răspunsul la autentificare nu mai arată dacă un cont există, iar un cod de autentificare în doi pași merge o singură dată."
       },
@@ -117,6 +127,11 @@
       }
     ],
     "es": [
+      {
+        "type": "security",
+        "title": "Bibliotecas actualizadas",
+        "desc": "Las bibliotecas con las que se construye la aplicación se actualizan para resolver avisos de seguridad publicados recientemente."
+      },
       {
         "type": "security",
         "title": "Inicio de sesión más seguro",
