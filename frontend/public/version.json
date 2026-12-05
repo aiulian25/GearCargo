@@ -1,146 +1,176 @@
 {
-  "version": "1.11.1",
-  "date": "2026-11-26",
+  "version": "1.12.0",
+  "date": "2026-12-05",
   "notes": {
     "en": [
       {
+        "type": "security",
+        "title": "Safer sign-in",
+        "desc": "Someone else's failed sign-ins no longer lock a browser for everyone who uses it, the sign-in answer no longer reveals whether an account exists, and a two-factor code works only once."
+      },
+      {
+        "type": "security",
+        "title": "Security questions are removed",
+        "desc": "Recovering an account with security questions gave away too much, so they are gone, together with the answers you saved. A forgotten password is reset by e-mail."
+      },
+      {
+        "type": "security",
+        "title": "A new password signs out your other devices",
+        "desc": "Changing your password ends every other session. The device you change it on stays signed in."
+      },
+      {
         "type": "new",
-        "title": "Forms no longer ask for a currency",
-        "desc": "The Currency field is gone from the expense forms and from the vehicle forms. A new entry is saved in the currency of your profile. An entry that already has another currency keeps it, and its form shows that currency next to the amount."
+        "title": "Storage limit per account",
+        "desc": "Each account other than administrators can keep up to 10 GB of documents and stored backups. Administration → Users shows how much each account uses."
+      },
+      {
+        "type": "new",
+        "title": "Deleting an expense can delete its documents",
+        "desc": "When an expense has documents, deleting it asks whether to delete them as well or keep them with the vehicle."
+      },
+      {
+        "type": "new",
+        "title": "Safer updates",
+        "desc": "Before an update changes the database, the server keeps a copy of it (the newest three), so an update can be undone."
       },
       {
         "type": "fix",
-        "title": "Older vehicles get their cost of ownership",
-        "desc": "A purchase price saved without a currency now counts as your profile currency, so Charts shows the cost of ownership instead of \"Unknown — review required\"."
+        "title": "Monthly payments keep their day",
+        "desc": "Monthly tax and parking payments due on the 29th, 30th or 31st no longer move to an earlier day after February."
       },
       {
         "type": "fix",
-        "title": "A fuel expense drafted from a statement keeps its currency",
-        "desc": "A fuel draft opened from a bank statement row in another currency was switched to your profile currency. It now keeps the currency of the statement."
-      },
-      {
-        "type": "new",
-        "title": "The AI assistant and AI predictions are removed",
-        "desc": "GearCargo no longer connects to an AI model (Ollama). Gone: the assistant chat, AI predictions and fuel anomaly alerts, AI reminder suggestions, the \"Extract data\" step on receipts and the AI page in the admin panel."
-      },
-      {
-        "type": "new",
-        "title": "\"Smart\" is now \"Checklists\"",
-        "desc": "The tab keeps the seasonal checklists and the alerts worked out from your own records (service, insurance, tax, fuel use). Receipt text recognition and document search work as before."
-      },
-      {
-        "type": "new",
-        "title": "What happens to existing data",
-        "desc": "On update, saved AI predictions and their notifications are deleted. Workshop tasks that were created from a prediction stay as ordinary tasks. Everything else is untouched. Backups made by earlier versions can still be restored."
-      },
-      {
-        "type": "new",
-        "title": "For administrators",
-        "desc": "The OLLAMA_…, CHAT_… and AI_CACHE_TTL settings are no longer read; you can delete them from your .env file. Leaving them in place does no harm."
+        "title": "Tabs no longer sign each other out",
+        "desc": "Several open tabs take turns renewing your session, so one no longer signs out the others."
       },
       {
         "type": "fix",
-        "title": "The update check works when the app starts",
-        "desc": "The check for a new version was refused at start and only ran half an hour later. It now runs as soon as you are signed in."
+        "title": "The backup status deletes nothing",
+        "desc": "Opening the backup status could delete stored backups it took for duplicates. It now only lists them."
       },
       {
         "type": "fix",
-        "title": "First sign-in on a new device no longer needs a reload",
-        "desc": "If you signed in before the app had finished installing itself, screens could not load their data until you reloaded the page. Fixed."
+        "title": "Faster statistics",
+        "desc": "Charts and statistics are added up by the database, so they stay quick with many entries."
+      },
+      {
+        "type": "security",
+        "title": "Unsubscribing asks first",
+        "desc": "The unsubscribe link in e-mails now asks you to confirm, so a mail scanner that opens it no longer turns your notifications off."
       }
     ],
     "ro": [
       {
+        "type": "security",
+        "title": "Autentificare mai sigură",
+        "desc": "Încercările eșuate ale altcuiva nu mai blochează browserul pentru toți cei care îl folosesc, răspunsul la autentificare nu mai arată dacă un cont există, iar un cod de autentificare în doi pași merge o singură dată."
+      },
+      {
+        "type": "security",
+        "title": "Întrebările de securitate au fost eliminate",
+        "desc": "Recuperarea contului cu întrebări de securitate dezvăluia prea mult, așa că au dispărut, împreună cu răspunsurile salvate. O parolă uitată se resetează prin e-mail."
+      },
+      {
+        "type": "security",
+        "title": "O parolă nouă te deconectează de pe celelalte dispozitive",
+        "desc": "Schimbarea parolei încheie toate celelalte sesiuni. Dispozitivul pe care o schimbi rămâne conectat."
+      },
+      {
         "type": "new",
-        "title": "Formularele nu mai cer o monedă",
-        "desc": "Câmpul Monedă a dispărut din formularele de cheltuieli și din cele ale vehiculului. O înregistrare nouă se salvează în moneda din profilul tău. O înregistrare care are deja altă monedă o păstrează, iar formularul o arată lângă sumă."
+        "title": "Limită de spațiu pentru fiecare cont",
+        "desc": "Fiecare cont, în afară de administratori, poate păstra până la 10 GB de documente și copii de rezervă stocate. Administrare → Utilizatori arată cât folosește fiecare cont."
+      },
+      {
+        "type": "new",
+        "title": "Ștergerea unei cheltuieli îi poate șterge și documentele",
+        "desc": "Când o cheltuială are documente, la ștergere ești întrebat dacă le ștergi și pe ele sau le păstrezi la vehicul."
+      },
+      {
+        "type": "new",
+        "title": "Actualizări mai sigure",
+        "desc": "Înainte ca o actualizare să modifice baza de date, serverul păstrează o copie a ei (cele mai noi trei), așa că o actualizare poate fi anulată."
       },
       {
         "type": "fix",
-        "title": "Vehiculele mai vechi își primesc costul total de deținere",
-        "desc": "Un preț de achiziție salvat fără monedă se consideră acum în moneda profilului tău, așa că Grafice arată costul total de deținere în loc de „Necunoscută — necesită verificare”."
+        "title": "Plățile lunare își păstrează ziua",
+        "desc": "Plățile lunare de impozit și parcare scadente pe 29, 30 sau 31 nu se mai mută pe o zi mai devreme după februarie."
       },
       {
         "type": "fix",
-        "title": "O cheltuială de combustibil pornită dintr-un extras își păstrează moneda",
-        "desc": "Un formular de combustibil deschis dintr-un rând de extras bancar în altă monedă era trecut pe moneda profilului tău. Acum păstrează moneda din extras."
-      },
-      {
-        "type": "new",
-        "title": "Asistentul AI și predicțiile AI au fost eliminate",
-        "desc": "GearCargo nu se mai conectează la un model AI (Ollama). Au dispărut: conversația cu asistentul, predicțiile AI și alertele de consum neobișnuit, sugestiile AI pentru memento-uri, pasul „Extrage Date” de la chitanțe și pagina AI din panoul de administrare."
-      },
-      {
-        "type": "new",
-        "title": "„Smart” se numește acum „Liste”",
-        "desc": "Fila păstrează listele de verificare sezoniere și alertele calculate din propriile înregistrări (service, asigurare, taxe, consum). Recunoașterea textului de pe chitanțe și căutarea în documente funcționează ca înainte."
-      },
-      {
-        "type": "new",
-        "title": "Ce se întâmplă cu datele existente",
-        "desc": "La actualizare, predicțiile AI salvate și notificările lor sunt șterse. Sarcinile de atelier create dintr-o predicție rămân ca sarcini obișnuite. Restul datelor nu este atins. Backupurile făcute de versiunile anterioare pot fi restaurate în continuare."
-      },
-      {
-        "type": "new",
-        "title": "Pentru administratori",
-        "desc": "Setările OLLAMA_…, CHAT_… și AI_CACHE_TTL nu mai sunt citite; le poți șterge din fișierul .env. Dacă rămân, nu strică nimic."
+        "title": "Filele nu se mai deconectează una pe alta",
+        "desc": "Mai multe file deschise își reînnoiesc sesiunea pe rând, așa că una nu le mai deconectează pe celelalte."
       },
       {
         "type": "fix",
-        "title": "Verificarea de actualizări funcționează la pornire",
-        "desc": "Verificarea unei versiuni noi era refuzată la pornire și rula abia după o jumătate de oră. Acum rulează imediat ce te-ai autentificat."
+        "title": "Starea copiilor de rezervă nu mai șterge nimic",
+        "desc": "Deschiderea stării copiilor de rezervă putea șterge copii stocate pe care le credea duplicate. Acum doar le afișează."
       },
       {
         "type": "fix",
-        "title": "Prima autentificare pe un dispozitiv nou nu mai cere reîncărcare",
-        "desc": "Dacă te autentificai înainte ca aplicația să termine instalarea, ecranele nu își puteau încărca datele până la reîncărcarea paginii. S-a rezolvat."
+        "title": "Statistici mai rapide",
+        "desc": "Graficele și statisticile sunt calculate de baza de date, așa că rămân rapide și cu multe înregistrări."
+      },
+      {
+        "type": "security",
+        "title": "Dezabonarea cere confirmare",
+        "desc": "Linkul de dezabonare din e-mailuri îți cere acum confirmarea, așa că un scanner de e-mail care îl deschide nu îți mai oprește notificările."
       }
     ],
     "es": [
       {
+        "type": "security",
+        "title": "Inicio de sesión más seguro",
+        "desc": "Los intentos fallidos de otra persona ya no bloquean un navegador para todos los que lo usan, la respuesta al iniciar sesión ya no revela si una cuenta existe y un código de verificación en dos pasos solo sirve una vez."
+      },
+      {
+        "type": "security",
+        "title": "Se eliminan las preguntas de seguridad",
+        "desc": "Recuperar una cuenta con preguntas de seguridad revelaba demasiado, así que desaparecen, junto con las respuestas que guardaste. Una contraseña olvidada se restablece por correo electrónico."
+      },
+      {
+        "type": "security",
+        "title": "Una contraseña nueva cierra tus otras sesiones",
+        "desc": "Cambiar la contraseña cierra todas las demás sesiones. El dispositivo en el que la cambias sigue conectado."
+      },
+      {
         "type": "new",
-        "title": "Los formularios ya no piden una moneda",
-        "desc": "El campo Moneda desaparece de los formularios de gastos y de los del vehículo. Un registro nuevo se guarda en la moneda de tu perfil. Un registro que ya tiene otra moneda la conserva, y su formulario la muestra junto al importe."
+        "title": "Límite de almacenamiento por cuenta",
+        "desc": "Cada cuenta, salvo los administradores, puede guardar hasta 10 GB de documentos y copias de seguridad almacenadas. Administración → Usuarios muestra cuánto usa cada cuenta."
+      },
+      {
+        "type": "new",
+        "title": "Eliminar un gasto puede eliminar sus documentos",
+        "desc": "Cuando un gasto tiene documentos, al eliminarlo se te pregunta si eliminarlos también o conservarlos con el vehículo."
+      },
+      {
+        "type": "new",
+        "title": "Actualizaciones más seguras",
+        "desc": "Antes de que una actualización cambie la base de datos, el servidor guarda una copia (las tres más recientes), así que una actualización se puede deshacer."
       },
       {
         "type": "fix",
-        "title": "Los vehículos antiguos reciben su coste de propiedad",
-        "desc": "Un precio de compra guardado sin moneda cuenta ahora como la moneda de tu perfil, así que Gráficos muestra el coste de propiedad en lugar de «Desconocida — requiere revisión»."
+        "title": "Los pagos mensuales conservan su día",
+        "desc": "Los pagos mensuales de impuestos y aparcamiento que vencen el 29, 30 o 31 ya no pasan a un día anterior después de febrero."
       },
       {
         "type": "fix",
-        "title": "Un gasto de combustible iniciado desde un extracto conserva su moneda",
-        "desc": "Un borrador de combustible abierto desde una fila de extracto bancario en otra moneda se cambiaba a la moneda de tu perfil. Ahora conserva la moneda del extracto."
-      },
-      {
-        "type": "new",
-        "title": "Se han eliminado el asistente de IA y las predicciones de IA",
-        "desc": "GearCargo ya no se conecta a un modelo de IA (Ollama). Desaparecen: el chat del asistente, las predicciones de IA y las alertas de consumo anómalo, las sugerencias de IA para recordatorios, el paso «Extraer Datos» de los recibos y la página de IA del panel de administración."
-      },
-      {
-        "type": "new",
-        "title": "«Smart» ahora se llama «Listas»",
-        "desc": "La pestaña conserva las listas de verificación de temporada y las alertas calculadas a partir de tus propios registros (servicio, seguro, impuestos, consumo). El reconocimiento de texto de los recibos y la búsqueda en documentos funcionan como antes."
-      },
-      {
-        "type": "new",
-        "title": "Qué ocurre con los datos existentes",
-        "desc": "Al actualizar se eliminan las predicciones de IA guardadas y sus notificaciones. Las tareas de taller creadas a partir de una predicción se conservan como tareas normales. El resto de los datos no se toca. Las copias de seguridad hechas con versiones anteriores se pueden seguir restaurando."
-      },
-      {
-        "type": "new",
-        "title": "Para administradores",
-        "desc": "Los ajustes OLLAMA_…, CHAT_… y AI_CACHE_TTL ya no se leen; puedes borrarlos del archivo .env. Si los dejas, no pasa nada."
+        "title": "Las pestañas ya no se cierran la sesión entre sí",
+        "desc": "Varias pestañas abiertas renuevan tu sesión por turnos, así que una ya no cierra la sesión de las demás."
       },
       {
         "type": "fix",
-        "title": "La comprobación de actualizaciones funciona al iniciar",
-        "desc": "La comprobación de una versión nueva se rechazaba al iniciar y solo se ejecutaba media hora después. Ahora se ejecuta en cuanto inicias sesión."
+        "title": "El estado de las copias de seguridad no borra nada",
+        "desc": "Abrir el estado de las copias de seguridad podía borrar copias almacenadas que tomaba por duplicadas. Ahora solo las muestra."
       },
       {
         "type": "fix",
-        "title": "El primer inicio de sesión en un dispositivo nuevo ya no requiere recargar",
-        "desc": "Si iniciabas sesión antes de que la aplicación terminara de instalarse, las pantallas no podían cargar sus datos hasta recargar la página. Corregido."
+        "title": "Estadísticas más rápidas",
+        "desc": "Los gráficos y las estadísticas los suma la base de datos, así que siguen siendo rápidos con muchos registros."
+      },
+      {
+        "type": "security",
+        "title": "Darse de baja pide confirmación",
+        "desc": "El enlace para darse de baja de los correos ahora pide que lo confirmes, así que un escáner de correo que lo abra ya no desactiva tus notificaciones."
       }
     ]
   }
