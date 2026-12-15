@@ -105,7 +105,10 @@ def test_notification_email_verify_accepts_valid_token(app, client, user, auth_h
 
 
 def test_notification_email_verify_rejects_expired_token_without_500(app, client, user, auth_headers):
-    """An expired notification-email token is rejected with 401, never a 500."""
+    """An expired notification-email token is rejected with 403, never a 500.
+
+    Never 401 either: the caller is signed in, and the web client signs out on any 401.
+    """
     uid = user.id
     with app.app_context():
         u = db.session.get(User, uid)
@@ -119,7 +122,7 @@ def test_notification_email_verify_rejects_expired_token_without_500(app, client
         json={"token": token},
         headers=auth_headers(uid),
     )
-    assert resp.status_code == 401, resp.get_json()
+    assert resp.status_code == 403, resp.get_json()
 
 
 # ---------------------------------------------------------------------------

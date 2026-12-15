@@ -15,7 +15,7 @@ OTHER_DEVICES = 2
 CHANGED = 200
 SIGNED_IN = 200
 SIGNED_OUT = 401
-REFUSED = 401
+REFUSED = 403  # never 401: the web client signs out on any 401
 
 
 @pytest.fixture(autouse=True)

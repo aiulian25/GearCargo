@@ -10,14 +10,16 @@ import { ExpirationPlugin } from 'workbox-expiration'
 import { CacheableResponsePlugin } from 'workbox-cacheable-response'
 import { REMINDER_REFRESH_TAG } from './utils/syncTags'
 import { createPrivateCache, isPrivatePath, publicApiRead, noStore } from './swPrivateCache'
-import { migratePrivateStorage, purgePrivateStorage, unlockPrivateSession, restorePrivateClient } from './utils/privateStorage'
+import { migratePrivateStorage, purgePrivateStorage, bindPrivateSession, restorePrivateClient } from './utils/privateStorage'
 import { suspendQueueIdentity } from './db/mutationQueue'
 import { receiptStore } from './db/receiptDrafts'
 import { createReceiptQueue } from './swReceiptQueue'
 import { identityHeaders, sameIdentity } from './utils/offlinePolicy'
 import { createAccountQueue, fetchOfflineIdentity } from './swAccountQueue'
+import { createSessionIdentity } from './swSession'
+import { SESSION_RENEWAL_TIMEOUT_MILLISECONDS } from './config/session'
 import { QUEUE_NAME, isOfflineWrite } from './utils/offlinePolicy'
-import { mutationDb, getQueueState, bindQueueIdentity, quarantineEntry, quarantineLegacyQueue, durableQueue, resumeEntry, withQueueLock } from './db/mutationQueue'
+import { mutationDb, getQueueState, quarantineEntry, quarantineLegacyQueue, durableQueue, resumeEntry, withQueueLock } from './db/mutationQueue'
 import { findClientToFocus, parsePushData, notificationTarget } from './swNotifications'
 import { createCsrfTransport } from './utils/csrf'
 
@@ -34,6 +36,9 @@ const queueReady = () => (migration ||= quarantineLegacyQueue(self.location.orig
 const syncTag = `workbox-background-sync:${QUEUE_NAME}`
 const timedFetch = (request, options = {}) => fetch(request, { ...options, signal: AbortSignal.timeout(3000) })
 const csrfFetch = createCsrfTransport(timedFetch, self.location.origin).fetch
+const patientFetch = (request, options = {}) => fetch(request, { ...options, signal: AbortSignal.timeout(SESSION_RENEWAL_TIMEOUT_MILLISECONDS) })
+const sessionIdentity = createSessionIdentity({ fetchFn: timedFetch,
+  renewalFetch: createCsrfTransport(patientFetch, self.location.origin).fetch, locks: self.navigator.locks })
 async function expirePrivateSession(revision) {
   const state = await suspendQueueIdentity(null, revision)
   if (!state) return
@@ -45,7 +50,9 @@ const privateCache = createPrivateCache({ storage: caches, getState: getQueueSta
   expire: expirePrivateSession,
 })
 const verifiedIdentity = async () => {
-  const state = await getQueueState(), identity = await fetchOfflineIdentity(timedFetch)
+  const state = await getQueueState()
+  // Only a worker bound to an account renews a session. With none, the server's answer is taken as it comes.
+  const identity = await (state.identity ? sessionIdentity() : fetchOfflineIdentity(timedFetch))
   if (state.identity && !sameIdentity(state.identity, identity)) await expirePrivateSession(state.revision)
   return identity
 }
@@ -56,7 +63,7 @@ const accountQueue = createAccountQueue({
   getIdentity: verifiedIdentity, fetchFn: csrfFetch, notifyClients,
   store: {
     receiptCount: receiptStore.count, receiptVersion: receiptStore.version, replayReceipts: receipts.replay, receiptReview: receipts.review,
-    withLock: withQueueLock, getState: getQueueState, bind: bindQueueIdentity, quarantine: quarantineEntry, resume: resumeEntry,
+    withLock: withQueueLock, getState: getQueueState, bind: bindPrivateSession, quarantine: quarantineEntry, resume: resumeEntry,
     count: ownerKey => mutationDb.quarantine.where('ownerKey').equals(ownerKey).count(),
     list: ownerKey => mutationDb.quarantine.where('ownerKey').equals(ownerKey).toArray(),
     remove: ids => mutationDb.quarantine.bulkDelete(ids),
@@ -263,8 +270,7 @@ self.addEventListener('message', event => {
         await purgePrivateStorage(event.data.revision)
         result = await accountQueue.suspend(event.data.revision)
       } else if (type === 'BIND_OFFLINE_IDENTITY') {
-        result = await accountQueue.bind(event.data.identity, event.data.revision)
-        await unlockPrivateSession(event.data.identity, result.state.revision, event.source?.id)
+        result = await accountQueue.bind(event.data.identity, event.data.revision, event.source?.id)
       } else if (type === 'RESTORE_PRIVATE_CLIENT') {
         await restorePrivateClient(event.data.identity, event.source?.id)
         result = { success: true }

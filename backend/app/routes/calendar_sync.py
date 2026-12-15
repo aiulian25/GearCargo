@@ -20,6 +20,18 @@ from app.models import (
 from app.routes.auth import token_required
 calendar_bp = Blueprint('calendar', __name__)
 
+FEED_ENDPOINT = 'calendar.calendar_feed'
+PRIVATE_AND_NEVER_STORED = 'private, no-store'
+
+
+@calendar_bp.after_request
+def keep_feed_answers_out_of_caches(response):
+    """Audit N-09: a feed link is its own credential, so a cache that kept an answer served it after revocation."""
+    if request.endpoint != FEED_ENDPOINT:
+        return response
+    response.headers['Cache-Control'] = PRIVATE_AND_NEVER_STORED
+    return response
+
 
 @calendar_bp.route('/entries', methods=['GET'])
 @token_required

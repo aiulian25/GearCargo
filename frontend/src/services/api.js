@@ -1,4 +1,4 @@
-import { reminderAuthPath, reminderIdFromPath } from '../utils/reminderRoutes'
+import { signInPath } from '../utils/signInReturn'
 import axios from 'axios'
 import toast from 'react-hot-toast'
 import { getBoundIdentity, requireCurrentIdentity, beginIdentityTransition } from '../utils/offlineIdentity'
@@ -7,6 +7,10 @@ import { mutationOptions, mutationTarget } from '../utils/mutationProtocol'
 import { getQueueState } from '../db/mutationQueue'
 import { getCsrfToken, needsCsrf } from '../utils/csrf'
 import { fetchOfflineIdentity } from '../swAccountQueue'
+import {
+  PASSWORD_CHANGE_PAGE, SESSION_CHECK_URL, SESSION_ENDED_CODES, SESSION_REFRESH_LOCK, SESSION_REFRESH_PATH,
+  SESSION_RENEWAL_REFUSED_STATUSES, SESSION_RENEWAL_UNAVAILABLE, SESSION_RENEWAL_UNAVAILABLE_MESSAGE, SIGN_OUT_URL,
+} from '../config/session'
 
 const api = axios.create({
   baseURL: '/api',
@@ -74,16 +78,15 @@ function refreshSession(expectedRevision) {
   return refreshPromise
 }
 
-// L-2: other tabs and the installed app share the cookies, so they need the same refresh at the same moment,
-// and the server accepts only the first. With Web Locks they take turns; a turn that comes after another
-// refresh finds the session working and leaves it, since rotating again would revoke the access token the
-// other tab was just given. Without Web Locks each tab refreshes on its own, as before.
-const REFRESH_LOCK = 'gearcargo-session-refresh'
+// L-2: other tabs, the installed app and the service worker share the cookies, so they need the same refresh at
+// the same moment, and the server accepts only the first. With Web Locks they take turns; a turn that comes
+// after another refresh finds the session working and leaves it, since rotating again would revoke the access
+// token the other one was just given. Without Web Locks each tab refreshes on its own, as before.
 const sessionWorks = async () => Boolean(await fetchOfflineIdentity().catch(() => null))
 
 function refreshInTurn(expectedRevision) {
   if (!navigator.locks) return rotateSession(expectedRevision)
-  return navigator.locks.request(REFRESH_LOCK, async () => (await sessionWorks()) ? null : rotateSession(expectedRevision))
+  return navigator.locks.request(SESSION_REFRESH_LOCK, async () => (await sessionWorks()) ? null : rotateSession(expectedRevision))
 }
 
 async function rotateSession(expectedRevision) {
@@ -91,24 +94,29 @@ async function rotateSession(expectedRevision) {
     const token = await getCsrfToken()
     if (expectedRevision && expectedRevision !== (await getQueueState()).revision) throw Object.assign(new Error('Sign-in changed during this request.'), { code: 'AUTH_CONTEXT_CHANGED' })
     try {
-      return await axios.post('/api/auth/refresh', {}, { withCredentials: true, headers: { 'X-CSRF-Token': token } })
+      return await axios.post(SESSION_REFRESH_PATH, {}, { withCredentials: true, headers: { 'X-CSRF-Token': token } })
     } catch (error) {
       if (attempt || error.response?.status !== 403 || error.response?.data?.code !== 'CSRF_INVALID') throw error
     }
   }
 }
 
+const renewalRefused = error => SESSION_RENEWAL_REFUSED_STATUSES.includes(error.response?.status)
+
+// What a request fails with when the renewal it needed could not be made. It carries no response: the renewal's
+// answer is not an answer to this request, and the application's start shows the saved profile for a failure
+// without one, as it does for a server it cannot reach (AuthContext).
+const renewalUnavailable = cause => Object.assign(new Error(SESSION_RENEWAL_UNAVAILABLE_MESSAGE, { cause }), { code: SESSION_RENEWAL_UNAVAILABLE })
+
 // Pages where auth errors must NOT trigger a redirect/toast (you are already there).
 // The reset and forgot pages are opened from emailed links while signed out; a
 // redirect would drop the link's token.
-const AUTH_PAGES = new Set(['/login', '/register', '/forgot-password', '/reset-password', '/change-password'])
+const AUTH_PAGES = new Set(['/login', '/register', '/forgot-password', '/reset-password', PASSWORD_CHANGE_PAGE])
 // Pages anyone may open from a link: a signed-in session is still refreshed, but a
 // signed-out visitor stays on the page instead of being sent to /login.
 const LINK_PAGES = new Set(['/verify-email'])
 const LINK_PAGE_PREFIXES = ['/shared/report/']
 const isLinkPage = path => LINK_PAGES.has(path) || LINK_PAGE_PREFIXES.some(prefix => path.startsWith(prefix))
-// Server codes meaning the session is definitively over — refreshing is futile.
-const SESSION_ENDED_CODES = new Set(['SESSION_EXPIRED', 'SESSION_INVALID'])
 
 // T2 (Step 25): the response-error logic is extracted here so the
 // 401 → refresh → retry and session-expired → redirect paths can be unit-tested
@@ -118,12 +126,13 @@ const SESSION_ENDED_CODES = new Set(['SESSION_EXPIRED', 'SESSION_INVALID'])
 // call the i18n t(); it surfaces the backend's own (localized) `error` message
 // and falls back to an English string only when the backend sends none.
 export async function handleAuthError(error, deps) {
-  const { getPath, clearAuth, notifyExpired, redirectSoon, redirectNow, refresh, retry } = deps
+  const { getPath, getHash, deviceHoldsSignIn, clearAuth, notifyExpired, redirectSoon, redirectNow, refresh,
+    retry } = deps
   const originalRequest = error.config
   const path = getPath()
   const isAuthPage = AUTH_PAGES.has(path)
   const staysOnPage = isAuthPage || isLinkPage(path)
-  const loginPath = reminderAuthPath('/login', reminderIdFromPath(path))
+  const loginPath = signInPath('/login', { pathname: path, hash: getHash() })
 
   // Session definitively expired / invalid — no point refreshing.
   const errorCode = error.response?.data?.code
@@ -141,10 +150,18 @@ export async function handleAuthError(error, deps) {
   // 401 — try a silent token refresh; the browser sends the refresh_token
   // cookie automatically because withCredentials: true is set.
   if (error.response?.status === 401 && originalRequest && !originalRequest._retry) {
-    if (isAuthPage) {
-      if (originalRequest.url === '/auth/me') await clearAuth()
-      return Promise.reject(error)
-    }
+    // A sign-in page asks for no renewal: its visitor is usually signed out. A device that holds a sign-in is the
+    // exception, for two kinds of request. The start's own question: the server answers an access token that has
+    // run out as it answers a visitor, so there the renewal's answer says whether the session is over, as it does
+    // on any other page. And whatever the password-change page sends, which only a signed-in reader is shown.
+    // The sign-out is renewed on every page, whatever the device holds: it has let go of its sign-in by then, and
+    // the server ends the session only of a request whose access token it accepts.
+    const asksWhoIsSignedIn = originalRequest.url === SESSION_CHECK_URL
+    const signsOut = originalRequest.url === SIGN_OUT_URL
+    const deviceDecides = asksWhoIsSignedIn || path === PASSWORD_CHANGE_PAGE
+    const renewable = signsOut || !isAuthPage || (deviceDecides && await deviceHoldsSignIn())
+    if (!renewable && asksWhoIsSignedIn) await clearAuth()
+    if (!renewable) return Promise.reject(error)
 
     originalRequest._retry = true
 
@@ -168,7 +185,11 @@ export async function handleAuthError(error, deps) {
         return Promise.reject(refreshError)
       }
 
-      // Refresh failed for any other reason — send user to login.
+      // A renewal that could not be made says nothing about the session, which the server still holds: the
+      // request fails, and the sign-in, the unsent changes and the private data stay.
+      if (!renewalRefused(refreshError)) return Promise.reject(renewalUnavailable(refreshError))
+
+      // The server refused the renewal — send user to login.
       await clearAuth()
       if (!staysOnPage) {
         redirectNow(loginPath)
@@ -202,6 +223,8 @@ api.interceptors.response.use(
     }
     return handleAuthError(error, {
       getPath: () => window.location.pathname,
+      getHash: () => window.location.hash,
+      deviceHoldsSignIn: async () => Boolean((await getQueueState()).identity),
       clearAuth: async () => {
         await beginIdentityTransition({ logout: true, expectedRevision: error.config?._privateRevision })
       },
@@ -399,7 +422,7 @@ export const pushApi = {
 export const authApi = {
   login: (data) => api.post('/auth/login', data),
   register: (data) => api.post('/auth/register', data),
-  logout: () => api.post('/auth/logout'),
+  logout: () => api.post(SIGN_OUT_URL),
   refresh: (refreshToken) => api.post('/auth/refresh', { refresh_token: refreshToken }),
   me: () => api.get('/auth/me'),
   updateProfile: (data) => api.put('/auth/me', data),

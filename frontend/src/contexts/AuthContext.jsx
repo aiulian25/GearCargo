@@ -1,10 +1,36 @@
 import { createContext, useContext, useState, useEffect, useCallback } from 'react'
 import api from '../services/api'
 import { migratePrivateStorage, readPrivateProfile, savePrivateProfile, privateSessionValid, clearPrivatePageStorage } from '../utils/privateStorage'
-import { getQueueState } from '../db/mutationQueue'
+import { getQueueState, settleSignOut } from '../db/mutationQueue'
 import { beginIdentityTransition, establishOfflineIdentity, restoreOfflineIdentity, forgetBoundIdentity, getBoundIdentity } from '../utils/offlineIdentity'
+import { LOWEST_SERVER_ERROR, REQUEST_TIMEOUT, TOO_MANY_REQUESTS } from '../config/httpStatus'
+import { SIGN_OUT_URL } from '../config/session'
 
 const AuthContext = createContext(null)
+
+// Answers by which the server decided nothing about the sign-in: it took too long, limited the rate, or failed,
+// itself or what stands in front of it. The service worker keeps a change it is answered so (swSync.js).
+const serverCouldNotCheck = status =>
+  status === REQUEST_TIMEOUT || status === TOO_MANY_REQUESTS || status >= LOWEST_SERVER_ERROR
+
+// Nothing has said the session is over: the start's question, who is signed in, got no answer or one of those.
+const sessionUndecided = error => !error.response || serverCouldNotCheck(error.response.status)
+
+// A sign-out the server was not told of (the device was offline, the server failed, the tab was closed) is sent
+// again when the application starts. It goes out under the revision it was stored with, so it is not sent once a
+// sign-in has begun on this device: the cookies may be the new session's by then. While it stays owed this fails,
+// and the start ends signed out without asking who is signed in, which would renew the session the person left.
+async function sendOwedSignOut() {
+  const owed = await getQueueState()
+  if (!owed.signOutOwed) return
+  try {
+    await api.post(SIGN_OUT_URL, undefined, { _privateRevision: owed.revision })
+    await settleSignOut(owed.revision)
+  } catch (failure) {
+    // A sign-in begun on this device meanwhile, or a session the server found over, has taken its place.
+    if ((await getQueueState()).signOutOwed) throw failure
+  }
+}
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null)
@@ -49,6 +75,7 @@ export function AuthProvider({ children }) {
       let attemptRevision
       try {
         await migratePrivateStorage()
+        await sendOwedSignOut()
         attemptRevision = (await getQueueState()).revision
         const response = await api.get('/auth/me')
         if (cancelled) return
@@ -64,9 +91,9 @@ export function AuthProvider({ children }) {
       } catch (error) {
         // Try to get cached user data for offline support
         const cachedUser = await readPrivateProfile()
-        if (!cancelled && cachedUser && !error.response && attemptRevision === (await getQueueState()).revision
+        if (!cancelled && cachedUser && sessionUndecided(error) && attemptRevision === (await getQueueState()).revision
             && await restoreOfflineIdentity(cachedUser.value.id)) {
-          // Offline — surface cached profile, auth state uncertain
+          // Offline, or a server that could not check — surface cached profile, auth state uncertain
           setUser(cachedUser.value)
           setIsAuthenticated(true)
         } else {
@@ -163,12 +190,16 @@ export function AuthProvider({ children }) {
   }, [])
   
   const logout = useCallback(async ({ sessionEndedByServer = false } = {}) => {
-    const transition = await beginIdentityTransition({ logout: true })
+    const transition = await beginIdentityTransition({ logout: true, signOutOwed: !sessionEndedByServer })
     try {
       // Account deletion already expired the cookies; only the local transition remains.
-      if (transition && !sessionEndedByServer) await api.post('/auth/logout')
+      if (transition && !sessionEndedByServer) {
+        await api.post(SIGN_OUT_URL)
+        await settleSignOut(transition.revision)
+      }
     } catch (error) {
-      // Ignore logout errors — server clears cookies regardless
+      // This device has let go of the sign-in already, and has stored that the server is still to be told: the
+      // next start of the application sends the sign-out again (docs/SESSION_AVAILABILITY.md).
     }
 
     // beginIdentityTransition acknowledged cleanup before the logout request.

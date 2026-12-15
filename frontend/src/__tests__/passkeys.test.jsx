@@ -3,9 +3,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { translations } from '../i18n/translations'
 
 const api = { get: vi.fn(), post: vi.fn(), delete: vi.fn() }
+const auth = { user: {}, refreshUser: vi.fn() }
 const startRegistration = vi.fn()
 
 vi.mock('../services/api', () => ({ default: api }))
+vi.mock('../contexts/AuthContext', () => ({ useAuth: () => auth }))
 vi.mock('@simplewebauthn/browser', () => ({
   startRegistration: (...args) => startRegistration(...args),
   browserSupportsWebAuthn: () => true,
@@ -35,12 +37,41 @@ beforeEach(() => {
   api.post.mockReset()
   api.delete.mockReset()
   startRegistration.mockReset()
+  auth.user = { two_factor_enabled: false }
+  auth.refreshUser.mockReset()
   confirmResult.value = true
 })
+
+const en = translations.en
+const PASSWORD = 'correct horse battery staple'
+const AUTHENTICATOR_CODE = '123456'
+const BACKUP_CODE = 'DEAD-BEEF'
+const FORBIDDEN_STATUS = 403
+const TOO_MANY_REQUESTS_STATUS = 429
 
 const clickAndSettle = async (element) => {
   await act(async () => { fireEvent.click(element) })
 }
+
+const addButton = () => screen.getByRole('button', { name: en.passkeys.add })
+const continueButton = () => screen.getByRole('button', { name: en.common.continue })
+const passwordField = () => screen.getByLabelText(en.common.password)
+const codeField = () => screen.getByLabelText(en.twoFactor.disableCodeLabel)
+const typeInto = (field, value) => fireEvent.change(field, { target: { value } })
+
+const openIdentityForm = async () => {
+  await waitFor(() => expect(screen.getByText(en.passkeys.empty)).toBeTruthy())
+  await clickAndSettle(addButton())
+}
+
+const confirmIdentity = async ({ code } = {}) => {
+  await openIdentityForm()
+  typeInto(passwordField(), PASSWORD)
+  if (code) typeInto(codeField(), code)
+  await clickAndSettle(continueButton())
+}
+
+const refusal = (status, messageKey) => ({ response: { status, data: { message_key: messageKey } } })
 
 const PASSKEY = {
   id: 7, name: 'Phone', backed_up: true,
@@ -69,6 +100,7 @@ describe('passkey localization', () => {
     const sentByServer = [
       'errorUnavailable', 'errorLimitReached',
       'errorNotAdded', 'errorRefused', 'errorNotFound',
+      'errorPasswordInvalid', 'errorCodeInvalid',
     ]
     for (const key of sentByServer) {
       expect(Object.keys(translations.en.passkeys)).toContain(key)
@@ -111,16 +143,116 @@ describe('passkey settings panel', () => {
     startRegistration.mockResolvedValue({ id: 'cred-1', response: {} })
 
     render(<PasskeySettings />)
-    await waitFor(() => expect(screen.getByText(translations.en.passkeys.empty)).toBeTruthy())
-    await clickAndSettle(screen.getByRole('button', { name: translations.en.passkeys.add }))
+    await confirmIdentity()
 
     await waitFor(() => expect(screen.getByText('Phone')).toBeTruthy())
-    expect(api.post.mock.calls[0][0]).toBe('/auth/passkeys/options')
+    expect(api.post.mock.calls[0]).toEqual(['/auth/passkeys/options', { password: PASSWORD }])
     // The browser's answer is forwarded verbatim; the server re-verifies it.
     expect(startRegistration).toHaveBeenCalledWith({
       optionsJSON: { challenge: 'abc', rp: { id: 'cars.example.org' } },
     })
     expect(api.post.mock.calls[1]).toEqual(['/auth/passkeys', { credential: { id: 'cred-1', response: {} } }])
+    expect(screen.queryByLabelText(en.common.password)).toBeNull()
+  })
+
+  it('asks the server for nothing until the person confirms who they are', async () => {
+    api.get.mockResolvedValue({ data: { available: true, passkeys: [] } })
+
+    render(<PasskeySettings />)
+    await openIdentityForm()
+
+    expect(screen.getByText(en.passkeys.confirmIdentity)).toBeTruthy()
+    expect(continueButton().disabled).toBe(true)
+    expect(api.post).not.toHaveBeenCalled()
+    expect(startRegistration).not.toHaveBeenCalled()
+  })
+
+  it('asks for the password alone while two-factor sign-in is off', async () => {
+    api.get.mockResolvedValue({ data: { available: true, passkeys: [] } })
+
+    render(<PasskeySettings />)
+    await openIdentityForm()
+    typeInto(passwordField(), PASSWORD)
+
+    expect(screen.queryByLabelText(en.twoFactor.disableCodeLabel)).toBeNull()
+    expect(continueButton().disabled).toBe(false)
+  })
+
+  it('asks for a code as well while two-factor sign-in is on', async () => {
+    auth.user = { two_factor_enabled: true }
+    api.get.mockResolvedValue({ data: { available: true, passkeys: [] } })
+
+    render(<PasskeySettings />)
+    await openIdentityForm()
+    typeInto(passwordField(), PASSWORD)
+
+    expect(continueButton().disabled).toBe(true)
+    typeInto(codeField(), AUTHENTICATOR_CODE)
+    expect(continueButton().disabled).toBe(false)
+  })
+
+  it.each([
+    ['six digits as an authenticator code', AUTHENTICATOR_CODE, { totp_code: AUTHENTICATOR_CODE }],
+    ['anything else as a backup code', BACKUP_CODE, { backup_code: BACKUP_CODE }],
+  ])('sends %s', async (_name, code, secondFactor) => {
+    auth.user = { two_factor_enabled: true }
+    api.get.mockResolvedValue({ data: { available: true, passkeys: [] } })
+    api.post.mockRejectedValue(refusal(FORBIDDEN_STATUS, 'passkeys.errorCodeInvalid'))
+
+    render(<PasskeySettings />)
+    await confirmIdentity({ code })
+
+    expect(api.post.mock.calls[0]).toEqual(['/auth/passkeys/options', { password: PASSWORD, ...secondFactor }])
+  })
+
+  it('keeps the form open on a wrong password and never reaches the device', async () => {
+    api.get.mockResolvedValue({ data: { available: true, passkeys: [] } })
+    api.post.mockRejectedValue(refusal(FORBIDDEN_STATUS, 'passkeys.errorPasswordInvalid'))
+
+    render(<PasskeySettings />)
+    await confirmIdentity()
+
+    await waitFor(() => expect(
+      screen.getByRole('alert').textContent).toBe(en.passkeys.errorPasswordInvalid))
+    expect(passwordField().value).toBe(PASSWORD)
+    expect(startRegistration).not.toHaveBeenCalled()
+    expect(api.post).toHaveBeenCalledTimes(1)
+  })
+
+  it('reloads the account when the server wants a code the form did not ask for', async () => {
+    api.get.mockResolvedValue({ data: { available: true, passkeys: [] } })
+    api.post.mockRejectedValue(refusal(FORBIDDEN_STATUS, 'passkeys.errorCodeInvalid'))
+
+    render(<PasskeySettings />)
+    await confirmIdentity()
+
+    await waitFor(() => expect(auth.refreshUser).toHaveBeenCalledTimes(1))
+    expect(screen.getByRole('alert').textContent).toBe(en.passkeys.errorCodeInvalid)
+  })
+
+  it('says when there were too many attempts', async () => {
+    api.get.mockResolvedValue({ data: { available: true, passkeys: [] } })
+    api.post.mockRejectedValue({ response: { status: TOO_MANY_REQUESTS_STATUS, data: { error: 'ratelimit' } } })
+
+    render(<PasskeySettings />)
+    await confirmIdentity()
+
+    await waitFor(() => expect(
+      screen.getByRole('alert').textContent).toBe(en.passkeys.errorTooManyAttempts))
+  })
+
+  it('forgets the password and returns to the button when the form is cancelled', async () => {
+    api.get.mockResolvedValue({ data: { available: true, passkeys: [] } })
+
+    render(<PasskeySettings />)
+    await openIdentityForm()
+    typeInto(passwordField(), PASSWORD)
+    await clickAndSettle(screen.getByRole('button', { name: en.common.cancel }))
+
+    expect(document.activeElement).toBe(addButton())
+    await clickAndSettle(addButton())
+    expect(passwordField().value).toBe('')
+    expect(api.post).not.toHaveBeenCalled()
   })
 
   it('treats a dismissed device prompt as a choice, not an error', async () => {
@@ -131,12 +263,11 @@ describe('passkey settings panel', () => {
     startRegistration.mockRejectedValue(dismissed)
 
     render(<PasskeySettings />)
-    await waitFor(() => expect(screen.getByText(translations.en.passkeys.empty)).toBeTruthy())
-    await clickAndSettle(screen.getByRole('button', { name: translations.en.passkeys.add }))
+    await confirmIdentity()
 
-    await waitFor(() => expect(
-      screen.getByRole('button', { name: translations.en.passkeys.add })).toBeTruthy())
+    await waitFor(() => expect(addButton()).toBeTruthy())
     expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByLabelText(en.common.password)).toBeNull()
   })
 
   it('shows the server refusal in the reader language', async () => {
@@ -146,11 +277,12 @@ describe('passkey settings panel', () => {
     })
 
     render(<PasskeySettings />)
-    await waitFor(() => expect(screen.getByText(translations.en.passkeys.empty)).toBeTruthy())
-    await clickAndSettle(screen.getByRole('button', { name: translations.en.passkeys.add }))
+    await confirmIdentity()
 
     await waitFor(() => expect(
       screen.getByRole('alert').textContent).toBe(translations.en.passkeys.errorLimitReached))
+    // The password and the code were used up, so the person starts again.
+    expect(screen.queryByLabelText(en.common.password)).toBeNull()
   })
 
   it('keeps a passkey when the removal is not confirmed', async () => {

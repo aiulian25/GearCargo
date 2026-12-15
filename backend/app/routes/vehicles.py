@@ -5,16 +5,18 @@ GearCargo - Vehicles Routes
 from app.services.mutations import mutation_endpoint, commit_mutation
 
 import hashlib
-import os
+import math
 from datetime import datetime, date, timedelta, timezone
+from http import HTTPStatus
 from flask import Blueprint, request, jsonify, current_app
 from sqlalchemy import func, text
 from sqlalchemy.exc import IntegrityError
 
 from app import db
 from app.models import Vehicle, Entry, FuelEntry, ServiceEntry, RepairEntry
-from app.services import currency_review
+from app.services import currency_review, vehicle_photos
 from app.services.currency import get_rates_cached
+from app.services.deletion import DeletionConflict
 from app.services.expense_ledger import summarize_expenses, annualized_total, convert
 from app.models.insurance import InsurancePolicy
 from app.services.warranty import build_vehicle_warranties, warranty_summary
@@ -850,6 +852,22 @@ def _forecast_recur_step(recurrence_type):
     }.get((recurrence_type or 'monthly'), relativedelta(months=1))
 
 
+_MONTHS_PER_YEAR = 12
+
+
+def _steps_before_window(next_due, step, window_start):
+    """Whole ``step``s from ``next_due`` to its first occurrence on or after ``window_start``.
+
+    ``window_start`` is the first day of a month, so for a step counted in months only the
+    month an occurrence falls in decides whether it is in the window, not its day.
+    """
+    step_months = step.years * _MONTHS_PER_YEAR + step.months
+    if step_months:
+        months_before = (window_start.year - next_due.year) * _MONTHS_PER_YEAR + window_start.month - next_due.month
+        return max(0, math.ceil(months_before / step_months))
+    return max(0, math.ceil((window_start - next_due).days / step.days))
+
+
 def _build_forecast(user, vehicles, months=12, today=None):
     """F11 — project the next ``months`` of cost per month for ``vehicles``.
 
@@ -901,15 +919,16 @@ def _build_forecast(user, vehicles, months=12, today=None):
             fx_applied = True
 
     def _project(entry, kind):
-        """Advance a recurring entry from its next_due_date across the window."""
+        """Add every occurrence of a recurring entry that falls in the window.
+
+        Audit C-03: occurrences before the window are skipped by arithmetic, so the loop walks
+        only the window (at most one step a day for 24 months) and needs no limit on its steps.
+        """
         step = _forecast_recur_step(getattr(entry, 'recurrence_type', None))
-        occ = entry.next_due_date
-        guard = 0
-        while occ and occ <= window_end and guard < 500:
-            if occ >= first:
-                add(entry.amount, entry.currency, kind, (occ.year, occ.month))
-            occ = occ + step
-            guard += 1
+        occurrence = entry.next_due_date + step * _steps_before_window(entry.next_due_date, step, first)
+        while occurrence <= window_end:
+            add(entry.amount, entry.currency, kind, (occurrence.year, occurrence.month))
+            occurrence = occurrence + step
 
     if vids:
         # --- Recurring taxes ---
@@ -1320,12 +1339,15 @@ def get_vehicles_summary(current_user):
     })
 
 
+def _refuse_photo_change(conflict):
+    """The deletion cleanup will not remove the file the vehicle has, so the photo stays: answer with its reason."""
+    return jsonify({'error': str(conflict)}), HTTPStatus.CONFLICT
+
+
 @vehicles_bp.route('/<int:vehicle_id>/photo', methods=['POST'])
 @token_required
 def upload_vehicle_photo(current_user, vehicle_id):
     """Upload a photo for a vehicle."""
-    import os
-    import uuid
     from werkzeug.utils import secure_filename
     
     # Security constants
@@ -1390,31 +1412,10 @@ def upload_vehicle_photo(current_user, vehicle_id):
     if detected_type is None:
         return jsonify({'error': 'Invalid image file'}), 400
     
-    # Create uploads directory with secure permissions
-    upload_dir = os.path.join(current_app.root_path, '..', 'uploads', 'vehicles')
-    os.makedirs(upload_dir, mode=0o750, exist_ok=True)
-    
-    # Generate unique filename (prevent path traversal)
-    unique_filename = f"{vehicle.id}_{uuid.uuid4().hex}.{detected_type}"
-    file_path = os.path.join(upload_dir, unique_filename)
-    
-    # Ensure file_path is within upload_dir (prevent path traversal)
-    if not os.path.abspath(file_path).startswith(os.path.abspath(upload_dir)):
-        return jsonify({'error': 'Invalid file path'}), 400
-    
-    # Delete old photo if exists
-    if vehicle.photo:
-        old_path = os.path.join(upload_dir, os.path.basename(vehicle.photo))
-        if os.path.exists(old_path) and os.path.abspath(old_path).startswith(os.path.abspath(upload_dir)):
-            os.remove(old_path)
-    
-    # Save new photo with secure permissions
-    photo.save(file_path)
-    os.chmod(file_path, 0o640)  # Owner rw, group r, others none
-    
-    # Update vehicle record
-    vehicle.photo = f"/uploads/vehicles/{unique_filename}"
-    db.session.commit()
+    try:
+        vehicle_photos.replace(vehicle, photo, detected_type)
+    except DeletionConflict as conflict:
+        return _refuse_photo_change(conflict)
     
     from app.utils import sign_upload_url
     return jsonify({
@@ -1427,7 +1428,6 @@ def upload_vehicle_photo(current_user, vehicle_id):
 @token_required
 def delete_vehicle_photo(current_user, vehicle_id):
     """Delete a vehicle's photo."""
-    import os
     
     vehicle = Vehicle.query.filter_by(
         id=vehicle_id,
@@ -1440,14 +1440,10 @@ def delete_vehicle_photo(current_user, vehicle_id):
     if not vehicle.photo:
         return jsonify({'error': 'No photo to delete'}), 404
     
-    # Delete file
-    upload_dir = os.path.join(current_app.root_path, '..', 'uploads', 'vehicles')
-    old_path = os.path.join(upload_dir, os.path.basename(vehicle.photo))
-    if os.path.exists(old_path):
-        os.remove(old_path)
-    
-    vehicle.photo = None
-    db.session.commit()
+    try:
+        vehicle_photos.remove(vehicle)
+    except DeletionConflict as conflict:
+        return _refuse_photo_change(conflict)
     
     return jsonify({'message': 'Photo deleted successfully'})
 

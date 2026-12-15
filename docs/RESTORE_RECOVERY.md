@@ -121,7 +121,12 @@ flask recover-restores
 ```
 
 The command reports `idle`, `rolled_back` or `completed` on success and exits
-nonzero when recovery remains unresolved. After it succeeds, refresh the browser
+nonzero when recovery remains unresolved. Like every `flask` command, it starts the
+application first, and start-up recovers before the command runs: the command then
+reports what start-up resolved. Start-up also logs it
+(`Restore recovery at start-up resolved an interrupted restore: rolled_back.`); in the
+container, a restart shows it after `[migrate] Recovering any interrupted restore`.
+After it succeeds, refresh the browser
 and review the recovered data before retrying an import. Recovery is idempotent, including after
 partial cleanup. Preserve `active.json`, its operation directory and all referenced
 `.gc-restore-*` areas until the command succeeds. These can contain sensitive
@@ -218,3 +223,27 @@ This change limits restores; system **export** sizing is unchanged.
 GC-028 adds `.gcb` envelopes. All import entry points authenticate them before
 invoking this recovery protocol. See [backup passphrases and offline recovery](BACKUP_ENCRYPTION.md).
 Full database recovery still needs its original runtime field-encryption keys.
+
+## Validation
+
+From `backend`, run `python -m pytest -q tests/test_restore_fault_recovery.py
+tests/test_system_backup_staging.py tests/test_system_restore_command.py
+tests/test_backup_bomb.py tests/test_backup_encryption.py` on SQLite and with
+`TEST_DATABASE_URL` pointing to a **disposable PostgreSQL database**. Most of them
+replace the PostgreSQL client tools with stand-ins. The ones that run the tools
+against the server run only with `GC_RESTORE_POSTGRES_TESTS=1`, which CI does not
+set: a complete restore and an interruption on each side of its commit, a statement
+PostgreSQL rejects, a killed restore whose server session recovery stops, a bounded
+SQL stream, dumps of another schema or migration revision, and an encrypted restore
+through the upload route. Run them against a disposable PostgreSQL 16 database,
+with the PostgreSQL 16 client tools (`psql`, `pg_dump`, `createdb`, `dropdb`) on
+`PATH`, as a role that may create databases, like the one the image gives the
+application:
+
+```sh
+GC_RESTORE_POSTGRES_TESTS=1 TEST_DATABASE_URL=postgresql://<user>:<password>@<host>:<port>/<database> \
+  python -m pytest -q tests/test_restore_fault_recovery.py tests/test_backup_bomb.py tests/test_backup_encryption.py -k real_
+```
+
+Fixtures drop all tables, and the tests create and drop `gc_restore_*` databases on
+that server.

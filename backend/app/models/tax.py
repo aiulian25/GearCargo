@@ -10,7 +10,9 @@ class TaxEntry(Entry):
     """Tax entry for vehicle taxes."""
     
     __tablename__ = 'tax_entries'
-    
+
+    STATUS_PAID = 'paid'
+
     id = db.Column(db.Integer, db.ForeignKey('entries.id'), primary_key=True)
     
     # Tax specific

@@ -11,7 +11,7 @@ const { api, identity } = vi.hoisted(() => ({
 
 vi.mock('../services/api', () => ({ default: api }))
 vi.mock('../utils/offlineIdentity', () => identity)
-vi.mock('../db/mutationQueue', () => ({ getQueueState: async () => ({ revision: 'signed-in' }) }))
+vi.mock('../db/mutationQueue', () => ({ getQueueState: async () => ({ revision: 'signed-in' }), settleSignOut: async () => {} }))
 vi.mock('../utils/privateStorage', () => ({
   migratePrivateStorage: async () => {}, readPrivateProfile: async () => null, savePrivateProfile: async () => {},
   privateSessionValid: () => true, clearPrivatePageStorage: () => {},
@@ -48,7 +48,7 @@ describe('logout', () => {
   it('skips the server sign-out once the server ended the session, but still clears this device', async () => {
     await signInThenClick('after account deletion')
 
-    expect(identity.beginIdentityTransition).toHaveBeenCalledWith({ logout: true })
+    expect(identity.beginIdentityTransition).toHaveBeenCalledWith({ logout: true, signOutOwed: false })
     expect(api.post).not.toHaveBeenCalled()
     expect(identity.forgetBoundIdentity).toHaveBeenCalled()
     expect(screen.getByText('signed out')).toBeTruthy()
@@ -57,7 +57,7 @@ describe('logout', () => {
   it('asks the server to end the session otherwise', async () => {
     await signInThenClick('sign out')
 
-    expect(identity.beginIdentityTransition).toHaveBeenCalledWith({ logout: true })
+    expect(identity.beginIdentityTransition).toHaveBeenCalledWith({ logout: true, signOutOwed: true })
     expect(api.post).toHaveBeenCalledWith('/auth/logout')
     expect(screen.getByText('signed out')).toBeTruthy()
   })

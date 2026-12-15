@@ -48,6 +48,8 @@ const NEW_PASSWORD = 'New-password-2026'
 const SAVED_LATITUDE = 44.4268
 const LOCATION_SETTINGS_ENTRY = { pathname: PROFILE_PATH, hash: `#${LOCATION_SETTINGS_ANCHOR}` }
 const MANUAL_LOCATION_ENTRY = { ...LOCATION_SETTINGS_ENTRY, state: { [MANUAL_LOCATION_STATE_KEY]: true } }
+// The link the server's sign-in alert e-mails carry on "Change Password".
+const PASSWORD_TAB_ENTRY = { pathname: PROFILE_PATH, hash: '#password' }
 const fixtureUser = {
   id: 1, name: 'Fixture Driver', username: 'fixture', email: 'fixture@example.test', language: 'en',
   currency: 'EUR', distance_unit: 'km', volume_unit: 'liters', location_auto_detect: true,
@@ -275,6 +277,15 @@ it('leaves auto-detect, focus and the guard alone when Location Settings is open
   expect(screen.queryByLabelText(en.profile.locationName)).toBeNull()
   await runFocusTimers()
   expect(document.activeElement).toBe(document.body)
+  expect(unloadIsBlocked()).toBe(false)
+  await leave()
+  await expectLeftWithoutPrompt()
+})
+
+it('opens the Password tab from a link that names it, with nothing to discard on the way out', async () => {
+  const view = mount(PASSWORD_TAB_ENTRY)
+  await field(view, 'current_password')
+  expect(view.container.querySelector('[name="name"]')).toBeNull()
   expect(unloadIsBlocked()).toBe(false)
   await leave()
   await expectLeftWithoutPrompt()

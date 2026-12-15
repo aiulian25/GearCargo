@@ -13,6 +13,9 @@ import requests
 import app.routes.external as external
 import app.services.fuel_price_service as fuel_price_service
 from app import db
+from app.services import request_spacing
+from app.services.restore_transaction import state_root
+from tests.stopped_clock import stop_the_clock
 
 FUEL_PRICES_URL = '/api/external/fuel-prices'
 WESTMINSTER_ADDRESS = {
@@ -71,6 +74,28 @@ class HeldThrottle:
         return None
 
 
+class FreeThrottle(HeldThrottle):
+    """A Redis whose Nominatim slot is free; it records how the slot was asked for."""
+
+    def __init__(self):
+        self.claims = []
+
+    def set(self, *args, **kwargs):
+        self.claims.append((args, kwargs))
+        return True
+
+
+@pytest.fixture()
+def clock(monkeypatch):
+    return stop_the_clock(monkeypatch)
+
+
+@pytest.fixture()
+def nominatim_stamp(app):
+    with app.app_context():
+        return state_root() / request_spacing.STAMP_FILE_NAME.format(name=external._NOMINATIM_THROTTLE_KEY)
+
+
 @pytest.fixture()
 def geocoder(monkeypatch):
     monkeypatch.setattr('app.redis_client', None)
@@ -114,6 +139,49 @@ def test_place_name_uses_the_most_specific_field(address, expected):
 
 def test_throttled_lookup_keeps_the_client_country_and_label(client, user, auth_headers, geocoder, monkeypatch):
     monkeypatch.setattr('app.redis_client', HeldThrottle())
+
+    body = fuel_prices(client, user, auth_headers, DASHBOARD_QUERY)
+
+    assert (body['country'], body['location'], body['country_detected']) == ('UK', 'Regatul Unit', False)
+    assert geocoder.calls == []
+
+
+def test_with_redis_the_slot_is_claimed_there_alone(
+        client, user, auth_headers, geocoder, monkeypatch, nominatim_stamp):
+    redis_with_free_slot = FreeThrottle()
+    monkeypatch.setattr('app.redis_client', redis_with_free_slot)
+
+    body = fuel_prices(client, user, auth_headers, DASHBOARD_QUERY)
+
+    assert body['country_detected'] is True
+    assert len(geocoder.calls) == 1
+    assert redis_with_free_slot.claims == [
+        ((external._NOMINATIM_THROTTLE_KEY, 1), {'px': external._NOMINATIM_MIN_INTERVAL_MS, 'nx': True})]
+    assert not nominatim_stamp.exists()
+
+
+def test_lookups_without_redis_are_spaced(client, user, auth_headers, geocoder, clock):
+    """Audit N-08: with no Redis client every request used to reach Nominatim."""
+    first = fuel_prices(client, user, auth_headers, DASHBOARD_QUERY)
+    clock.advance(external._NOMINATIM_MIN_INTERVAL_MS - 1)
+    second = fuel_prices(client, user, auth_headers, DASHBOARD_QUERY)
+
+    assert (first['country'], first['country_detected']) == ('GB', True)
+    assert (second['country'], second['location'], second['country_detected']) == ('UK', 'Regatul Unit', False)
+    assert len(geocoder.calls) == 1
+
+
+def test_a_lookup_without_redis_is_let_through_after_the_interval(client, user, auth_headers, geocoder, clock):
+    fuel_prices(client, user, auth_headers, DASHBOARD_QUERY)
+    clock.advance(external._NOMINATIM_MIN_INTERVAL_MS)
+    body = fuel_prices(client, user, auth_headers, DASHBOARD_QUERY)
+
+    assert body['country_detected'] is True
+    assert len(geocoder.calls) == 2
+
+
+def test_no_lookup_is_sent_when_the_spacing_cannot_be_kept(client, user, auth_headers, geocoder, nominatim_stamp):
+    nominatim_stamp.mkdir(parents=True)  # a folder where the stamp file belongs: it cannot be opened for writing
 
     body = fuel_prices(client, user, auth_headers, DASHBOARD_QUERY)
 

@@ -20,12 +20,16 @@ export async function getQueueState() {
   })
 }
 
-export async function suspendQueueIdentity(expected, expectedRevision) {
+// `signOutOwed`: the person signed out and the server is still to be told. It is stored in the same step as the
+// sign-out, so a tab closed or a connection lost at any moment after it leaves the next start of the application
+// knowing. It goes once the server has ended the session (settleSignOut), and with whatever is stored next.
+export async function suspendQueueIdentity(expected, expectedRevision, signOutOwed = false) {
   return mutationDb.transaction('rw', mutationDb.state, mutationDb.pending, mutationDb.quarantine, mutationDb.receipts, async () => {
     const current = await mutationDb.state.get('active')
     if (expected && !sameIdentity(expected, current?.identity)) return null
     if (expectedRevision && current?.revision !== expectedRevision) return null
     const state = { key: 'active', revision: crypto.randomUUID(), identity: null, transition: true }
+    if (signOutOwed) state.signOutOwed = true
     await mutationDb.state.put(state)
     await mutationDb.state.delete('private-profile')
     for (const row of await mutationDb.pending.toArray()) {
@@ -34,6 +38,16 @@ export async function suspendQueueIdentity(expected, expectedRevision) {
     await mutationDb.pending.clear()
     await mutationDb.receipts.toCollection().modify(row => { row.status = 'identity_changed'; row.version = crypto.randomUUID() })
     return state
+  })
+}
+
+// The server has ended the session of the sign-out stored under this revision. Whatever the device has stored
+// since owes nothing for it and is left as it is.
+export async function settleSignOut(revision) {
+  return mutationDb.transaction('rw', mutationDb.state, async () => {
+    const { signOutOwed, ...settled } = (await mutationDb.state.get('active')) || {}
+    if (!signOutOwed || settled.revision !== revision) return
+    await mutationDb.state.put(settled)
   })
 }
 

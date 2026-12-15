@@ -66,6 +66,7 @@ def _is_weak_secret(value) -> bool:
 REDIS_URL_SCHEMES = ('redis://', 'rediss://', 'unix://')
 
 ACCOUNT_DELETION_ATTEMPTS_PER_HOUR = 5
+PASSKEY_ENROLMENT_ATTEMPTS_PER_HOUR = 10
 
 # SQLAlchemy 2.1 loads psycopg 3 for a bare postgresql:// URL, but this app ships
 # psycopg2 (the entrypoint and migrate scripts import it directly), so the driver is
@@ -91,8 +92,9 @@ FILE_UPLOAD_LIMITS = {
 # Room for the multipart envelope (boundaries, headers, other fields) around such a file.
 MULTIPART_OVERHEAD = 1 * MEGABYTE
 # The routes that restore, import or store a backup file: they take MAX_UPLOAD_SIZE_MB.
+# Audit N-12: a CSV of entries is not one of them. It is read whole into memory, so it takes MAX_CONTENT_LENGTH.
 BACKUP_UPLOAD_ENDPOINTS = frozenset({
-    'backup.import_data', 'backup.import_csv', 'backup.import_lubelog',
+    'backup.import_data', 'backup.import_lubelog',
     'backup.upload_backup', 'backup.import_system_backup',
 })
 
@@ -455,7 +457,8 @@ def create_app(config_class=None, *, process_role=None):
     from app.routes import register_blueprints
     register_blueprints(app)
 
-    from app.services.restore_transaction import init_restore_coordination, recover_unfinished, RestoreLockHeld
+    from app.services.restore_transaction import (
+        init_restore_coordination, note_startup_recovery, recover_unfinished, RestoreLockHeld)
     init_restore_coordination(app)
     from app.services.deletion import init_deletion_cleanup
     init_deletion_cleanup(app)
@@ -605,6 +608,14 @@ def create_app(config_class=None, *, process_role=None):
         f'{ACCOUNT_DELETION_ATTEMPTS_PER_HOUR} per hour',
         key_func=_user_rate_key,
         error_message='Too many account deletion attempts. Please try again later.')
+
+    # Audit N-01: starting a passkey enrolment checks the password and the 2FA code, so it
+    # is a place to guess them for whoever holds a session. Bound per account, not per
+    # address: a session can be used from any address.
+    _rate_limit('auth.passkey_enrolment_options',
+        f'{PASSKEY_ENROLMENT_ATTEMPTS_PER_HOUR} per hour',
+        key_func=_user_rate_key,
+        error_message='Too many passkey attempts. Please try again later.')
 
     # F05: per-IP limits on the PUBLIC (unauthenticated) shared-report endpoints.
     # The 256-bit token makes enumeration infeasible; these limits bound DoS /
@@ -925,7 +936,7 @@ def create_app(config_class=None, *, process_role=None):
     # can write. A failure keeps the journal and request maintenance gate closed.
     with app.app_context():
         try:
-            recover_unfinished()
+            note_startup_recovery(app, recover_unfinished())
         except RestoreLockHeld:
             app.logger.info('Restore recovery skipped: another process holds the restore lock; requests stay guarded.')
         except Exception:

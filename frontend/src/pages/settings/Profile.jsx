@@ -9,6 +9,9 @@ import TwoFactorSetup from '../../components/settings/TwoFactorSetup'
 import ActiveSessions from '../../components/settings/ActiveSessions'
 import AccountDeletion from '../../components/settings/AccountDeletion'
 import { LOCATION_SETTINGS_ANCHOR, MANUAL_LOCATION_STATE_KEY } from '../../config/location'
+import {
+  PASSWORD_TAB, PROFILE_DETAILS_TAB, PROFILE_PAGE_TABS, SECURITY_TAB, profileTabForHash,
+} from '../../utils/profileTabs'
 
 // valueAsNumber turns an empty coordinate into NaN, which never equals its '' default, so an
 // untouched form would count as unsaved. The server reads '' as no coordinate.
@@ -288,7 +291,7 @@ export default function Profile() {
   const locationNameFocusPending = useRef(manualLocationRequested)
   const { user, updateUser, refreshUser } = useAuth()
   const { t } = useTranslation()
-  const [activeTab, setActiveTab] = useState('profile')
+  const [activeTab, setActiveTab] = useState(() => profileTabForHash(hash))
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
@@ -634,9 +637,9 @@ export default function Profile() {
   }
   
   const tabLabels = {
-    profile: t('profile.title') || 'Profile',
-    password: t('common.password') || 'Password',
-    security: t('profile.security') || 'Security'
+    [PROFILE_DETAILS_TAB]: t('profile.title') || 'Profile',
+    [PASSWORD_TAB]: t('common.password') || 'Password',
+    [SECURITY_TAB]: t('profile.security') || 'Security'
   }
   
   return (
@@ -685,7 +688,7 @@ export default function Profile() {
       {/* Tabs */}
       <div className="px-4 mb-4">
         <div className="flex bg-(--color-bg-tertiary) rounded-lg p-1">
-          {['profile', 'password', 'security'].map(tab => (
+          {PROFILE_PAGE_TABS.map(tab => (
             <button
               key={tab}
               onClick={() => { setActiveTab(tab); setError(''); setSuccess(''); }}
@@ -715,7 +718,7 @@ export default function Profile() {
         )}
         
         {/* Profile Tab */}
-        {activeTab === 'profile' && (
+        {activeTab === PROFILE_DETAILS_TAB && (
           <form onSubmit={profileForm.handleSubmit(handleProfileUpdate)} className="space-y-4">
             <div className="card space-y-4">
               <h3 className="text-sm font-medium text-(--color-text-secondary)">
@@ -952,7 +955,7 @@ export default function Profile() {
         )}
         
         {/* Password Tab */}
-        {activeTab === 'password' && (
+        {activeTab === PASSWORD_TAB && (
           <form onSubmit={passwordForm.handleSubmit(handlePasswordChange)} className="space-y-4">
             <div className="card space-y-4">
               <h3 className="text-sm font-medium text-(--color-text-secondary)">
@@ -1097,7 +1100,7 @@ export default function Profile() {
         )}
         
         {/* Security Tab */}
-        {activeTab === 'security' && (
+        {activeTab === SECURITY_TAB && (
           <div className="space-y-4">
             <div className="card">
               <div className="flex items-center justify-between mb-4">

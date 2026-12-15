@@ -1,4 +1,5 @@
 import { PRIVATE_CACHE_PREFIX, privateCacheName, privateSessionValid } from './utils/privateStorage'
+import { SESSION_ENDED_CODES } from './config/session'
 
 export const isPrivatePath = url => /^\/(api|media|uploads)(\/|$)/.test(url.pathname)
 export const publicApiRead = url => url.pathname === '/api/csrf-token' || url.pathname.startsWith('/api/reports/shared/')
@@ -52,7 +53,7 @@ export function createPrivateCache({ storage, getState, clientRevision, expire, 
         // Never mask authentication failures with an old successful response.
         if (response.status === 401) {
           const data = await response.clone().json().catch(() => ({}))
-          if (background || ['SESSION_EXPIRED', 'SESSION_INVALID'].includes(data.code)) await expire(scope.revision)
+          if (background || SESSION_ENDED_CODES.has(data.code)) await expire(scope.revision)
           return noStore(response)
         }
         if (allowed && response.ok && !(await put(scope, kind, request, noStore(response.clone())))) return unavailable()

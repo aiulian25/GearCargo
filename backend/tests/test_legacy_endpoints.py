@@ -16,8 +16,6 @@ from app.models import (
 )
 from app.utils.timeutils import utc_today
 
-TODAY = utc_today()
-
 
 @pytest.fixture
 def vehicle(app, user):
@@ -34,14 +32,14 @@ def vehicle(app, user):
 def test_upcoming_services(app, client, user, auth_headers, vehicle):
     with app.app_context():
         db.session.add(ServiceEntry(user_id=user.id, vehicle_id=vehicle.id, amount=100,
-                                    date=TODAY - timedelta(days=180), title='Oil',
-                                    next_due_date=TODAY + timedelta(days=30)))
+                                    date=utc_today() - timedelta(days=180), title='Oil',
+                                    next_due_date=utc_today() + timedelta(days=30)))
         # Past pointer and no pointer — both excluded.
         db.session.add(ServiceEntry(user_id=user.id, vehicle_id=vehicle.id, amount=90,
-                                    date=TODAY - timedelta(days=400), title='Old',
-                                    next_due_date=TODAY - timedelta(days=35)))
+                                    date=utc_today() - timedelta(days=400), title='Old',
+                                    next_due_date=utc_today() - timedelta(days=35)))
         db.session.add(ServiceEntry(user_id=user.id, vehicle_id=vehicle.id, amount=80,
-                                    date=TODAY, title='No pointer'))
+                                    date=utc_today(), title='No pointer'))
         db.session.commit()
 
     resp = client.get('/api/services/upcoming', headers=auth_headers(user.id))
@@ -53,10 +51,10 @@ def test_upcoming_services(app, client, user, auth_headers, vehicle):
 
 def test_service_stats(app, client, user, auth_headers, vehicle):
     with app.app_context():
-        db.session.add(ServiceEntry(user_id=user.id, vehicle_id=vehicle.id, date=TODAY,
+        db.session.add(ServiceEntry(user_id=user.id, vehicle_id=vehicle.id, date=utc_today(),
                                     amount=150, labor_cost=100, parts_cost=50,
                                     service_type='oil_change'))
-        db.session.add(ServiceEntry(user_id=user.id, vehicle_id=vehicle.id, date=TODAY,
+        db.session.add(ServiceEntry(user_id=user.id, vehicle_id=vehicle.id, date=utc_today(),
                                     amount=60, service_type='oil_change'))
         db.session.commit()
 
@@ -70,9 +68,9 @@ def test_service_stats(app, client, user, auth_headers, vehicle):
 
 def test_repair_stats(app, client, user, auth_headers, vehicle):
     with app.app_context():
-        db.session.add(RepairEntry(user_id=user.id, vehicle_id=vehicle.id, date=TODAY,
+        db.session.add(RepairEntry(user_id=user.id, vehicle_id=vehicle.id, date=utc_today(),
                                    amount=300, repair_type='brakes', severity='high'))
-        db.session.add(RepairEntry(user_id=user.id, vehicle_id=vehicle.id, date=TODAY,
+        db.session.add(RepairEntry(user_id=user.id, vehicle_id=vehicle.id, date=utc_today(),
                                    amount=200, repair_type='brakes',
                                    under_warranty=True))
         db.session.commit()
@@ -90,14 +88,14 @@ def test_repair_stats(app, client, user, auth_headers, vehicle):
 def test_expiring_taxes(app, client, user, auth_headers, vehicle):
     with app.app_context():
         db.session.add(TaxEntry(user_id=user.id, vehicle_id=vehicle.id, amount=15,
-                                date=TODAY, tax_type='road_tax', title='Soon',
-                                due_date=TODAY + timedelta(days=10)))
+                                date=utc_today(), tax_type='road_tax', title='Soon',
+                                due_date=utc_today() + timedelta(days=10)))
         db.session.add(TaxEntry(user_id=user.id, vehicle_id=vehicle.id, amount=15,
-                                date=TODAY, tax_type='road_tax', title='Far',
-                                due_date=TODAY + timedelta(days=90)))
+                                date=utc_today(), tax_type='road_tax', title='Far',
+                                due_date=utc_today() + timedelta(days=90)))
         db.session.add(TaxEntry(user_id=user.id, vehicle_id=vehicle.id, amount=15,
-                                date=TODAY, tax_type='road_tax', title='Past',
-                                due_date=TODAY - timedelta(days=5)))
+                                date=utc_today(), tax_type='road_tax', title='Past',
+                                due_date=utc_today() - timedelta(days=5)))
         db.session.commit()
 
     resp = client.get('/api/taxes/expiring?days=30', headers=auth_headers(user.id))
@@ -109,30 +107,30 @@ def test_expiring_taxes(app, client, user, auth_headers, vehicle):
 def test_tax_stats(app, client, user, auth_headers, vehicle):
     with app.app_context():
         db.session.add(TaxEntry(user_id=user.id, vehicle_id=vehicle.id, amount=120,
-                                date=date(TODAY.year, 1, 10), tax_type='road_tax'))
+                                date=date(utc_today().year, 1, 10), tax_type='road_tax'))
         db.session.add(TaxEntry(user_id=user.id, vehicle_id=vehicle.id, amount=80,
-                                date=date(TODAY.year - 1, 6, 1), tax_type='mot'))
+                                date=date(utc_today().year - 1, 6, 1), tax_type='mot'))
         db.session.commit()
 
     resp = client.get('/api/taxes/stats', headers=auth_headers(user.id))
     assert resp.status_code == 200
     data = resp.get_json()
     assert data['total_cost'] == 200.0
-    assert data['yearly_breakdown'][str(TODAY.year)] == 120.0
+    assert data['yearly_breakdown'][str(utc_today().year)] == 120.0
     assert data['by_type']['mot']['cost'] == 80.0
 
 
 def test_active_permits(app, client, user, auth_headers, vehicle):
     with app.app_context():
         db.session.add(ParkingEntry(user_id=user.id, vehicle_id=vehicle.id, amount=60,
-                                    date=TODAY, parking_type='monthly', title='Active',
-                                    permit_expires=TODAY + timedelta(days=20)))
+                                    date=utc_today(), parking_type='monthly', title='Active',
+                                    permit_expires=utc_today() + timedelta(days=20)))
         db.session.add(ParkingEntry(user_id=user.id, vehicle_id=vehicle.id, amount=60,
-                                    date=TODAY - timedelta(days=60),
+                                    date=utc_today() - timedelta(days=60),
                                     parking_type='monthly', title='Expired',
-                                    permit_expires=TODAY - timedelta(days=30)))
+                                    permit_expires=utc_today() - timedelta(days=30)))
         db.session.add(ParkingEntry(user_id=user.id, vehicle_id=vehicle.id, amount=5,
-                                    date=TODAY, parking_type='street', title='Street'))
+                                    date=utc_today(), parking_type='street', title='Street'))
         db.session.commit()
 
     resp = client.get('/api/parking/permits', headers=auth_headers(user.id))
@@ -144,10 +142,10 @@ def test_active_permits(app, client, user, auth_headers, vehicle):
 def test_parking_stats(app, client, user, auth_headers, vehicle):
     with app.app_context():
         db.session.add(ParkingEntry(user_id=user.id, vehicle_id=vehicle.id, amount=8,
-                                    date=TODAY, parking_type='street',
+                                    date=utc_today(), parking_type='street',
                                     location='High St', duration_minutes=90))
         db.session.add(ParkingEntry(user_id=user.id, vehicle_id=vehicle.id, amount=12,
-                                    date=TODAY, parking_type='street',
+                                    date=utc_today(), parking_type='street',
                                     location='High St'))
         db.session.commit()
 
@@ -162,11 +160,11 @@ def test_parking_stats(app, client, user, auth_headers, vehicle):
 def test_reminders_by_mileage(app, client, user, auth_headers, vehicle):
     with app.app_context():
         db.session.add(Reminder(user_id=user.id, vehicle_id=vehicle.id, title='Oil soon',
-                                due_date=TODAY + timedelta(days=90), due_mileage=30500))
+                                due_date=utc_today() + timedelta(days=90), due_mileage=30500))
         db.session.add(Reminder(user_id=user.id, vehicle_id=vehicle.id, title='Far off',
-                                due_date=TODAY + timedelta(days=365), due_mileage=45000))
+                                due_date=utc_today() + timedelta(days=365), due_mileage=45000))
         db.session.add(Reminder(user_id=user.id, vehicle_id=vehicle.id, title='Done',
-                                due_date=TODAY, due_mileage=30100, completed=True))
+                                due_date=utc_today(), due_mileage=30100, completed=True))
         db.session.commit()
 
     resp = client.get(f'/api/reminders/by-mileage?vehicle_id={vehicle.id}',

@@ -2,18 +2,28 @@ import { notifyPendingCleanup } from '../utils/deletionFeedback'
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import toast from 'react-hot-toast'
-import { vehicleApi, externalApi, insuranceApi, dueApi } from '../services/api'
+import { vehicleApi, insuranceApi, dueApi } from '../services/api'
 import { useCurrency, useTranslation } from '../contexts/LanguageContext'
 import { useAuth } from '../contexts/AuthContext'
 import { isOfflineWriteError, announceOfflineSaved } from '../utils/offlineWrite'
 import { useDateFormat } from '../hooks/useDateFormat'
-import { useUserLocation } from '../hooks/useUserLocation'
+import { useFuelPrices } from '../hooks/useFuelPrices'
 import ServiceUnavailable from '../components/ui/ServiceUnavailable'
 import { useConfirm } from '../components/ui/ConfirmDialog'
 import LocationPrimingModal from '../components/PWA/LocationPrimingModal'
-import { FALLBACK_COUNTRY } from '../config/location'
-import { countryName } from '../utils/countryName'
 import { UNIT_PRICE_FRACTION_DIGITS } from '../utils/currencyFormat'
+
+const MILLISECONDS_PER_MINUTE = 60 * 1000
+const MINUTES_PER_HOUR = 60
+const UPDATED_LABEL_TICK_MS = 30 * 1000
+
+// The prices are this device's copy, kept for up to a day, so the label counts in hours past the first one.
+function updatedLabel(fetchedAt, t) {
+  const minutes = Math.floor((Date.now() - fetchedAt) / MILLISECONDS_PER_MINUTE)
+  if (minutes < 1) return t('fuelPrices.updatedJustNow')
+  if (minutes < MINUTES_PER_HOUR) return t('fuelPrices.updatedAgo').replace('{n}', minutes)
+  return t('fuelPrices.updatedHoursAgo').replace('{n}', Math.floor(minutes / MINUTES_PER_HOUR))
+}
 
 // F25 — tiny dependency-free sparkline for the weekly price history.
 function Sparkline({ points }) {
@@ -44,28 +54,17 @@ function fuelTrend(history, type) {
 }
 
 // Fuel Prices Widget
-function FuelPricesWidget({ fuelPrices, history, formatCurrency, t, onRefresh, isRefreshing, lastAutoUpdate, error, onRetry, retrying, onDismiss, onUseLocation, locationUnavailable, headingRef }) {
+function FuelPricesWidget({ fuelPrices, history, formatCurrency, t, onRefresh, isRefreshing, fetchedAt, error, onRetry, retrying, onDismiss, onUseLocation, locationUnavailable, headingRef }) {
   const { formatDateShort } = useDateFormat()
 
-  // Live "Updated X min ago" label — ticks every 30 s
   const [timeAgoLabel, setTimeAgoLabel] = useState(null)
   useEffect(() => {
-    const update = () => {
-      if (!lastAutoUpdate) { setTimeAgoLabel(null); return }
-      const mins = Math.floor((Date.now() - lastAutoUpdate) / 60000)
-      if (mins < 1) {
-        setTimeAgoLabel(t('fuelPrices.updatedJustNow') || 'Updated just now')
-      } else {
-        setTimeAgoLabel(
-          (t('fuelPrices.updatedAgo') || 'Updated {n} min ago').replace('{n}', mins)
-        )
-      }
-    }
+    const update = () => setTimeAgoLabel(fetchedAt ? updatedLabel(fetchedAt, t) : null)
     update()
-    const id = setInterval(update, 30000)
+    const id = setInterval(update, UPDATED_LABEL_TICK_MS)
     return () => clearInterval(id)
-  }, [lastAutoUpdate, t])
-  
+  }, [fetchedAt, t])
+
   // Format last update date
   const formatLastUpdate = (dateStr) => {
     if (!dateStr) return ''
@@ -509,28 +508,8 @@ export default function Dashboard() {
   const [dueItems, setDueItems] = useState([])
   const [dueLoading, setDueLoading] = useState(true)
   const [dueError, setDueError] = useState(false)
-  const [fuelPrices, setFuelPrices] = useState(null)
-  // F25 — weekly national price history for the widget sparklines. Fetched
-  // once per resolved country; silent failure just hides the sparklines.
-  const [fuelHistory, setFuelHistory] = useState(null)
-  useEffect(() => {
-    const cc = fuelPrices?.country
-    if (!cc) return
-    let cancelled = false
-    externalApi.history(cc)
-      .then(res => { if (!cancelled) setFuelHistory(res.data) })
-      .catch(() => {})
-    return () => { cancelled = true }
-  }, [fuelPrices?.country])
-  const [isRefreshingFuel, setIsRefreshingFuel] = useState(false)
-  const [resolvedLocation, setResolvedLocation] = useState(null)
-  const [fuelPriceFetchedAt, setFuelPriceFetchedAt] = useState(null)
-  const fuelPriceFetchedAtRef = useRef(null)
-  const isRefreshingFuelRef = useRef(false)
-  // Per-service error/retry/dismiss state for the fuel-price widget.
-  const [fuelError, setFuelError] = useState(false)
+  const fuel = useFuelPrices(user, language)
   const [fuelDismissed, setFuelDismissed] = useState(false)
-  const [retryingFuel, setRetryingFuel] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
   // Distinguish "vehicles failed to load" (5xx / network) from "genuinely no
   // vehicles" so a transient backend hiccup never shows the onboarding screen
@@ -538,17 +517,12 @@ export default function Dashboard() {
   const [vehiclesError, setVehiclesError] = useState(false)
   const [retryingVehicles, setRetryingVehicles] = useState(false)
   const vehiclesRetryRef = useRef({ attempts: 0, timer: null })
-  const { userLocation, locationUnavailable, consentPending, allowLocation, deferLocation, askForLocation } = useUserLocation(user)
   const fuelHeadingRef = useRef(null)
   // Agreeing removes the widget's "Use my location" button, so focus cannot go back to it if it opened the dialog.
   const confirmLocation = () => {
-    allowLocation()
+    fuel.allowLocation()
     fuelHeadingRef.current?.focus()
   }
-  // The server uses these when there are no coordinates or its lookup is skipped, as VehicleDetail does,
-  // so the label always names the country whose prices are shown.
-  const fallbackCountry = user?.country_preference || FALLBACK_COUNTRY
-  const fallbackLabel = countryName(fallbackCountry, language)
 
   // Drag and drop state
   const [draggedVehicle, setDraggedVehicle] = useState(null)
@@ -738,124 +712,6 @@ export default function Dashboard() {
     }
   }, [t])
 
-  // The server turns coordinates into a country and place name, so the browser never calls a geocoder.
-  useEffect(() => {
-    if (!userLocation) return
-    const { lat, lon } = userLocation
-    // Set resolved location up front so retry handlers work even if the
-    // fuel-price service fails on the first attempt.
-    setResolvedLocation({ countryCode: fallbackCountry, locationName: fallbackLabel, lat, lon })
-
-    const fetchFuelPrices = async () => {
-      try {
-        const { data } = await externalApi.getFuelPrices(fallbackCountry, fallbackLabel, lat, lon)
-        setFuelPrices(data)
-        setFuelError(false)
-        setResolvedLocation({ countryCode: data.country, locationName: data.location, lat, lon })
-        const now = Date.now()
-        fuelPriceFetchedAtRef.current = now
-        setFuelPriceFetchedAt(now)
-      } catch (error) {
-        console.error('Fuel price fetch failed:', error)
-        setFuelError(true)
-      }
-    }
-
-    fetchFuelPrices()
-  }, [userLocation, fallbackCountry, fallbackLabel])
-
-  // Retry just the fuel-price service after a failure.
-  const retryFuel = async () => {
-    if (!resolvedLocation || retryingFuel) return
-    setRetryingFuel(true)
-    try {
-      const res = await externalApi.getFuelPrices(
-        resolvedLocation.countryCode, resolvedLocation.locationName,
-        resolvedLocation.lat, resolvedLocation.lon,
-      )
-      setFuelPrices(res.data)
-      setFuelError(false)
-      const now = Date.now()
-      fuelPriceFetchedAtRef.current = now
-      setFuelPriceFetchedAt(now)
-    } catch (e) {
-      setFuelError(true)
-    } finally {
-      setRetryingFuel(false)
-    }
-  }
-
-  // Manual fuel price refresh — force bypasses cache
-  const handleRefreshFuelPrices = async () => {
-    if (!resolvedLocation || isRefreshingFuelRef.current) return
-    isRefreshingFuelRef.current = true
-    setIsRefreshingFuel(true)
-    try {
-      const fuelRes = await externalApi.getFuelPrices(
-        resolvedLocation.countryCode,
-        resolvedLocation.locationName,
-        resolvedLocation.lat,
-        resolvedLocation.lon,
-        true // force_refresh — bypass all caches
-      )
-      setFuelPrices(fuelRes.data)
-      const now = Date.now()
-      fuelPriceFetchedAtRef.current = now
-      setFuelPriceFetchedAt(now)
-    } catch (error) {
-      console.error('Failed to refresh fuel prices:', error)
-    } finally {
-      setIsRefreshingFuel(false)
-      isRefreshingFuelRef.current = false
-    }
-  }
-
-  // Auto-refresh fuel prices every 30 min (matches backend in-memory cache TTL).
-  // Pauses when the tab is hidden; resumes immediately if data is stale on tab focus.
-  useEffect(() => {
-    if (!resolvedLocation) return
-    const INTERVAL_MS = 30 * 60 * 1000 // 30 minutes
-
-    const doAutoRefresh = async () => {
-      if (isRefreshingFuelRef.current) return
-      isRefreshingFuelRef.current = true
-      try {
-        const res = await externalApi.getFuelPrices(
-          resolvedLocation.countryCode,
-          resolvedLocation.locationName,
-          resolvedLocation.lat,
-          resolvedLocation.lon
-        )
-        setFuelPrices(res.data)
-        const now = Date.now()
-        fuelPriceFetchedAtRef.current = now
-        setFuelPriceFetchedAt(now)
-      } catch (err) {
-        console.warn('Auto-refresh fuel prices failed:', err)
-      } finally {
-        isRefreshingFuelRef.current = false
-      }
-    }
-
-    const intervalId = setInterval(doAutoRefresh, INTERVAL_MS)
-
-    // Re-fetch immediately when user returns to the tab after the data is stale
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        const lastFetch = fuelPriceFetchedAtRef.current
-        if (!lastFetch || Date.now() - lastFetch >= INTERVAL_MS) {
-          doAutoRefresh()
-        }
-      }
-    }
-    document.addEventListener('visibilitychange', onVisibilityChange)
-
-    return () => {
-      clearInterval(intervalId)
-      document.removeEventListener('visibilitychange', onVisibilityChange)
-    }
-  }, [resolvedLocation])
-  
   const handleDeleteVehicle = async (e, vehicleId) => {
     e.preventDefault()
     e.stopPropagation()
@@ -1084,17 +940,17 @@ export default function Dashboard() {
   
   return (
     <div className="p-4 lg:p-6 pb-24 lg:pb-6">
-      <LocationPrimingModal isOpen={consentPending} onConfirm={confirmLocation} onClose={deferLocation} />
+      <LocationPrimingModal isOpen={fuel.consentPending} onConfirm={confirmLocation} onClose={fuel.deferLocation} />
 
       {/* Fuel Prices Widget — full-width banner */}
       <div className="mb-6">
-        <FuelPricesWidget fuelPrices={fuelPrices} history={fuelHistory} formatCurrency={formatCurrency} t={t} onRefresh={handleRefreshFuelPrices} isRefreshing={isRefreshingFuel} lastAutoUpdate={fuelPriceFetchedAt}
-          error={fuelError && !fuelDismissed}
-          onRetry={retryFuel}
-          retrying={retryingFuel}
+        <FuelPricesWidget fuelPrices={fuel.prices} history={fuel.history} formatCurrency={formatCurrency} t={t} onRefresh={fuel.refresh} isRefreshing={fuel.refreshing} fetchedAt={fuel.fetchedAt}
+          error={fuel.error && !fuelDismissed}
+          onRetry={fuel.retry}
+          retrying={fuel.retrying}
           onDismiss={() => setFuelDismissed(true)}
-          onUseLocation={askForLocation}
-          locationUnavailable={locationUnavailable}
+          onUseLocation={fuel.askForLocation}
+          locationUnavailable={fuel.locationUnavailable}
           headingRef={fuelHeadingRef}
         />
       </div>

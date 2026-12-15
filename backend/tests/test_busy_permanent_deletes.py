@@ -6,10 +6,9 @@ status said idle. Now it waits a bounded time; still busy, the answer says so an
 """
 import fcntl
 import os
+import queue
 import threading
 import time
-
-import pytest
 
 from app import db
 from app.models import Vehicle
@@ -18,7 +17,10 @@ from app.services import restore_transaction as tx
 SHORT_WAIT_SECONDS = 0.5
 RELEASE_AFTER_SECONDS = 0.3
 SLOT_TIMEOUT_SECONDS = 5
-POLL_SECONDS = 0.01
+OUTCOME_TIMEOUT_SECONDS = 2 * SLOT_TIMEOUT_SECONDS  # outlasts a request's own wait, so a request always reports first
+SIMULTANEOUS_REQUESTS = 2
+ADMITTED = 'admitted'
+REFUSED = 'refused'
 
 
 def vehicle_id(app, user):
@@ -91,38 +93,33 @@ def test_a_running_restore_is_still_reported_as_maintenance(app, client, user, a
     assert response.get_json()['recovery'] == {'state': 'maintenance', 'maintenance': True, 'phase': 'validating'}
 
 
-def waiter_slot_taken(app):
-    descriptor = os.open(lock_path(app, 'waiter'), os.O_CREAT | os.O_RDWR, 0o600)
+def request_exclusive_lease(app, outcomes):
+    started = time.monotonic()
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return True
-    finally:
-        os.close(descriptor)
-    return False
-
-
-def take_exclusive_lease(app):
-    with app.app_context(), tx.activity_guard(exclusive=True, wait=SLOT_TIMEOUT_SECONDS):
-        pass
+        with app.app_context(), tx.activity_guard(exclusive=True, wait=SLOT_TIMEOUT_SECONDS):
+            outcome = ADMITTED
+    except tx.RestoreLockHeld:
+        outcome = REFUSED
+    outcomes.put((outcome, time.monotonic() - started))
 
 
 def test_only_one_request_waits_at_a_time(app):
     # Exclusive requests wait before authentication: anonymous ones must not park every worker.
+    # The two requests arrive together and neither is watched from outside: trying the waiter slot to see
+    # whether a request holds it takes the slot for an instant, and a request that finds it taken does not wait.
     lease = hold_lease_elsewhere(app)
-    first = threading.Thread(target=take_exclusive_lease, args=(app,))
-    first.start()
+    outcomes = queue.SimpleQueue()
+    simultaneous_requests = [threading.Thread(target=request_exclusive_lease, args=(app, outcomes))
+                             for _ in range(SIMULTANEOUS_REQUESTS)]
+    for request in simultaneous_requests:
+        request.start()
     try:
-        deadline = time.monotonic() + SLOT_TIMEOUT_SECONDS
-        while not waiter_slot_taken(app):
-            assert time.monotonic() < deadline, 'the first request never started waiting'
-            time.sleep(POLL_SECONDS)
-        started = time.monotonic()
-        with app.app_context(), pytest.raises(tx.RestoreLockHeld):
-            with tx.activity_guard(exclusive=True, wait=SLOT_TIMEOUT_SECONDS):
-                pass
-        assert time.monotonic() - started < SHORT_WAIT_SECONDS
+        first_outcome, first_seconds = outcomes.get(timeout=OUTCOME_TIMEOUT_SECONDS)
     finally:
         os.close(lease)
-        first.join(SLOT_TIMEOUT_SECONDS)
-    assert not first.is_alive()
+        for request in simultaneous_requests:
+            request.join(SLOT_TIMEOUT_SECONDS)
+    last_outcome, _ = outcomes.get(timeout=OUTCOME_TIMEOUT_SECONDS)
+
+    assert first_outcome == REFUSED and first_seconds < SHORT_WAIT_SECONDS
+    assert last_outcome == ADMITTED  # the one that waited got the lease once it was free

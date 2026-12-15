@@ -18,8 +18,6 @@ from app.models.service import ServiceEntry
 from app.utils.timeutils import utc_today
 import app.services.fuel_price_service as fps
 
-TODAY = utc_today()
-
 
 @pytest.fixture(autouse=True)
 def _fixed_prices(monkeypatch):
@@ -27,7 +25,7 @@ def _fixed_prices(monkeypatch):
     monkeypatch.setattr(fps, 'get_prices', lambda country, app, force=False: {
         'diesel': 1.52, 'petrol': 1.44, 'lpg': 0.80, 'premium': None,
         'currency': '€', 'currency_code': 'EUR',
-        'last_update': TODAY.isoformat(), 'baseline': False, 'stale': False,
+        'last_update': utc_today().isoformat(), 'baseline': False, 'stale': False,
     })
 
 
@@ -65,11 +63,11 @@ def test_widget_v2_fields(app, client, user, auth_headers):
         # Due item: insurance ending in 6 days (lands in the F4 feed).
         db.session.add(InsurancePolicy(
             user_id=user.id, vehicle_id=v.id, provider='Acme', status='active',
-            premium=420, start_date=TODAY - timedelta(days=359),
-            end_date=TODAY + timedelta(days=6)))
+            premium=420, start_date=utc_today() - timedelta(days=359),
+            end_date=utc_today() + timedelta(days=6)))
         # Outstanding fine: 60 pending.
         db.session.add(ParkingEntry(
-            user_id=user.id, vehicle_id=v.id, amount=60, date=TODAY,
+            user_id=user.id, vehicle_id=v.id, amount=60, date=utc_today(),
             parking_type='fine', fine_reason='Bus lane', fine_status='pending'))
         db.session.commit()
         u = db.session.get(type(user), user.id)
@@ -140,7 +138,7 @@ def _fleet_with_history(app, user_id, vehicle_count):
             db.session.flush()
             vehicle_ids.append(vehicle.id)
 
-            common = dict(user_id=user_id, vehicle_id=vehicle.id, date=TODAY,
+            common = dict(user_id=user_id, vehicle_id=vehicle.id, date=utc_today(),
                           amount=50, currency='GBP')
             db.session.add(ServiceEntry(title='Service', service_type='oil_change',
                                         service_types=['oil_change'], **common))
@@ -151,14 +149,14 @@ def _fleet_with_history(app, user_id, vehicle_count):
             # Two reminders — the widget must report the EARLIER one.
             db.session.add(Reminder(user_id=user_id, vehicle_id=vehicle.id,
                                     title=f'Later {index}',
-                                    due_date=TODAY + timedelta(days=30)))
+                                    due_date=utc_today() + timedelta(days=30)))
             db.session.add(Reminder(user_id=user_id, vehicle_id=vehicle.id,
                                     title=f'Next {index}',
-                                    due_date=TODAY + timedelta(days=7)))
+                                    due_date=utc_today() + timedelta(days=7)))
             # Already past — must never be chosen as "next".
             db.session.add(Reminder(user_id=user_id, vehicle_id=vehicle.id,
                                     title=f'Overdue {index}',
-                                    due_date=TODAY - timedelta(days=5)))
+                                    due_date=utc_today() - timedelta(days=5)))
         db.session.commit()
         return vehicle_ids
 
@@ -200,7 +198,7 @@ def test_widget_vehicles_reports_the_same_figures_as_before(
         assert item['service_records'] == 2        # one service + one repair
         assert item['fuel_entries'] == 1
         assert item['next_reminder'].startswith('Next ')   # not the later one
-        assert item['next_reminder_date'] == (TODAY + timedelta(days=7)).isoformat()
+        assert item['next_reminder_date'] == (utc_today() + timedelta(days=7)).isoformat()
 
 
 def test_widget_vehicles_handles_a_vehicle_with_no_history(
@@ -230,12 +228,12 @@ def test_widget_vehicles_excludes_completed_and_dismissed_reminders(
         db.session.commit()
         db.session.add(Reminder(user_id=user.id, vehicle_id=vehicle.id,
                                 title='Done', completed=True,
-                                due_date=TODAY + timedelta(days=1)))
+                                due_date=utc_today() + timedelta(days=1)))
         db.session.add(Reminder(user_id=user.id, vehicle_id=vehicle.id,
                                 title='Dismissed', dismissed=True,
-                                due_date=TODAY + timedelta(days=2)))
+                                due_date=utc_today() + timedelta(days=2)))
         db.session.add(Reminder(user_id=user.id, vehicle_id=vehicle.id,
-                                title='Real', due_date=TODAY + timedelta(days=3)))
+                                title='Real', due_date=utc_today() + timedelta(days=3)))
         db.session.commit()
 
     response = client.get('/api/widget/v1/vehicles', headers={'X-API-Key': key})
@@ -259,7 +257,7 @@ def test_widget_vehicles_never_leaks_another_users_fleet(
         db.session.commit()
         db.session.add(Reminder(user_id=other.id, vehicle_id=stranger.id,
                                 title='Their reminder',
-                                due_date=TODAY + timedelta(days=1)))
+                                due_date=utc_today() + timedelta(days=1)))
         db.session.commit()
 
     response = client.get('/api/widget/v1/vehicles', headers={'X-API-Key': key})

@@ -1,4 +1,4 @@
-import { reminderReturnPath } from '../../utils/reminderRoutes'
+import { signInReturnPath } from '../../utils/signInReturn'
 import { useState, useRef, useEffect } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { useForm } from 'react-hook-form'
@@ -47,7 +47,7 @@ export default function Login() {
     setPasskeyBusy(true)
     try {
       await loginWithPasskey()
-      navigate(reminderReturnPath(searchParams.toString()), { replace: true })
+      navigate(signInReturnPath(searchParams.toString()), { replace: true })
     } catch (error) {
       // Dismissing the browser prompt is a choice, not a failure.
       if (error?.name !== 'NotAllowedError' && error?.name !== 'AbortError') {
@@ -114,7 +114,7 @@ export default function Login() {
       }
       
       toast.success(t('auth.welcomeBack'))
-      navigate(reminderReturnPath(searchParams.toString()), { replace: true })
+      navigate(signInReturnPath(searchParams.toString()), { replace: true })
     } catch (error) {
       toast.error(error.response?.data?.error || t('auth.loginFailed'))
     } finally {
@@ -132,7 +132,7 @@ export default function Login() {
         await login(credentials.email, credentials.password, data.code)
       }
       toast.success(t('auth.welcomeBack'))
-      navigate(reminderReturnPath(searchParams.toString()), { replace: true })
+      navigate(signInReturnPath(searchParams.toString()), { replace: true })
     } catch (error) {
       toast.error(error.response?.data?.error || t('auth.invalidCode'))
     } finally {

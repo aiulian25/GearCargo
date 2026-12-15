@@ -13,6 +13,7 @@ import json
 import hashlib
 import zipfile
 import os
+from collections import Counter
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from app.utils.timeutils import utc_today
@@ -715,6 +716,10 @@ def _guess_reminder_type(description):
 #  Import Execution
 # ──────────────────────────────────────────
 
+UNMATCHED_REFERENCE_CODE = 'unmatched_reference'
+UNMATCHED_REMINDERS_MESSAGE = 'Reminders not imported because their vehicle is not in the LubeLogger backup: {count}.'
+
+
 def import_lubelog_to_gearcargo(user, zip_data, merge_mode='merge', distance_unit=None,
                                 source_volume_unit=None, source_distance_unit=None,
                                 source_label=None, preview=False, conflict_policy='reject', preview_token=None):
@@ -723,7 +728,7 @@ def import_lubelog_to_gearcargo(user, zip_data, merge_mode='merge', distance_uni
     from app import db
     from app.models import Vehicle
     from app.services import restore_transaction as restore_tx
-    from app.services.backup_schema import prepare_backup, ENTRY_COLLECTIONS
+    from app.services.backup_schema import prepare_backup, warning as backup_warning, ENTRY_COLLECTIONS
     from app.services.import_identity import digest, namespace_for, ImportPlan
     from app.routes.backup import _check_zip_budget, _perform_personal_restore
     from app.utils.units import distance_unit as normalize_distance
@@ -803,12 +808,12 @@ def import_lubelog_to_gearcargo(user, zip_data, merge_mode='merge', distance_uni
                         entry.setdefault('title', entry.get('description'))
                     files_for(entry, kind, vehicle_id, entry['id'])
             data['vehicles'].append(vehicle)
-        unmatched_policies = 0
+        unmatched = Counter()
         for kind in ('reminders', 'insurance_policies'):
             for source in mapped.get(kind, []):
                 source_vehicle = source.get('vehicle_lubelog_id')
                 if source_vehicle not in vehicles:
-                    unmatched_policies += kind == 'insurance_policies'
+                    unmatched[kind] += 1
                     continue
                 row = deepcopy(source)
                 identify(kind, row, row.get('_source_id'), source_vehicle)
@@ -862,8 +867,14 @@ def import_lubelog_to_gearcargo(user, zip_data, merge_mode='merge', distance_uni
         plan.validate_apply(conflict_policy, preview_token)
         result = _perform_personal_restore(user, data, prepared, merge_mode, media, zf).get_json()
         imported = result['imported']
-        imported['skipped_unmatched_records'] = mapped.get('skipped_unmatched_records', 0)
-        imported['skipped_unmatched_policies'] += unmatched_policies
+        # Audit C-02: map_to_gearcargo counts the records it drops for a missing vehicle, but reminders
+        # reach the loop above and are dropped there.
+        unmatched_reminders = unmatched['reminders']
+        imported['skipped_unmatched_records'] = mapped.get('skipped_unmatched_records', 0) + unmatched_reminders
+        imported['skipped_unmatched_policies'] += unmatched['insurance_policies']
+        if unmatched_reminders:
+            imported['warnings'].append(backup_warning(
+                UNMATCHED_REFERENCE_CODE, 'reminders', UNMATCHED_REMINDERS_MESSAGE.format(count=unmatched_reminders)))
         return {'success': True, 'imported': imported, 'summary': {
             'source': 'LubeLogger', 'unit_conversion': mapped.get('unit_conversion'),
             **{kind: imported[kind] for kind in ('vehicles', 'fuel_entries', 'service_entries', 'repair_entries', 'tax_entries', 'insurance_policies', 'reminders', 'attachments')},

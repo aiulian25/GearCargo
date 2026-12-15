@@ -1,4 +1,4 @@
-import { reminderAuthPath, reminderReturnPath } from '../../utils/reminderRoutes'
+import { signInPath, signInReturnPath } from '../../utils/signInReturn'
 import { useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useTranslation } from '../../contexts/LanguageContext'
@@ -101,7 +101,7 @@ export default function ForcePasswordChange() {
       // Refresh user to clear must_change_password flag
       await refreshUser()
       
-      navigate(reminderReturnPath(searchParams.toString()), { replace: true })
+      navigate(signInReturnPath(searchParams.toString()), { replace: true })
     } catch (err) {
       const errorData = err.response?.data
       setError(errorData?.error || t('profile.failedToChangePassword') || 'Failed to change password')
@@ -112,7 +112,7 @@ export default function ForcePasswordChange() {
   
   const handleLogout = async () => {
     await logout()
-    navigate(reminderAuthPath('/login', searchParams.get('reminder')))
+    navigate(signInPath('/login', { search: searchParams.toString() }))
   }
   
   const getStrengthColor = (strength) => {

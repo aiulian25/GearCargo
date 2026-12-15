@@ -5,27 +5,109 @@
  * code. The server decides whether this deployment can offer them at all (a
  * site reached by a bare address cannot), so the panel asks rather than
  * guesses, and explains itself when the answer is no.
+ *
+ * Adding one asks for the password, and for a code while two-factor sign-in is
+ * on: a passkey signs in on its own, so the server gives a challenge only to
+ * someone who proves the factors the account already has.
  */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { startRegistration, browserSupportsWebAuthn } from '@simplewebauthn/browser'
 import api from '../../services/api'
+import { useAuth } from '../../contexts/AuthContext'
 import { useTranslation } from '../../contexts/LanguageContext'
 import { useDateFormat } from '../../hooks/useDateFormat'
+import { secondFactorFields } from '../../utils/secondFactor'
 import { useConfirm } from '../ui/ConfirmDialog'
+
+const TOO_MANY_REQUESTS_STATUS = 429
+const PASSWORD_INVALID_MESSAGE_KEY = 'passkeys.errorPasswordInvalid'
+const CODE_INVALID_MESSAGE_KEY = 'passkeys.errorCodeInvalid'
+const FACTOR_REFUSAL_MESSAGE_KEYS = [PASSWORD_INVALID_MESSAGE_KEY, CODE_INVALID_MESSAGE_KEY]
+const DISMISSED_PROMPT_ERROR_NAMES = ['NotAllowedError', 'AbortError']
+
+function IdentityConfirmation({ password, code, requiresCode, busy, onPasswordChange, onCodeChange, onSubmit, onCancel }) {
+  const { t } = useTranslation()
+  const passwordId = useId()
+  const codeId = useId()
+  const descriptionId = useId()
+  const incomplete = !password || (requiresCode && !code.trim())
+
+  return (
+    <form onSubmit={onSubmit} className="mt-4 space-y-3">
+      <p id={descriptionId} className="text-sm text-(--color-text-secondary)">{t('passkeys.confirmIdentity')}</p>
+
+      <div>
+        <label htmlFor={passwordId} className="block text-xs text-(--color-text-muted) mb-1">
+          {t('common.password')}
+        </label>
+        <input
+          id={passwordId}
+          type="password"
+          value={password}
+          onChange={(event) => onPasswordChange(event.target.value)}
+          autoComplete="current-password"
+          placeholder={t('twoFactor.enterPassword')}
+          className="input w-full"
+          aria-describedby={descriptionId}
+          autoFocus
+          required
+        />
+      </div>
+
+      {requiresCode && (
+        <div>
+          <label htmlFor={codeId} className="block text-xs text-(--color-text-muted) mb-1">
+            {t('twoFactor.disableCodeLabel')}
+          </label>
+          <input
+            id={codeId}
+            type="text"
+            value={code}
+            onChange={(event) => onCodeChange(event.target.value)}
+            autoComplete="one-time-code"
+            autoCapitalize="characters"
+            autoCorrect="off"
+            spellCheck={false}
+            placeholder={t('twoFactor.codeOrBackupPlaceholder')}
+            className="input w-full font-mono tracking-wider"
+            required
+          />
+          <p className="text-2xs text-(--color-text-muted) mt-1">{t('twoFactor.disableCodeHint')}</p>
+        </div>
+      )}
+
+      <div className="flex gap-3">
+        <button type="button" onClick={onCancel} disabled={busy} className="btn btn-secondary flex-1">
+          {t('common.cancel')}
+        </button>
+        <button type="submit" disabled={busy || incomplete} className="btn btn-primary flex-1">
+          {busy ? t('passkeys.adding') : t('common.continue')}
+        </button>
+      </div>
+    </form>
+  )
+}
 
 export default function PasskeySettings() {
   const { t } = useTranslation()
+  const { user, refreshUser } = useAuth()
   const { formatDate } = useDateFormat()
   const confirm = useConfirm()
+  const openerRef = useRef(null)
 
   const [serverAllows, setServerAllows] = useState(false)
   const [passkeys, setPasskeys] = useState([])
   const [loading, setLoading] = useState(true)
+  const [confirmingIdentity, setConfirmingIdentity] = useState(false)
+  const [password, setPassword] = useState('')
+  const [code, setCode] = useState('')
   const [adding, setAdding] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
 
   const browserAllows = browserSupportsWebAuthn()
+  const requiresCode = Boolean(user?.two_factor_enabled)
 
   const load = useCallback(async () => {
     try {
@@ -48,23 +130,61 @@ export default function PasskeySettings() {
     return (body?.message_key && t(body.message_key)) || body?.error || t(fallbackKey)
   }
 
-  const addPasskey = async () => {
+  const enrolmentMessage = (requestError) => {
+    if (requestError?.response?.status === TOO_MANY_REQUESTS_STATUS) return t('passkeys.errorTooManyAttempts')
+    return messageFrom(requestError, 'passkeys.errorNotAdded')
+  }
+
+  const openIdentityForm = () => {
+    setError('')
+    setNotice('')
+    setConfirmingIdentity(true)
+  }
+
+  const closeIdentityForm = () => {
+    setConfirmingIdentity(false)
+    setPassword('')
+    setCode('')
+  }
+
+  const cancelIdentityForm = () => {
+    // Render the Add button again before handing focus back to it.
+    flushSync(closeIdentityForm)
+    openerRef.current?.focus()
+  }
+
+  const handleEnrolmentFailure = async (requestError) => {
+    // A person who dismisses the browser prompt has not hit an error.
+    if (DISMISSED_PROMPT_ERROR_NAMES.includes(requestError?.name)) {
+      closeIdentityForm()
+      return
+    }
+    setError(enrolmentMessage(requestError))
+    const refusedKey = requestError?.response?.data?.message_key
+    // Past the factors, the password and the code were used up: the person starts again.
+    if (!FACTOR_REFUSAL_MESSAGE_KEYS.includes(refusedKey)) {
+      closeIdentityForm()
+      return
+    }
+    // Two-factor sign-in was turned on elsewhere; reload it so the code field appears.
+    const codeFieldMissing = !requiresCode && refusedKey === CODE_INVALID_MESSAGE_KEY
+    if (codeFieldMissing) await refreshUser()
+  }
+
+  const addPasskey = async (event) => {
+    event.preventDefault()
     setError('')
     setNotice('')
     setAdding(true)
     try {
-      const { data: options } = await api.post('/auth/passkeys/options')
+      const { data: options } = await api.post('/auth/passkeys/options', { password, ...secondFactorFields(code) })
       const credential = await startRegistration({ optionsJSON: options })
       const { data } = await api.post('/auth/passkeys', { credential })
       setPasskeys((current) => [...current, data.passkey])
       setNotice(t('passkeys.added'))
+      closeIdentityForm()
     } catch (requestError) {
-      // A person who dismisses the browser prompt has not hit an error.
-      if (requestError?.name === 'NotAllowedError' || requestError?.name === 'AbortError') {
-        setAdding(false)
-        return
-      }
-      setError(messageFrom(requestError, 'passkeys.errorNotAdded'))
+      await handleEnrolmentFailure(requestError)
     } finally {
       setAdding(false)
     }
@@ -144,14 +264,30 @@ export default function PasskeySettings() {
         <p className="mt-4 text-sm text-(--color-text-muted)">{t('passkeys.empty')}</p>
       )}
 
-      <button
-        type="button"
-        className="btn btn-primary mt-4"
-        onClick={addPasskey}
-        disabled={!usable || adding}
-      >
-        {adding ? t('passkeys.adding') : t('passkeys.add')}
-      </button>
+      {!confirmingIdentity && (
+        <button
+          ref={openerRef}
+          type="button"
+          className="btn btn-primary mt-4"
+          onClick={openIdentityForm}
+          disabled={!usable}
+        >
+          {t('passkeys.add')}
+        </button>
+      )}
+
+      {confirmingIdentity && (
+        <IdentityConfirmation
+          password={password}
+          code={code}
+          requiresCode={requiresCode}
+          busy={adding}
+          onPasswordChange={setPassword}
+          onCodeChange={setCode}
+          onSubmit={addPasskey}
+          onCancel={cancelIdentityForm}
+        />
+      )}
 
     </div>
   )

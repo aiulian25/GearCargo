@@ -1,7 +1,8 @@
-import { mutationDb, getQueueState } from '../db/mutationQueue'
+import { mutationDb, getQueueState, bindQueueIdentity } from '../db/mutationQueue'
 import { db } from '../db/database'
 import { sameIdentity } from './offlinePolicy'
 import { LOCATION_CACHE_STORAGE_KEY } from '../config/location'
+import { FUEL_PRICE_CACHE_STORAGE_KEY } from '../config/fuelPrices'
 
 export const PRIVATE_CACHE_PREFIX = 'gearcargo-private-v1-'
 export const OFFLINE_SESSION_MS = 12 * 60 * 60 * 1000
@@ -10,7 +11,7 @@ export const privateSessionValid = (state, now = Date.now()) => !!state?.identit
 export const privateCacheName = (state, kind) => `${PRIVATE_CACHE_PREFIX}${state.identity.owner_key}-${state.identity.generation}-${state.revision}-${kind}`
 
 export function clearPrivatePageStorage() {
-  for (const key of ['auth_session', 'userEmail', 'username', LOCATION_CACHE_STORAGE_KEY, 'seasonalBannerDismissed']) localStorage.removeItem(key)
+  for (const key of ['auth_session', 'userEmail', 'username', LOCATION_CACHE_STORAGE_KEY, FUEL_PRICE_CACHE_STORAGE_KEY, 'seasonalBannerDismissed']) localStorage.removeItem(key)
 }
 
 async function clearCaches(legacyOnly = false) {
@@ -40,14 +41,16 @@ export async function purgePrivateStorage(revision) {
     await mutationDb.state.where('key').startsWith('committed:').delete()
   })
 }
-export async function unlockPrivateSession(identity, revision, clientId) {
+// Bound and unlocked in one transaction. Every lifetime check (an open page each 30 seconds, the worker at each
+// private read) ends a session that names its owner and has no lifetime left, and a sign-in stored in two steps
+// is such a session between them.
+export async function bindPrivateSession(identity, revision, clientId) {
   return mutationDb.transaction('rw', mutationDb.state, async () => {
-    const state = await mutationDb.state.get('active')
-    if (state?.revision !== revision || !sameIdentity(identity, state.identity)) throw new Error('Sign-in changed before private storage was unlocked.')
-    const next = { ...state, privateUntil: Date.now() + OFFLINE_SESSION_MS }
-    await mutationDb.state.put(next)
-    if (clientId) await mutationDb.state.put({ key: `private-client:${clientId}`, revision })
-    return next
+    const bound = await bindQueueIdentity(identity, revision)
+    const session = { ...bound, privateUntil: Date.now() + OFFLINE_SESSION_MS }
+    await mutationDb.state.put(session)
+    if (clientId) await mutationDb.state.put({ key: `private-client:${clientId}`, revision: session.revision })
+    return session
   })
 }
 export async function restorePrivateClient(identity, clientId) {

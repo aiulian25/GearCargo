@@ -129,6 +129,15 @@ keeping ten needs about twelve times the attachments. Administrators see each
 account's usage in User Management. A stored upload passes the same checks as a
 restore before it is kept.
 
+Files of one account are admitted one at a time: each is checked against the limit
+and written while the account's lock is held, so simultaneous uploads and backups
+cannot go over it together. A second write waits for the first; other accounts are
+not held up. The lock is an empty `storage-<account id>.lock` file in the restore
+state folder (`BACKUP_FOLDER/.restore` unless `RESTORE_STATE_FOLDER` is set), which
+every web worker, scheduler and queue worker must share — see
+[Restore recovery](RESTORE_RECOVERY.md) for what that folder requires. The files
+are safe to leave in place; do not delete them while the application is running.
+
 ## Restore result
 
 All personal restore entry points (upload, stored backup and external ZIP) return

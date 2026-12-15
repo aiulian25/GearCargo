@@ -158,8 +158,9 @@ for each area, including the [upgrade boundary](docs/SECURITY_AND_PRIVACY.md#upg
   if that service is unavailable.
 - **Passkeys** — optional WebAuthn sign-in using the device's own lock. A passkey
   must verify the person, so one satisfies both steps and no code is asked
-  afterwards. Only public keys are stored, each bound to the hostname it was
-  created for. Browsers keep passkeys per hostname, so a deployment reached by a
+  afterwards. Adding one requires the password, plus a code while 2FA is on.
+  Only public keys are stored, each bound to the hostname it was created for.
+  Browsers keep passkeys per hostname, so a deployment reached by a
   bare IP address cannot offer them and says so.
 - **Sessions and browser requests** — access/refresh token purpose checks,
   durable session revocation, optional single-device enforcement, rate limits
@@ -692,7 +693,7 @@ The admin user can:
 | `MAIL_ENABLED` | Optional | Enable email features | `false` |
 | `VAPID_PUBLIC_KEY` | Optional | Push notification public key | - |
 | `VAPID_PRIVATE_KEY` | Optional | Push notification private key (prefer the file `secrets/vapid_private_key`) | - |
-| `MAX_UPLOAD_SIZE_MB` | Optional | Largest backup file that can be uploaded (restore, import, stored backups), in MB. Other requests are limited to 2 MB, pictures and documents to 10 MB (avatars 2 MB) | `200` |
+| `MAX_UPLOAD_SIZE_MB` | Optional | Largest backup file that can be uploaded (restore, import, stored backups) or fetched by a restore from an external server, in MB. Other requests, a CSV import among them, are limited to 2 MB, pictures and documents to 10 MB (avatars 2 MB) | `200` |
 | `USER_STORAGE_LIMIT_MB` | Optional | Attachments plus stored backups each account may keep, in MB; uploads and new stored backups over it are refused. Administrators are not limited; `0` turns it off | `10240` (10 GB) |
 | `GUNICORN_WORKERS` | Optional | Gunicorn worker process count | `4` |
 | `TRUSTED_PROXIES` | Optional | Addresses or networks (comma-separated) of the proxies whose `X-Forwarded-*` headers set the client IP; nobody else's are used | empty (none) |
@@ -761,6 +762,13 @@ Open **Settings → Passkeys** to add one, then use **Sign in with a passkey** o
 the login page. The device's own lock — fingerprint, face or PIN — replaces the
 password and the code in a single step. Only the public key is kept; the private
 half never leaves the authenticator.
+
+Adding a passkey asks for your password, and for an authenticator code or a
+backup code while two-factor sign-in is on: being signed in is not enough,
+because a passkey signs in on its own. A backup code used here is spent, as it
+is at sign-in. Attempts are limited to 10 an hour per account. When e-mail is
+configured, the account's address is told each time a passkey is added, whether
+or not login alerts are on.
 
 Each passkey belongs to the hostname it was created for, so one made for a
 previous address is listed as unusable rather than failing silently. Passkeys
@@ -1088,6 +1096,10 @@ answers like `/health/live` and reports no dependency state. See [health policy,
 
 JWT validity and revocation are checked in the database even during Redis outages.
 Browser CSRF-store and Redis-backed limiter failures return a controlled 503.
+Dashboard place lookups stay at most one per 1.1 seconds for the whole server when the
+app has no Redis client: the time of the last one is then kept in
+`last-request-nominatim_throttle.stamp` in the restore state folder
+(`BACKUP_FOLDER/.restore` unless `RESTORE_STATE_FOLDER` is set).
 The GC-026 upgrade requires one fresh sign-in for existing sessions; see
 [session availability and upgrade steps](docs/SESSION_AVAILABILITY.md).
 

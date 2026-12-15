@@ -14,6 +14,7 @@ from datetime import date
 
 from app import db
 from app.models import Attachment, FuelEntry, InsurancePolicy, User, Vehicle
+from tests.streamed_response import remote_file
 
 
 def _make_user(email):
@@ -81,12 +82,8 @@ def test_external_restore_dedups_on_repeat_and_chmods(app, client, user, auth_he
         db.session.commit()
         zbytes = create_backup_zip(src, include_attachments=True)[0].getvalue()
 
-    class _Resp:
-        status_code = 200
-        content = zbytes
-
     # Replace the real WebDAV GET with our in-memory ZIP.
-    monkeypatch.setattr("app.routes.backup._safe_webdav_request", lambda *a, **k: _Resp())
+    monkeypatch.setattr("app.routes.backup._safe_webdav_request", lambda *a, **k: remote_file(zbytes))
 
     uid = user.id  # restore target = the `user` fixture (starts with no vehicles)
     body = {"filename": "x.zip", "url": "https://example.com/dav", "api_key": "u:p"}

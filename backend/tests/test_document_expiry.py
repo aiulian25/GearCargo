@@ -14,8 +14,6 @@ from app.services.due import build_due_items
 from app.services import check_document_expiry
 from app.utils.timeutils import utc_today
 
-TODAY = utc_today()
-
 
 def _mk_vehicle(user_id, name='Focus'):
     v = Vehicle(user_id=user_id, name=name, make='Ford', model='Focus')
@@ -51,7 +49,7 @@ def test_put_expires_at_puts_document_in_due_feed(app, client, user, auth_header
     assert not any(it['kind'] == 'document' for it in
                    client.get('/api/due?days=30', headers=auth_headers(user.id)).get_json()['items'])
 
-    exp = (TODAY + timedelta(days=10)).isoformat()
+    exp = (utc_today() + timedelta(days=10)).isoformat()
     resp = client.put(f'/api/attachments/{aid}', json={'expires_at': exp},
                       headers=auth_headers(user.id))
     assert resp.status_code == 200
@@ -80,7 +78,7 @@ def test_check_document_expiry_pushes_once_then_rearms(app, client, user, auth_h
     aid = _upload(client, auth_headers, user.id, vid)
 
     # Expires in 5 days → within the 14-day horizon.
-    client.put(f'/api/attachments/{aid}', json={'expires_at': (TODAY + timedelta(days=5)).isoformat()},
+    client.put(f'/api/attachments/{aid}', json={'expires_at': (utc_today() + timedelta(days=5)).isoformat()},
                headers=auth_headers(user.id))
 
     check_document_expiry(app)
@@ -92,7 +90,7 @@ def test_check_document_expiry_pushes_once_then_rearms(app, client, user, auth_h
     assert len(calls) == 1                             # sentinel prevents a second push
 
     # Changing the expiry re-arms the sentinel → pushes again next run.
-    client.put(f'/api/attachments/{aid}', json={'expires_at': (TODAY + timedelta(days=7)).isoformat()},
+    client.put(f'/api/attachments/{aid}', json={'expires_at': (utc_today() + timedelta(days=7)).isoformat()},
                headers=auth_headers(user.id))
     with app.app_context():
         assert db.session.get(Attachment, aid).expiry_notified is False
@@ -109,7 +107,7 @@ def test_far_off_document_not_pushed(app, client, user, auth_headers, monkeypatc
         v = _mk_vehicle(user.id)
         vid = v.id
     aid = _upload(client, auth_headers, user.id, vid)
-    client.put(f'/api/attachments/{aid}', json={'expires_at': (TODAY + timedelta(days=60)).isoformat()},
+    client.put(f'/api/attachments/{aid}', json={'expires_at': (utc_today() + timedelta(days=60)).isoformat()},
                headers=auth_headers(user.id))
 
     check_document_expiry(app)
@@ -132,7 +130,7 @@ def test_put_expires_at_ownership_enforced(app, client, user, auth_headers):
         their_id = a.id
 
     resp = client.put(f'/api/attachments/{their_id}',
-                      json={'expires_at': (TODAY + timedelta(days=5)).isoformat()},
+                      json={'expires_at': (utc_today() + timedelta(days=5)).isoformat()},
                       headers=auth_headers(user.id))
     assert resp.status_code == 404
     with app.app_context():

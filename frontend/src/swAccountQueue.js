@@ -1,14 +1,26 @@
 import { replayQueuedRequest } from './swSync'
 import { validMutation, protocolHeaders } from './utils/mutationProtocol'
 import { isOfflineWrite, sameIdentity, validIdentity, identityHeaders, OWNER_HEADER, GENERATION_HEADER } from './utils/offlinePolicy'
+import { SESSION_ENDED_CODES } from './config/session'
+import { FORBIDDEN, UNAUTHORIZED } from './config/httpStatus'
 
-export async function fetchOfflineIdentity(fetchFn = fetch) {
+// Who the server says this browser's cookies belong to, or nobody. `lapsed` tells an access token that has only
+// run out, which a renewal mends, from a session that is over.
+export async function readOfflineIdentity(fetchFn = fetch) {
   const response = await fetchFn('/api/auth/offline-identity', { credentials: 'same-origin', cache: 'no-store' })
-  if (response.status === 401 || response.status === 403) return null
+  if (response.status === FORBIDDEN) return { identity: null, lapsed: false }
+  if (response.status === UNAUTHORIZED) {
+    const refusal = await response.json().catch(() => null)
+    return { identity: null, lapsed: !SESSION_ENDED_CODES.has(refusal?.code) }
+  }
   if (!response.ok) throw new Error('Unable to verify the current sign-in session.')
   const identity = await response.json()
   if (!validIdentity(identity)) throw new Error('Offline identity is unavailable. Reload after updating.')
-  return identity
+  return { identity, lapsed: false }
+}
+
+export async function fetchOfflineIdentity(fetchFn) {
+  return (await readOfflineIdentity(fetchFn)).identity
 }
 
 const RETENTION = 86400000
@@ -78,9 +90,9 @@ export function createAccountQueue({ queue, store, origin, getIdentity, fetchFn,
       await notify({ type: 'OFFLINE_IDENTITY_SUSPENDED', revision })
       return { success: true }
     }),
-    bind: (expected, revision) => serial(async () => {
+    bind: (expected, revision, clientId) => serial(async () => {
       if (!sameIdentity(expected, await getIdentity())) throw new Error('Sign-in changed. Reload before continuing.')
-      const state = await store.bind(expected, revision)
+      const state = await store.bind(expected, revision, clientId)
       await sweep()
       return { success: true, state }
     }),

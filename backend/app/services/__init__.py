@@ -1048,6 +1048,8 @@ def process_recurring_tax_entries(app):
         if null_due:
             db.session.commit()
 
+        _reschedule_taxes_waiting_past_their_validity(app, today)
+
         # Find all recurring entries that are overdue for their next occurrence
         due_entries = TaxEntry.query.filter(
             active_vehicle_condition(TaxEntry),
@@ -1059,7 +1061,8 @@ def process_recurring_tax_entries(app):
         for entry in due_entries:
             try:
                 step = _recurrence_step(entry.recurrence_type)
-                anchor, count = _series_position(entry.due_date or entry.date, entry.next_due_date, step)
+                series_start = _tax_series_start(entry.date, entry.due_date, step)
+                anchor, count = _series_position(series_start, entry.next_due_date, step)
                 next_date = anchor + step * count
                 generated_for_entry = 0
 
@@ -1171,6 +1174,32 @@ def _consolidate_recurring_templates(app, Model, type_attr):
         )
 
 
+def _end_recurring_taxes(vehicle_id, tax_type, replaced_by=None):
+    """End every recurring tax of one type on a vehicle except `replaced_by`; returns the ones ended.
+
+    One recurring tax per vehicle and type is the rule, and the tax just made recurring is
+    the one that stays. Left to _consolidate_recurring_templates a day later, the series with
+    the later next payment stayed, the older record on a tie, so a new plan could lose to
+    the plan it replaced. The caller commits.
+    """
+    from app import db
+    from app.models import TaxEntry
+
+    # The caller's own unsaved changes are validated when it commits, not by this read.
+    with db.session.no_autoflush:
+        running = TaxEntry.query.filter(
+            TaxEntry.vehicle_id == vehicle_id,
+            TaxEntry.tax_type == tax_type,
+            TaxEntry.recurring == True,  # noqa: E712
+        ).all()
+
+    ended = [series for series in running if series is not replaced_by]
+    for series in ended:
+        series.recurring = False
+        series.next_due_date = None
+    return ended
+
+
 def _recurrence_step(recurrence_type):
     """Map a recurrence_type string to a dateutil relativedelta step.
 
@@ -1222,10 +1251,89 @@ def _first_occurrence_after(start, step, day):
     return start + step * count
 
 
+def _paid_by_instalments(payment_date, valid_until, step):
+    """True when the validity runs more than one period past the payment: the payment was one of several."""
+    return valid_until is not None and valid_until > payment_date + step
+
+
+def _tax_series_start(payment_date, valid_until, step):
+    """The date a recurring tax's payments are counted from.
+
+    "Valid until" gives the series its day, and the next payment follows one period after it.
+    Not for a tax paid by instalments: its next payment follows the payment. Counted from the
+    validity, a monthly charge valid for a year was next due a year out and booked nothing.
+    """
+    if valid_until is None or _paid_by_instalments(payment_date, valid_until, step):
+        return payment_date
+    return valid_until
+
+
+def _next_tax_payment(payment_date, valid_until, step, paid, today=None):
+    """First payment of a recurring tax still to come, counted from _tax_series_start; never a missed one.
+
+    A paid tax is due again the day its validity ends, while that day is ahead. It used to be
+    one period later, which skipped the renewal: a yearly tax was next due in two years. On
+    an unpaid tax "valid until" is the day that payment itself is due, so the next one stays
+    a period after it. `today` defaults to the UTC day.
+    """
+    day = today or utc_today()
+    series_start = _tax_series_start(payment_date, valid_until, step)
+    due_when_validity_ends = paid and series_start > max(payment_date, day)
+    if due_when_validity_ends:
+        return series_start
+    return _first_occurrence_after(series_start, step, day)
+
+
+def _first_payment_after_recording(entry, step):
+    """The first payment due after the one a tax records, or None when that cannot be told.
+
+    Only for a tax whose validity has not ended. Paid by instalments, it is the instalment
+    after the payment. Recorded as already paid, it is the day the validity ends. Marked paid
+    later, or unpaid, its "valid until" may be the recorded payment's own due date.
+    """
+    if _paid_by_instalments(entry.date, entry.due_date, step):
+        return entry.date + step
+    recorded_as_paid = entry.status == entry.STATUS_PAID and entry.paid_date == entry.date
+    validity_ends_after_payment = entry.due_date > entry.date
+    return entry.due_date if recorded_as_paid and validity_ends_after_payment else None
+
+
+def _reschedule_taxes_waiting_past_their_validity(app, today):
+    """Self-heal: taxes the old rule left waiting until one period after their validity ended.
+
+    Before _tax_series_start and _next_tax_payment every series got its first date one period
+    after "valid until". While its validity has not ended, such a series has booked nothing:
+    it gets the date it should have had, and the run that follows books the instalments
+    missed since. A series holding any other date keeps it.
+    """
+    from app import db
+    from app.models import TaxEntry
+
+    waiting = TaxEntry.query.filter(
+        active_vehicle_condition(TaxEntry),
+        TaxEntry.recurring == True,  # noqa: E712
+        TaxEntry.due_date > today,
+        TaxEntry.next_due_date > TaxEntry.due_date,
+    ).all()
+
+    rescheduled = 0
+    for entry in waiting:
+        step = _recurrence_step(entry.recurrence_type)
+        counted_from_validity = entry.next_due_date == entry.due_date + step
+        first_payment_due = _first_payment_after_recording(entry, step)
+        if counted_from_validity and first_payment_due is not None:
+            entry.next_due_date = first_payment_due
+            rescheduled += 1
+
+    if rescheduled:
+        db.session.commit()
+        app.logger.info(f'Rescheduled {rescheduled} recurring tax series left waiting past their validity')
+
+
 def _next_future_occurrence(base_date, recurrence_type):
     """First occurrence strictly after today, counted from ``base_date``.
 
-    Used by the tax and parking edit routes: switching a series ON, or changing
+    Used by the parking edit route (tax: _next_tax_payment): switching a series ON, or changing
     its frequency, must schedule the NEXT payment and never fabricate the missed
     ones. The generators' backfill exists for templates that were already
     running — not for a checkbox ticked today.

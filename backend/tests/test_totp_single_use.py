@@ -30,7 +30,7 @@ BARRIER_TIMEOUT_SECONDS = 10
 SIGNED_IN = 200
 ENABLED = 200
 REFUSED = 401
-DELETION_REFUSED = 403  # never 401 there: the web client signs out on any 401
+STEP_UP_REFUSED = 403  # never 401 on a signed-in form: the web client signs out on any 401
 
 
 @pytest.fixture(autouse=True)
@@ -87,20 +87,20 @@ def test_the_next_code_still_signs_in(app, secret):
     assert sign_in(app, code(secret, steps_ahead=1)).status_code == SIGNED_IN
 
 
-@pytest.mark.parametrize('method, path, body, refused', [
-    ('PUT', '/api/auth/password', {'current_password': PASSWORD, 'new_password': NEW_PASSWORD}, REFUSED),
-    ('POST', '/api/auth/2fa/disable', {'password': PASSWORD}, REFUSED),
-    ('PUT', '/api/auth/me', {'email': 'renamed@example.com', 'current_password': PASSWORD}, REFUSED),
-    ('DELETE', '/api/auth/account', {'password': PASSWORD}, DELETION_REFUSED),
+@pytest.mark.parametrize('method, path, body', [
+    ('PUT', '/api/auth/password', {'current_password': PASSWORD, 'new_password': NEW_PASSWORD}),
+    ('POST', '/api/auth/2fa/disable', {'password': PASSWORD}),
+    ('PUT', '/api/auth/me', {'email': 'renamed@example.com', 'current_password': PASSWORD}),
+    ('DELETE', '/api/auth/account', {'password': PASSWORD}),
 ], ids=['password change', 'disabling 2FA', 'sensitive profile change', 'account deletion'])
-def test_a_code_used_to_sign_in_confirms_nothing_else(app, user, secret, auth_headers, method, path, body, refused):
+def test_a_code_used_to_sign_in_confirms_nothing_else(app, user, secret, auth_headers, method, path, body):
     used = code(secret)
     assert sign_in(app, used).status_code == SIGNED_IN
 
     response = app.test_client().open(path, method=method, headers=auth_headers(user.id),
                                       json={**body, 'totp_code': used})
 
-    assert response.status_code == refused, response.get_json()
+    assert response.status_code == STEP_UP_REFUSED, response.get_json()
 
 
 @pytest.mark.parametrize('staged_in', ['database', 'cache'])

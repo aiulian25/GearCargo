@@ -16,9 +16,61 @@ revive a revoked session. A database error is never interpreted as a cache miss.
 Issuance must commit before a token is delivered. Refresh atomically revokes the
 old session and creates its replacement, preserving the original absolute
 expiry and offline identity. Concurrent refreshes of one session have one winner.
-In the web client, the tabs and the installed app of one browser take turns (Web
-Locks): a tab whose turn comes after another refresh finds the session working and
-does not refresh again, so the person is not signed out.
+In the web client, the tabs, the installed app and the service worker of one
+browser take turns (Web Locks): whoever's turn comes after another refresh finds
+the session working and does not refresh again, so the person is not signed out.
+The service worker refreshes when its check of who is signed in finds only the
+access token run out, before it sends unsent changes or refreshes reminders in
+the background; see [OFFLINE_RECOVERY.md](OFFLINE_RECOVERY.md).
+A failed refresh ends the sign-in on that device only when the server refused it
+(400 or 401). One that could not be made (no connection, a rate limit, a 5xx
+such as `AUTH_UNAVAILABLE`) leaves the session as the server holds it. A page
+fails the request that needed the refresh and keeps the sign-in, the unsent
+changes and the private data; the service worker's unsent changes wait for its
+next attempt. An application opened in that state shows the saved profile, as
+it does with no connection. So does one whose own question at its start, who
+is signed in, is answered 408, 429 or 5xx (`AUTH_UNAVAILABLE` among them): the
+server has not said the session is over, and the sign-in form is for a session
+that is; see [PRIVATE_BROWSER_DATA.md](PRIVATE_BROWSER_DATA.md).
+A sign-in page (`/login`, `/register`, `/forgot-password`, `/reset-password`,
+`/change-password`) refreshes for that question as well when the browser holds
+a sign-in: the server answers an access token that has run out as it answers a
+visitor who never signed in, so only the refresh's answer says whether the
+session is over. In a browser that holds no sign-in those pages ask for no
+refresh, a sign-out apart (below).
+`/change-password` is the one of them that only a signed-in person is shown:
+an account with a temporary password is held there until it has set its own.
+In a browser that holds a sign-in it therefore refreshes for what its form
+sends as well, the new password and the check of its strength, so an access
+token that runs out while the page is open costs the person nothing they have
+typed. The other four refresh for nothing but that question and a sign-out.
+A sign-out refreshes on every page, whatever the browser holds. The web client
+lets go of the sign-in on the device first, which takes the person to the
+sign-in form, and then asks the server to end the session; the server ends the
+session only of a request whose access token it accepts. A sign-out answered
+that the token has run out therefore refreshes and is sent again, and the
+server ends the session it has just renewed and expires both cookies. A
+sign-out that does not reach the server, or whose refresh could not be made,
+still signs out the device, and the device keeps that the server is still to
+be told. It stores this in the same step as the sign-out, so a tab closed or a
+connection lost before the answer changes nothing. The next time the
+application is opened in that browser it sends the sign-out again, before it
+asks who is signed in, and it asks nothing else until the server has answered:
+that question would refresh the session the person left. Until then the
+session stays on the server with its cookies in the browser, and the person
+can end it from the list of signed-in devices in their profile. A tab left
+open does not send it again by itself. A sign-in made in that browser before
+the application is opened again takes its place: the browser then holds the
+new session's cookies, and the earlier session is left to expire on the
+server.
+The two pages of a password reset (`/forgot-password`, `/reset-password`) open
+for a signed-in person as well, since the server asks for no sign-in to reset a
+password; `/login` and `/register` still send a signed-in person on to the
+application. Once a password is reset in a signed-in browser, the page asks who
+is signed in before it reports the result. The reset has ended every session of
+its account, so the answer ends the sign-in in that browser at once when it was
+one of them, and keeps another account's. The page keeps its result in its
+history entry, because the application is mounted again when a sign-in ends.
 Single-device eviction and issuance commit together. Logout and bulk invalidation
 commit revocation before best-effort Redis cleanup. A password reset (every
 session) and a password change (every session but the one making the change)

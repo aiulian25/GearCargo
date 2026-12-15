@@ -212,6 +212,51 @@ def export_entries_csv(user, entry_type, vehicle_id=None):
 # Import
 # --------------------------------------------------------------------------
 
+# Audit N-12: one import reads at most MAX_IMPORT_ROWS rows and reports the first ERROR_SAMPLE_LIMIT it rejected.
+MAX_IMPORT_ROWS = 10_000
+ERROR_SAMPLE_LIMIT = 50
+_TOO_MANY_ROWS = f'CSV has more than {MAX_IMPORT_ROWS:,} rows. Split the file and import each part.'
+
+
+class _RejectedRows:
+    """Counts every rejected row and keeps the first ERROR_SAMPLE_LIMIT, the only ones the report shows.
+
+    Keeping them all cost about 300 bytes a row, for a row that can be two bytes long."""
+
+    def __init__(self):
+        self.count = 0
+        self.samples = []
+
+    def add(self, issue):
+        self.count += 1
+        if len(self.samples) < ERROR_SAMPLE_LIMIT:
+            self.samples.append(issue)
+
+
+_UNREADABLE_LINE = 'CSV line {line} cannot be read: {reason}'
+
+
+def _refusal_of(reader, csv_error):
+    """What the user is told when the csv module refuses a line, a field over its size limit for one.
+
+    The line is the inner reader's: DictReader moves its own line_num on only once a row is read."""
+    return ValueError(_UNREADABLE_LINE.format(line=reader.reader.line_num, reason=csv_error))
+
+
+def _header_of(reader):
+    try:
+        return reader.fieldnames
+    except csv.Error as csv_error:
+        raise _refusal_of(reader, csv_error) from csv_error
+
+
+def _rows_of(reader):
+    try:
+        yield from reader
+    except csv.Error as csv_error:
+        raise _refusal_of(reader, csv_error) from csv_error
+
+
 def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source_label=None,
                        preview=False, conflict_policy='reject', preview_token=None):
     """Create entries from CSV text. Returns a summary dict:
@@ -238,23 +283,26 @@ def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source
     kind = entry_type + '_entries' if entry_type != 'consumable' else 'consumable_entries'
     rows, source_keys = [], {}
     reader = csv.DictReader(io.StringIO(csv_text))
-    if reader.fieldnames is None or 'vehicle_id' not in reader.fieldnames or 'date' not in reader.fieldnames:
+    header = _header_of(reader)
+    if header is None or 'vehicle_id' not in header or 'date' not in header:
         raise ValueError("CSV must include at least 'vehicle_id' and 'date' columns")
 
-    errors = []
+    rejected = _RejectedRows()
     total = 0
 
     # enumerate from 2: row 1 is the header line (for human-friendly error rows)
-    for line_no, row in enumerate(reader, start=2):
+    for line_no, row in enumerate(_rows_of(reader), start=2):
         total += 1
+        if total > MAX_IMPORT_ROWS:
+            raise ValueError(_TOO_MANY_ROWS)
         try:
             vid_raw = (row.get('vehicle_id') or '').strip()
             if not vid_raw:
-                errors.append({'row': line_no, 'error': 'missing vehicle_id'})
+                rejected.add({'row': line_no, 'error': 'missing vehicle_id'})
                 continue
             vehicle_id = validate_field(model, 'vehicle_id', vid_raw)
             if vehicle_id not in owned_vehicle_ids:
-                errors.append({'row': line_no, 'error': f'unknown or unauthorized vehicle_id {vehicle_id}'})
+                rejected.add({'row': line_no, 'error': f'unknown or unauthorized vehicle_id {vehicle_id}'})
                 continue
 
             kwargs = {}
@@ -277,7 +325,7 @@ def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source
                     raise
 
             if not kwargs.get('date'):
-                errors.append({'row': line_no, 'error': 'missing or invalid date'})
+                rejected.add({'row': line_no, 'error': 'missing or invalid date'})
                 continue
 
             source_id = (row.get('source_id') or '').strip()
@@ -291,7 +339,7 @@ def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source
             issue = {'row': line_no, 'error': str(ex)[:200]}
             if isinstance(ex, InvalidFieldError):
                 issue.update(field=ex.field, message_key=ex.message_key)
-            errors.append(issue)
+            rejected.add(issue)
 
     prepared = PreparedBackup('csv', {kind: rows}, {}, [], False, namespace=namespace,
                               batch_key=digest({'format': kind, 'file': file_key, 'namespace': namespace}),
@@ -300,7 +348,7 @@ def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source
         lock_imports(user.id)
     plan = ImportPlan(user, prepared)
     if preview:
-        return {'preview': {**plan.preview, 'error_count': len(errors), 'errors': errors[:50]}}
+        return {'preview': {**plan.preview, 'error_count': rejected.count, 'errors': rejected.samples}}
     plan.validate_apply(conflict_policy, preview_token)
     plan.begin(conflict_policy)
     created = skipped = kept = 0
@@ -326,4 +374,4 @@ def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source
             recalculate_efficiencies(vehicle_id, user.id)
     db.session.commit()
     return {**plan.result(), 'created': created, 'new_records': created, 'skipped': skipped,
-            'skipped_conflicts': kept, 'error_count': len(errors), 'errors': errors[:50], 'total': total}
+            'skipped_conflicts': kept, 'error_count': rejected.count, 'errors': rejected.samples, 'total': total}

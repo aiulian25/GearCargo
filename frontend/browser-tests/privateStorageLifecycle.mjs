@@ -22,6 +22,11 @@ for (const [label, source] of [['fixed', root], ['before', before]]) {
 }
 
 let lateResponse, lateSeen = false
+// The requests that end a session or keep it going, and what the fixture answered each of them, cookies included.
+const SIGN_OUT_API = '/api/auth/logout', RENEWAL_API = '/api/auth/refresh', SESSION_CHECK_API = '/api/auth/me'
+const ACCESS_COOKIE = 'access_token', SESSION_COOKIES = [ACCESS_COOKIE, 'refresh_token']
+const OK = 200, UNAUTHORIZED = 401
+const sessionAnswers = []
 const server = http.createServer(async (req, res) => {
   try {
     if (req.url === '/api/auth/private-test') {
@@ -41,6 +46,7 @@ const server = http.createServer(async (req, res) => {
     if (req.url.startsWith('/api/') || req.url.startsWith('/__gc007/')) {
       const proxy = http.request({ socketPath: process.env.GC_BACKEND_SOCKET, method: req.method, path: req.url,
         headers: { ...req.headers, 'x-gc007-fixture': 'disposable-browser-only' } }, response => {
+        if ([SIGN_OUT_API, RENEWAL_API].includes(req.url)) sessionAnswers.push({ request: req.url, status: response.statusCode, cookies: response.headers['set-cookie'] || [] })
         if (req.url.includes('gc011=late')) {
           const chunks = []; response.on('data', c => chunks.push(c)); response.on('end', () => {
             lateResponse = () => { res.writeHead(response.statusCode, response.headers); res.end(Buffer.concat(chunks)) }; lateSeen = true
@@ -64,9 +70,10 @@ const browser = await chromium.launch({ headless: true, executablePath: process.
 const results = []
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 async function until(fn, label) { for (let n = 0; n < 200; n++) { if (await fn()) return; await pause(100) } throw new Error(`Timed out: ${label}`) }
-async function harness(context) {
+async function harness(context, prepare = async () => {}) {
   const page = await context.newPage()
   page.on('pageerror', error => results.push({ browserError: error.message }))
+  await prepare(page)
   await page.goto(`${origin}/api/auth/private-test`)
   await page.waitForFunction(() => window.gc011 && !window.gc011.auth.isLoading)
   await page.evaluate(async () => { await navigator.serviceWorker.register('/sw.js'); await navigator.serviceWorker.ready })
@@ -79,7 +86,7 @@ async function login(page, account) {
 }
 async function inventory(page) {
   return page.evaluate(async () => ({ caches: await caches.keys(), settings: await gc011.db.settings.toArray(),
-    privateLocal: ['auth_session', 'userEmail', 'username', 'gearcargo_user_location'].filter(key => localStorage.getItem(key)),
+    privateLocal: ['auth_session', 'userEmail', 'username', 'gearcargo_user_location', 'gearcargo_fuel_prices'].filter(key => localStorage.getItem(key)),
     state: await gc011.mutationDb.state.toArray(), pending: await gc011.mutationDb.pending.toArray(),
     held: await gc011.mutationDb.quarantine.toArray(), receipts: (await gc011.mutationDb.receipts.toArray()).map(row => ({ ...row, blob: !!row.blob })) }))
 }
@@ -100,6 +107,73 @@ async function warm(page) {
 }
 async function share(page) {
   return page.evaluate(async () => { const body = new FormData(); body.append('receipt', new File(['original share A'], 'share.jpg', { type: 'image/jpeg' })); const result = await fetch('/share-target', { method: 'POST', body }); return result.url })
+}
+// What an open tab does by itself while another tab signs in. Each of these runs in that tab until it is told
+// to stop, and then says what it saw.
+const LIFETIME_CHECK_MILLISECONDS = 30000 // AuthContext.jsx
+const BETWEEN_CHECKS_MILLISECONDS = 1
+const QUEUE_DATABASE = 'GearCargoMutationIdentity', STATE_STORE = 'state', SESSION_KEY = 'active'
+const PRIVATE_READ = '/api/vehicles', PRIVATE_SESSION_UNAVAILABLE = 409
+// The page's own timer waits 30 seconds, so the tab keeps what it gives the timer and the runner runs it.
+const keepLifetimeChecks = page => page.addInitScript(every => {
+  const setRealInterval = window.setInterval
+  window.gc011LifetimeChecks = []
+  window.setInterval = (callback, delay, ...rest) => {
+    if (delay === every) window.gc011LifetimeChecks.push(callback)
+    return setRealInterval(callback, delay, ...rest)
+  }
+}, LIFETIME_CHECK_MILLISECONDS)
+// Every session stored: read-write transactions on one store run in the order they were created, and each look
+// is created inside the one before it, so whatever the worker stores between two transactions of its own is read.
+const watchStoredSessions = ({ database, store, key }) => {
+  window.gc011Busy = true
+  window.gc011Activity = new Promise((resolve, reject) => {
+    const opening = indexedDB.open(database)
+    opening.onerror = () => reject(opening.error)
+    opening.onsuccess = () => {
+      const sessions = []
+      const look = () => {
+        const transaction = opening.result.transaction(store, 'readwrite'), reading = transaction.objectStore(store).get(key)
+        reading.onerror = () => reject(reading.error)
+        reading.onsuccess = () => {
+          const session = { owner: reading.result?.identity?.owner_id ?? null, unlocked: reading.result?.privateUntil > Date.now() }
+          if (JSON.stringify(session) !== JSON.stringify(sessions.at(-1))) sessions.push(session)
+          if (window.gc011Busy) { look(); return }
+          transaction.oncomplete = () => { opening.result.close(); resolve(sessions) }
+        }
+      }
+      look()
+    }
+  })
+}
+const runLifetimeChecks = betweenChecks => {
+  window.gc011Busy = true
+  window.gc011Activity = (async () => {
+    let times = 0
+    while (window.gc011Busy) {
+      window.gc011LifetimeChecks.forEach(check => check())
+      times += 1
+      await new Promise(resolve => setTimeout(resolve, betweenChecks))
+    }
+    return times
+  })()
+}
+const readPrivateData = path => {
+  window.gc011Busy = true
+  window.gc011Activity = (async () => {
+    const answers = []
+    while (window.gc011Busy) answers.push((await fetch(path)).status)
+    return answers
+  })()
+}
+async function signInBeside(page, account, tab, activity, argument) {
+  await page.evaluate(() => gc011.auth.logout())
+  await tab.evaluate(activity, argument)
+  await login(page, account)
+  const seen = await tab.evaluate(() => { window.gc011Busy = false; return window.gc011Activity })
+  const session = (await inventory(page)).state.find(row => row.key === SESSION_KEY)
+  assert(session.identity && session.privateUntil > Date.now(), 'The sign-in is stored with its lifetime')
+  return seen
 }
 try {
   const context = await browser.newContext()
@@ -193,6 +267,62 @@ try {
   assert.equal(await page.evaluate(async () => (await (await fetch('/api/auth/me')).json()).username), 'queue_A')
   await login(page, 'B')
   results.push({ scenario: 'Cleanup failure blocks account switching before cookie changes; retry completes cleanup', passed: true })
+
+  // A session that names its owner and has no lifetime left is ended by every lifetime check: an open page's,
+  // each 30 seconds, and the worker's, at each private read. A sign-in stored in two steps was such a session
+  // between them, and was refused when a check fell there.
+  const beside = await harness(context, keepLifetimeChecks)
+  assert((await beside.evaluate(() => window.gc011LifetimeChecks.length)) > 0, 'An open page keeps a lifetime check')
+  const sessions = await signInBeside(page, 'A', beside, watchStoredSessions, { database: QUEUE_DATABASE, store: STATE_STORE, key: SESSION_KEY })
+  assert(sessions.some(session => session.owner && session.unlocked), 'The sign-in was watched')
+  assert.deepEqual(sessions.filter(session => session.owner && !session.unlocked), [], 'No stored session names an owner without a lifetime')
+  assert((await signInBeside(page, 'A', beside, runLifetimeChecks, BETWEEN_CHECKS_MILLISECONDS)) > 0, 'Lifetime checks ran during the sign-in')
+  const answers = await signInBeside(page, 'A', beside, readPrivateData, PRIVATE_READ)
+  assert(answers.length > 0 && answers.every(status => status === PRIVATE_SESSION_UNAVAILABLE), 'Private reads were refused during the sign-in')
+  await beside.close()
+  results.push({ scenario: 'A sign-in is stored bound and unlocked at once; another tab\'s lifetime checks and private reads during it change nothing', passed: true })
+
+  // A sign-out lets go of the sign-in on the device first, and the server ends the session only of a request whose
+  // access token it accepts. Past the token's hour the browser no longer sends that cookie. The sign-out is then
+  // renewed and sent again; left at the refusal, the server went on honouring the session and the browser kept
+  // its refresh token.
+  const sessionCookiesKept = async () => (await context.cookies(origin + RENEWAL_API)).map(cookie => cookie.name).filter(name => SESSION_COOKIES.includes(name))
+  const serverAnswers = async cookies => (await fetch(origin + SESSION_CHECK_API, { headers: { cookie: cookies } })).status
+  const storedSession = async () => (await inventory(page)).state.find(row => row.key === SESSION_KEY)
+  await context.clearCookies({ name: ACCESS_COOKIE })
+  sessionAnswers.length = 0
+  await page.evaluate(() => gc011.auth.logout())
+  assert.deepEqual(sessionAnswers.map(answer => `${answer.request} ${answer.status}`),
+    [`${SIGN_OUT_API} ${UNAUTHORIZED}`, `${RENEWAL_API} ${OK}`, `${SIGN_OUT_API} ${OK}`], 'The sign-out is refused, the session renewed and the sign-out carried out')
+  assert.deepEqual(await sessionCookiesKept(), [], 'The browser keeps no session cookie')
+  const renewedCookies = sessionAnswers.find(answer => answer.request === RENEWAL_API).cookies.map(cookie => cookie.split(';')[0]).join('; ')
+  assert.equal(await serverAnswers(renewedCookies), UNAUTHORIZED, 'The server refuses the session it renewed for the sign-out')
+  assert.equal((await storedSession()).signOutOwed, undefined, 'A sign-out the server has carried out leaves nothing owed')
+  assertPurged(await inventory(page))
+  results.push({ scenario: 'A sign-out past the access token\'s hour is renewed and sent again; the server ends the session and the browser keeps no session cookie', passed: true })
+
+  // A sign-out the server is never told of (the device is offline here) leaves the browser at the sign-in form with
+  // cookies the server goes on answering as the account. The device stores that the server is still to be told in
+  // the same step as the sign-out, and the next start of the application sends the sign-out before it asks
+  // anything else. Left unsent, the start found the session working and left it so.
+  await login(page, 'A')
+  await context.setOffline(true)
+  await page.evaluate(() => gc011.auth.logout())
+  await context.setOffline(false)
+  assert.equal((await storedSession()).signOutOwed, true, 'The device stores that the server is still to be told')
+  const keptCookies = (await context.cookies(origin + SESSION_CHECK_API)).map(cookie => `${cookie.name}=${cookie.value}`).join('; ')
+  assert.equal(await serverAnswers(keptCookies), OK, 'The server still answers the cookies the browser kept')
+  sessionAnswers.length = 0
+  const startedAgain = await context.newPage(); await startedAgain.goto(`${origin}/vehicles`)
+  await startedAgain.waitForURL('**/login', { timeout: 15000 })
+  assert.deepEqual(sessionAnswers.filter(answer => answer.request === SIGN_OUT_API).map(answer => answer.status), [OK], 'The start sends the sign-out and the server carries it out')
+  assert(!sessionAnswers.some(answer => answer.request === RENEWAL_API && answer.status === OK), 'The start renews nothing')
+  assert.equal(await serverAnswers(keptCookies), UNAUTHORIZED, 'The server refuses the cookies the browser had kept')
+  assert.deepEqual(await sessionCookiesKept(), [], 'The browser keeps no session cookie')
+  assert.equal((await storedSession()).signOutOwed, undefined, 'Nothing is owed once the server has ended the session')
+  await startedAgain.close()
+  assertPurged(await inventory(page))
+  results.push({ scenario: 'A sign-out the server was never told of is sent by the next start of the application; the server ends the session and the browser keeps no session cookie', passed: true })
   await context.close()
   console.log(JSON.stringify(results, null, 2))
 } finally { await browser.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)) }

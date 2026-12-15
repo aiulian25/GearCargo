@@ -9,8 +9,7 @@
 # Dual-mode: when DATABASE_URL / REDIS_URL point off-box the matching embedded
 # server is skipped, so the SAME image also works with an external DB/Redis.
 #
-# Published to GHCR as ghcr.io/aiulian25/gearcargo:latest (linux/amd64; 1.9.0 is
-# the last release published for arm64, which can still be built from this file).
+# Published to GHCR as ghcr.io/aiulian25/gearcargo:latest, for linux/amd64 only.
 
 # ============================================================
 # STAGE 1: Build Frontend (React PWA)
@@ -36,8 +35,8 @@ RUN npm run build
 
 # ============================================================
 # STAGE 2: All-in-one runtime
-# Pinned to bookworm so PostgreSQL 16 (from PGDG) is available on both
-# amd64 and arm64 — the migration is a 16→16 logical restore.
+# Pinned to bookworm so PostgreSQL 16 (from PGDG) is available — the
+# migration is a 16→16 logical restore.
 # ============================================================
 FROM python:3.12-slim-bookworm
 
@@ -53,13 +52,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# TARGETARCH is provided by buildx (amd64 / arm64) for multi-arch builds.
+# TARGETARCH is provided by buildx. Only amd64 is built: any other value stops the build below.
 ARG TARGETARCH
 ARG S6_OVERLAY_VERSION=3.2.0.2
 # SHA-256 of that release's archives (its *.tar.xz.sha256 files): change them with the version.
 ARG S6_OVERLAY_NOARCH_SHA256=6dbcde158a3e78b9bb141d7bcb5ccb421e563523babbe2c64470e76f4fd02dae
 ARG S6_OVERLAY_X86_64_SHA256=59289456ab1761e277bd456a95e737c06b03ede99158beb24f12b165a904f478
-ARG S6_OVERLAY_AARCH64_SHA256=8b22a2eaca4bf0b27a43d36e65c89d2701738f628d1abd0cea5569619f66f785
 
 # IDs of the two service users. The database and cache files on the host volumes belong to
 # these numbers, so they are part of the upgrade contract: every release must keep them.
@@ -113,7 +111,6 @@ RUN set -eux; \
     # --- s6-overlay v3 (noarch + arch-specific) ---
     case "$TARGETARCH" in \
         amd64) S6_ARCH=x86_64; S6_ARCH_SHA256="$S6_OVERLAY_X86_64_SHA256" ;; \
-        arm64) S6_ARCH=aarch64; S6_ARCH_SHA256="$S6_OVERLAY_AARCH64_SHA256" ;; \
         *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     curl -fsSL "https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-noarch.tar.xz" -o /tmp/s6-noarch.tar.xz; \

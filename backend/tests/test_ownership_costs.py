@@ -12,8 +12,6 @@ from dateutil.relativedelta import relativedelta
 from app import db
 from app.models import User, Vehicle, FuelEntry
 
-TODAY = utc_today()
-
 
 @pytest.fixture(autouse=True)
 def _no_fx(monkeypatch):
@@ -36,9 +34,9 @@ def test_ownership_totals_and_months(app, client, user, auth_headers):
         db.session.commit()
         v = _mk_vehicle(user.id,
                         purchase_price=10000,
-                        purchase_date=TODAY - relativedelta(months=20))
+                        purchase_date=utc_today() - relativedelta(months=20))
         db.session.add(FuelEntry(user_id=user.id, vehicle_id=v.id,
-                                 date=TODAY - timedelta(days=10), amount=500,
+                                 date=utc_today() - timedelta(days=10), amount=500,
                                  total_price=500, currency='GBP',
                                  fuel_type='petrol'))
         db.session.commit()
@@ -63,11 +61,11 @@ def test_ownership_per_distance_uses_odometer_span(app, client, user, auth_heade
         db.session.commit()
         v = _mk_vehicle(user.id, purchase_price=9000)
         db.session.add(FuelEntry(user_id=user.id, vehicle_id=v.id,
-                                 date=TODAY - timedelta(days=40), amount=400,
+                                 date=utc_today() - timedelta(days=40), amount=400,
                                  total_price=400, currency='GBP',
                                  fuel_type='petrol', odometer=10000))
         db.session.add(FuelEntry(user_id=user.id, vehicle_id=v.id,
-                                 date=TODAY - timedelta(days=5), amount=600,
+                                 date=utc_today() - timedelta(days=5), amount=600,
                                  total_price=600, currency='GBP',
                                  fuel_type='petrol', odometer=12000))
         db.session.commit()
@@ -87,7 +85,7 @@ def test_ownership_is_null_without_purchase_price(app, client, user, auth_header
     with app.app_context():
         v = _mk_vehicle(user.id)
         db.session.add(FuelEntry(user_id=user.id, vehicle_id=v.id,
-                                 date=TODAY - timedelta(days=3), amount=50,
+                                 date=utc_today() - timedelta(days=3), amount=50,
                                  total_price=50, currency='GBP', fuel_type='petrol'))
         db.session.commit()
         vid = v.id

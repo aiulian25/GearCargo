@@ -19,6 +19,7 @@ from app.services.csv_io import import_entries_csv, export_entries_csv
 from app.services.import_identity import ImportPlan, ImportConflict
 from app.services.lubelog_import import import_lubelog_to_gearcargo
 from test_lubelog_import import _lubelog_zip, VEHICLE_ONE
+from tests.streamed_response import remote_file
 
 
 def other_user(name='destination'):
@@ -374,11 +375,10 @@ def test_changed_receipt_bytes_require_review_and_keep_retains_original(app, use
 
 
 def test_external_preview_does_not_save_or_replace_archive(app, user, client, auth_headers, tmp_path, monkeypatch):
-    from types import SimpleNamespace
     archive, _ = zip_graph(user, tmp_path, monkeypatch)
     monkeypatch.setattr(backup, '_is_allowed_webdav_url', lambda *a: True)
     monkeypatch.setattr(backup, '_resolve_webdav_auth', lambda *a: (('fixture', 'fixture'), None))
-    monkeypatch.setattr(backup, '_safe_webdav_request', lambda *a, **k: SimpleNamespace(status_code=200, content=archive))
+    monkeypatch.setattr(backup, '_safe_webdav_request', lambda *a, **k: remote_file(archive))
     folder = Path(backup.get_backup_folder()) / str(user.id)
     folder.mkdir(parents=True, exist_ok=True)
     stored = folder / 'preview.zip'

@@ -22,6 +22,11 @@ export const GEOLOCATION_OPTIONS = Object.freeze({ enableHighAccuracy: false, ti
 // No coordinates: the server answers for the request country without a geocoder lookup.
 export const FALLBACK_LOCATION = Object.freeze({ lat: null, lon: null })
 
+// Where a request's position comes from. Prices kept on this device for one source are not shown for another.
+export const POSITION_SOURCE_DEVICE = 'device'
+export const POSITION_SOURCE_SAVED = 'saved'
+export const POSITION_SOURCE_NONE = 'none'
+
 // Request country when the account has no country_preference, as VehicleDetail does.
 export const FALLBACK_COUNTRY = 'UK'
 // The fuel-price service says UK where Intl.DisplayNames expects the ISO code GB.

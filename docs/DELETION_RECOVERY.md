@@ -75,6 +75,18 @@ references. A regression test requires a policy review when new FKs are added.
 | Redis session/location/device/2FA and email attempt keys | Keep | Retry removal scoped to deleted account; never purge another account's keys |
 | Personal backups in the [backup mirror](BACKUP_MIRROR.md) | Keep | Once the account's local backups are gone, retry removal of its mirror folder until the mirror is reachable. The mirror would copy back a local file that is still pending |
 
+Removing a single push subscription, outside those two flows, keeps the account's
+notification history and clears `notification_logs.subscription_id` on the rows
+that named it. Evidence: [subscription removal](../backend/tests/test_push_subscription_removal.py).
+
+Replacing or removing a vehicle's photo, outside those two flows, queues the file
+the vehicle had in the same transaction as the change. A change that fails keeps
+the photo, and the new file of a refused replacement is removed. A file that
+cleanup would refuse to remove, such as a symbolic link, stops the change with
+HTTP 409 and a repair message. The old file goes with the next cleanup run, within
+about five minutes. Evidence:
+[vehicle photo changes](../backend/tests/test_vehicle_photo_changes.py).
+
 The new account-deletion audit is committed with deletion and contains no deleted
 email, name or account ID. Account deletion does not erase independent security
 blocks, operator log files, externally exported calendars/backups or existing
@@ -131,7 +143,7 @@ Stop old application versions and independent SQL/file writers during deployment
 and deletion. Mounts must remain available at their configured paths. This
 protocol cannot coordinate writers that bypass the application lease.
 
-GC-003 covers permanent vehicle/account deletion. Standalone receipt/photo
+GC-003 covers permanent vehicle/account deletion. Standalone receipt
 replacement/deletion, general ownership validation (GC-017) and independent log
 retention remain separate work. GC-004 makes migration/schema-sync failure stop
 container startup; see [failed-upgrade recovery](../README.md#upgrade-stopped-by-a-migration-error).

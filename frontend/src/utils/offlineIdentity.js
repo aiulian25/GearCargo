@@ -1,7 +1,7 @@
-import { getQueueState, suspendQueueIdentity, bindQueueIdentity } from '../db/mutationQueue'
+import { getQueueState, suspendQueueIdentity } from '../db/mutationQueue'
 import { fetchOfflineIdentity } from '../swAccountQueue'
 import { sameIdentity } from './offlinePolicy'
-import { migratePrivateStorage, purgePrivateStorage, privateSessionValid, unlockPrivateSession, clearPrivatePageStorage } from './privateStorage'
+import { migratePrivateStorage, purgePrivateStorage, privateSessionValid, bindPrivateSession, clearPrivatePageStorage } from './privateStorage'
 
 // Tab-local: another tab's sign-in must not relabel this tab's form contents.
 let boundIdentity = null
@@ -30,12 +30,12 @@ async function activeWorker() {
   return (await navigator.serviceWorker?.getRegistration())?.active
 }
 
-export async function beginIdentityTransition({ logout = false, expectedRevision } = {}) {
+export async function beginIdentityTransition({ logout = false, expectedRevision, signOutOwed = false } = {}) {
   const expected = boundIdentity
   if (logout && !expected && !expectedRevision) return false
   // Persist suspension BEFORE any cookie-changing request, including offline
   // logout. A lost/old worker acknowledgement fails closed for account switching.
-  const state = await suspendQueueIdentity(logout ? expected : null, expectedRevision)
+  const state = await suspendQueueIdentity(logout ? expected : null, expectedRevision, signOutOwed)
   if (!state) return false // Stale tab: do not log out the newer account.
   boundIdentity = null
   identityChanged()
@@ -62,10 +62,7 @@ export async function establishOfflineIdentity(ownerId, transitionRevision) {
   }
   const worker = await activeWorker()
   if (worker) await workerMessage('BIND_OFFLINE_IDENTITY', { identity, revision: state.revision }, worker)
-  else {
-    const bound = await bindQueueIdentity(identity, state.revision)
-    await unlockPrivateSession(identity, bound.revision)
-  }
+  else await bindPrivateSession(identity, state.revision)
   boundIdentity = identity
   identityChanged()
   return identity

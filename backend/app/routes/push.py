@@ -6,6 +6,7 @@ import base64
 import re
 from datetime import datetime, timedelta, timezone
 from functools import partial
+from http import HTTPStatus
 from types import SimpleNamespace
 from flask import Blueprint, request, jsonify, current_app
 from pywebpush import webpush, WebPushException
@@ -30,6 +31,9 @@ _PUBLIC_HTTPS_ONLY = SimpleNamespace(post=partial(_public_https_request, 'POST')
 # identifies the DEVICE, not the user.
 _STALE_ENDPOINT_DAYS = 30
 
+_SUBSCRIPTION_GONE_STATUSES = (HTTPStatus.NOT_FOUND, HTTPStatus.GONE)
+_NO_ANSWER_FROM_THE_PUSH_SERVICE = 'N/A'
+
 
 def _endpoint_is_stale(existing):
     """True when *existing* may be claimed by another account.
@@ -52,6 +56,17 @@ def _holds_the_device(existing, keys):
     registered with — i.e. they are on the browser profile that owns it."""
     return (existing.p256dh_key == keys.get('p256dh')
             and existing.auth_key == keys.get('auth'))
+
+
+def _status_answered(push_failure):
+    """The push service's HTTP status, or the N/A mark when the push failed before it answered.
+
+    The answer is compared with None on purpose: a `requests.Response` is falsy for every 4xx and 5xx, so testing it
+    for truth hid the 404 and 410 that mean the subscription is gone."""
+    answer = push_failure.response
+    if answer is None:
+        return _NO_ANSWER_FROM_THE_PUSH_SERVICE
+    return answer.status_code
 
 
 def _vapid_pubkey_to_base64url(key_str: str):
@@ -270,7 +285,7 @@ def unsubscribe(current_user):
     if not subscription:
         return jsonify({'error': 'Subscription not found'}), 404
     
-    db.session.delete(subscription)
+    subscription.remove_keeping_history()
     db.session.commit()
     
     return jsonify({'message': 'Successfully unsubscribed'})
@@ -347,7 +362,7 @@ def delete_subscription(current_user, sub_id):
     if not subscription:
         return jsonify({'error': 'Subscription not found'}), 404
     
-    db.session.delete(subscription)
+    subscription.remove_keeping_history()
     db.session.commit()
     
     return jsonify({'message': 'Subscription deleted'})
@@ -407,14 +422,14 @@ def test_notification(current_user):
             current_app.logger.warning(
                 '[Push] WebPushException for sub %s: %s (HTTP %s)',
                 sub.id, e,
-                e.response.status_code if e.response else 'N/A',
+                _status_answered(e),
             )
             sub.mark_error(str(e))
             failed += 1
 
             # Remove subscription if the push service says it's gone
-            if e.response and e.response.status_code in [404, 410]:
-                db.session.delete(sub)
+            if _status_answered(e) in _SUBSCRIPTION_GONE_STATUSES:
+                sub.remove_keeping_history()
 
         except (requests.exceptions.RequestException, Exception) as e:
             current_app.logger.error(
@@ -501,11 +516,11 @@ def send_push_to_user(user_id, title, body, data=None, tag=None):
             current_app.logger.warning(
                 '[Push] WebPushException for sub %s user %s: %s (HTTP %s)',
                 sub.id, user_id, e,
-                e.response.status_code if e.response else 'N/A',
+                _status_answered(e),
             )
             sub.mark_error(str(e))
-            if e.response and e.response.status_code in [404, 410]:
-                db.session.delete(sub)
+            if _status_answered(e) in _SUBSCRIPTION_GONE_STATUSES:
+                sub.remove_keeping_history()
 
         except (requests.exceptions.RequestException, Exception) as e:
             current_app.logger.error(

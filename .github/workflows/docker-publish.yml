@@ -2,7 +2,7 @@ name: Publish image
 
 # Build the single all-in-one image and push it to GitHub Container Registry
 # (GHCR) so end users PULL a ready image (Synology/PC/mini-PC/server) — they
-# never build. linux/amd64 only: 1.9.0 is the last release with an arm64 image.
+# never build. linux/amd64 only.
 #
 # Triggers: every push to main (publishes :main + the commit SHA), version tags
 # v* (the release: :X.Y.Z, :X.Y and :latest), manual dispatch, and a weekly

@@ -26,8 +26,6 @@ from app.services import (
 )
 from app.utils.timeutils import utc_today
 
-TODAY = utc_today()
-
 
 def _vehicle(user_id, name='Qashqai'):
     vehicle = Vehicle(user_id=user_id, name=name, make='Nissan', model='Qashqai')
@@ -59,8 +57,8 @@ def test_generated_tax_occurrence_inherits_template_currency(app, user):
         vehicle = _vehicle(user.id)
         template = _recurring_tax(
             user.id, vehicle.id,
-            entry_date=TODAY - relativedelta(months=4),
-            next_due=TODAY - relativedelta(months=3),
+            entry_date=utc_today() - relativedelta(months=4),
+            next_due=utc_today() - relativedelta(months=3),
             currency='RON',
         )
         template_id = template.id
@@ -82,11 +80,11 @@ def test_generated_parking_occurrence_inherits_template_currency(app, user):
         vehicle = _vehicle(user.id, name='Golf')
         template = ParkingEntry(
             user_id=user.id, vehicle_id=vehicle.id,
-            date=TODAY - relativedelta(months=3),
+            date=utc_today() - relativedelta(months=3),
             amount=40, currency='RON', parking_type='permit',
             title='City Permit', location='City Centre',
             recurring=True, recurrence_type='monthly',
-            next_due_date=TODAY - relativedelta(months=2),
+            next_due_date=utc_today() - relativedelta(months=2),
         )
         db.session.add(template)
         db.session.commit()
@@ -108,8 +106,8 @@ def test_ancient_tax_template_is_capped_but_still_settles(app, user):
         vehicle = _vehicle(user.id)
         template = _recurring_tax(
             user.id, vehicle.id,
-            entry_date=TODAY - relativedelta(years=20),
-            next_due=TODAY - relativedelta(years=20) + relativedelta(months=1),
+            entry_date=utc_today() - relativedelta(years=20),
+            next_due=utc_today() - relativedelta(years=20) + relativedelta(months=1),
         )
         template_id = template.id
 
@@ -121,7 +119,7 @@ def test_ancient_tax_template_is_capped_but_still_settles(app, user):
 
         # Capped or not, the series must reach the future so it settles.
         template = db.session.get(TaxEntry, template_id)
-        assert template.next_due_date > TODAY
+        assert template.next_due_date > utc_today()
 
 
 def test_capped_run_does_not_regenerate_forever(app, user):
@@ -130,8 +128,8 @@ def test_capped_run_does_not_regenerate_forever(app, user):
         vehicle = _vehicle(user.id)
         template = _recurring_tax(
             user.id, vehicle.id,
-            entry_date=TODAY - relativedelta(years=20),
-            next_due=TODAY - relativedelta(years=20) + relativedelta(months=1),
+            entry_date=utc_today() - relativedelta(years=20),
+            next_due=utc_today() - relativedelta(years=20) + relativedelta(months=1),
         )
         template_id = template.id
 
@@ -157,10 +155,10 @@ def test_advancement_persists_when_every_occurrence_is_deduped(app, user):
         vehicle = _vehicle(user.id)
         # Exactly one due occurrence: today. (Anything earlier would leave a
         # second, genuinely-missing period for the generator to create.)
-        missed = TODAY
+        missed = utc_today()
         template = _recurring_tax(
             user.id, vehicle.id,
-            entry_date=TODAY - relativedelta(months=1),
+            entry_date=utc_today() - relativedelta(months=1),
             next_due=missed,
         )
         template_id = template.id
@@ -179,17 +177,17 @@ def test_advancement_persists_when_every_occurrence_is_deduped(app, user):
     with app.app_context():
         assert TaxEntry.query.count() == before, 'dedup should have created nothing'
         template = db.session.get(TaxEntry, template_id)
-        assert template.next_due_date > TODAY, 'advancement was rolled back'
+        assert template.next_due_date > utc_today(), 'advancement was rolled back'
 
 
 def test_parking_advancement_persists_when_deduped(app, user):
     """Same commit fix on the parking generator."""
     with app.app_context():
         vehicle = _vehicle(user.id, name='Golf')
-        missed = TODAY          # exactly one due occurrence — see the tax case
+        missed = utc_today()          # exactly one due occurrence — see the tax case
         template = ParkingEntry(
             user_id=user.id, vehicle_id=vehicle.id,
-            date=TODAY - timedelta(days=7), amount=40, parking_type='permit',
+            date=utc_today() - timedelta(days=7), amount=40, parking_type='permit',
             title='City Permit', recurring=True, recurrence_type='weekly',
             next_due_date=missed,
         )
@@ -207,7 +205,7 @@ def test_parking_advancement_persists_when_deduped(app, user):
     with app.app_context():
         assert ParkingEntry.query.count() == before
         template = db.session.get(ParkingEntry, template_id)
-        assert template.next_due_date > TODAY
+        assert template.next_due_date > utc_today()
 
 
 # --- recurrence steps ----------------------------------------------------------
@@ -217,7 +215,7 @@ def test_quarterly_tax_template_advances_by_three_months(app, user):
     with app.app_context():
         vehicle = _vehicle(user.id)
         # The 1st: near a month end the series keeps its own day (L-1), not next_due's.
-        next_due = (TODAY - relativedelta(months=1)).replace(day=1)
+        next_due = (utc_today() - relativedelta(months=1)).replace(day=1)
         template = _recurring_tax(
             user.id, vehicle.id,
             entry_date=next_due - relativedelta(months=3),

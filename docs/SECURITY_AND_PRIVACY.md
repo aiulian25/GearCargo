@@ -10,7 +10,8 @@ establish that every deployment or dependency is secure.
 | Behavior | Implementation and evidence | Limits / operator responsibility |
 |---|---|---|
 | Password hashing and optional TOTP/backup codes | [User model](../backend/app/models/user.py), [auth routes](../backend/app/routes/auth.py); [password regression](../backend/tests/test_password_security.py), [2FA lockouts](../backend/tests/test_2fa_lockout.py), [2FA disable](../backend/tests/test_2fa_disable.py) | Protect recovery channels and administrative access. The password-breach check sends the first five SHA-1 hash characters to Have I Been Pwned; errors fail open. It is not proof that a password is uncompromised. |
-| Failed-login locks, IP/device rules and optional single-device sessions | [Auth routes](../backend/app/routes/auth.py), [blocked entities](../backend/app/models/blocked_entity.py); [account lockouts](../backend/tests/test_account_lockout.py), [Redis outage/session tests](../backend/tests/test_redis_auth_outages.py) | IP attribution depends on correct proxy trust. These checks are not a complete bot/abuse defense; notification mail and location detection also depend on configuration. |
+| Passkey (WebAuthn) sign-in | [Passkey service](../backend/app/services/passkey_service.py), [auth routes](../backend/app/routes/auth.py); [ceremony rules](../backend/tests/test_passkey_ceremony_rules.py), [enrolment step-up](../backend/tests/test_passkey_enrolment_step_up.py), [deployment and challenge store](../backend/tests/test_passkeys.py), [Chromium ceremony](../frontend/browser-tests/passkeyCeremony.mjs) | Passkeys need the app reached by name. Challenges are kept in Redis, and a ceremony is refused while Redis cannot be reached. The relying party is the hostname of the first `CSRF_TRUSTED_ORIGINS` entry, or of `APP_URL` when that list is empty, so a passkey made under one hostname does not work under another. The browser evidence is Chromium with a virtual authenticator; other browsers, phones and hardware keys are not covered. |
+| Failed-login locks, IP/device rules and optional single-device sessions | [Auth routes](../backend/app/routes/auth.py), [blocked entities](../backend/app/models/blocked_entity.py); [account lockouts](../backend/tests/test_account_lockout.py), [Redis outage/session tests](../backend/tests/test_redis_auth_outages.py), [blocks at passkey sign-in](../backend/tests/test_passkey_sign_in_blocks.py) | IP attribution depends on correct proxy trust. An address or device block is checked when someone signs in, by password or by passkey; it does not end a session that already exists. These checks are not a complete bot/abuse defense; notification mail and location detection also depend on configuration. |
 | JWT purpose, durable revocation and non-sliding session deadline | [Auth `create_session`](../backend/app/routes/auth.py), [configuration](../backend/app/config.py); [token purpose](../backend/tests/test_token_purpose.py), [session authority](../backend/tests/test_redis_auth_outages.py) | The hard deadline uses `JWT_REFRESH_TOKEN_EXPIRES` (default 30 days), with a 48-hour fallback only if the configured value is not a `timedelta`. Refresh preserves that deadline. See [session availability](SESSION_AVAILABILITY.md). |
 | Request rate limits, CSRF and response headers | [Factory](../backend/app/__init__.py), [cookie CSRF](../backend/app/services/cookie_csrf.py); [CSRF tests](../backend/tests/test_cookie_csrf.py), [Redis boundary tests](../backend/tests/test_redis_session_boundary.py) | Bundled Compose uses Redis-backed rate limits. Set exact origins and the real proxy depth; see [CSRF deployment](COOKIE_CSRF.md). Talisman headers and Secure cookies do not encrypt a directly reachable HTTP port. Production proxy headers/TLS must be checked on the actual deployment. |
 | Startup secret checks | [Factory](../backend/app/__init__.py), [setup](../setup.sh), [Compose](../docker-compose.yml) | Production rejects missing/recognized placeholder application secrets. Short non-placeholder secrets and reused signing keys produce warnings, not universal rejection. Development/testing bypasses exist. Generate independent high-entropy values; do not treat the check as an entropy audit. |
@@ -111,6 +112,14 @@ shared range 100.64.0.0/10 of carrier-grade NAT and Tailscale is not public) wit
 [push tests](../backend/tests/test_push_endpoint_policy.py); that stronger policy must
 not be attributed to every integration.
 
+[Widget data](../backend/app/routes/widget.py) is authenticated by the `X-API-Key`
+header, which a cache does not treat as a credential. Every answer to a widget data
+endpoint is sent `Cache-Control: private, no-store` and `Vary: X-API-Key`, so a cache
+that follows the origin keeps no copy to hand to another caller; a cache told to
+ignore `Cache-Control` still keeps one per key (see
+[reverse proxy setup](../DEPLOY.md#9-reverse-proxy-setup)). Evidence:
+[widget cache policy](../backend/tests/test_widget_cache_policy.py).
+
 No CalDAV server or SMTP delivery was exercised for this documentation change.
 
 ## Public links
@@ -119,11 +128,15 @@ No CalDAV server or SMTP delivery was exercised for this documentation change.
 tokens with only the hash stored, plus expiry/revocation checks. They are not
 signed report documents. [Calendar feeds](../backend/app/routes/calendar_sync.py)
 use purpose-checked JWTs expiring after 90 days; rotating the feed secret revokes
-old links. [Media signatures](../backend/app/utils/__init__.py) constrain path or
+old links. Every answer to a feed link is sent `Cache-Control: private, no-store`, so a
+cache that follows the origin has no copy to serve after revocation; a cache told to ignore
+that header still has one (see [reverse proxy setup](../DEPLOY.md#9-reverse-proxy-setup)).
+[Media signatures](../backend/app/utils/__init__.py) constrain path or
 attachment/user and expiry. Anyone obtaining a still-valid capability may use
 its permitted access, and revocation cannot erase downloaded copies.
 Evidence: [report tests](../backend/tests/test_report_shares.py), [feed validation](../backend/tests/test_calendar_feed.py),
-[feed revocation](../backend/tests/test_calendar_feed_revocation.py) and
+[feed revocation](../backend/tests/test_calendar_feed_revocation.py),
+[feed cache policy](../backend/tests/test_calendar_feed_cache_policy.py) and
 [signed URL tests](../backend/tests/test_signed_urls.py).
 
 ## Notification email

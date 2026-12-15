@@ -25,7 +25,6 @@ from app.models import Vehicle, TaxEntry
 from app.services import process_recurring_tax_entries
 from app.utils.timeutils import utc_today
 
-TODAY = utc_today()
 TAXES_URL = '/api/taxes'
 
 
@@ -40,7 +39,7 @@ def _vehicle(user_id, name='Qashqai'):
 def _tax(user_id, vehicle_id, **kwargs):
     fields = dict(
         user_id=user_id, vehicle_id=vehicle_id,
-        date=TODAY - relativedelta(months=1), amount=15, currency='EUR',
+        date=utc_today() - relativedelta(months=1), amount=15, currency='EUR',
         tax_type='road_tax', title='Road Tax', status='paid',
         recurring=False, recurrence_type=None, next_due_date=None,
     )
@@ -65,7 +64,7 @@ def test_turning_recurring_off_clears_next_due_date(app, client, user, auth_head
     with app.app_context():
         vehicle = _vehicle(user.id)
         tax = _tax(user.id, vehicle.id, recurring=True, recurrence_type='monthly',
-                   next_due_date=TODAY + relativedelta(months=1))
+                   next_due_date=utc_today() + relativedelta(months=1))
         tax_id = tax.id
 
     resp = client.put(f'{TAXES_URL}/{tax_id}', json={'recurring': False},
@@ -81,11 +80,11 @@ def test_turning_recurring_off_matches_the_cancel_endpoint(app, client, user, au
     with app.app_context():
         vehicle = _vehicle(user.id)
         via_put = _tax(user.id, vehicle.id, recurring=True, recurrence_type='annual',
-                       next_due_date=TODAY + relativedelta(months=2))
+                       next_due_date=utc_today() + relativedelta(months=2))
         via_cancel = _tax(user.id, vehicle.id, tax_type='registration',
                           title='Registration', recurring=True,
                           recurrence_type='annual',
-                          next_due_date=TODAY + relativedelta(months=2))
+                          next_due_date=utc_today() + relativedelta(months=2))
         put_id, cancel_id = via_put.id, via_cancel.id
 
     client.put(f'{TAXES_URL}/{put_id}', json={'recurring': False},
@@ -105,7 +104,7 @@ def test_non_boolean_recurrence_is_rejected_without_changing_schedule(app, clien
     with app.app_context():
         vehicle = _vehicle(user.id)
         tax = _tax(user.id, vehicle.id, recurring=True, recurrence_type='monthly',
-                   next_due_date=TODAY + relativedelta(months=1))
+                   next_due_date=utc_today() + relativedelta(months=1))
         tax_id = tax.id
 
     response = client.put(f'{TAXES_URL}/{tax_id}', json={'recurring': ''},
@@ -115,7 +114,7 @@ def test_non_boolean_recurrence_is_rejected_without_changing_schedule(app, clien
 
     entry = _reload(app, tax_id)
     assert entry.recurring is True
-    assert entry.next_due_date == TODAY + relativedelta(months=1)
+    assert entry.next_due_date == utc_today() + relativedelta(months=1)
 
 
 # --- switching ON --------------------------------------------------------------
@@ -123,7 +122,7 @@ def test_non_boolean_recurrence_is_rejected_without_changing_schedule(app, clien
 def test_turning_recurring_on_schedules_a_future_date(app, client, user, auth_headers):
     with app.app_context():
         vehicle = _vehicle(user.id)
-        tax = _tax(user.id, vehicle.id, date=TODAY - relativedelta(years=2))
+        tax = _tax(user.id, vehicle.id, date=utc_today() - relativedelta(years=2))
         tax_id = tax.id
 
     resp = client.put(f'{TAXES_URL}/{tax_id}',
@@ -133,14 +132,14 @@ def test_turning_recurring_on_schedules_a_future_date(app, client, user, auth_he
 
     entry = _reload(app, tax_id)
     assert entry.next_due_date is not None
-    assert entry.next_due_date > TODAY, 'an edit must not schedule into the past'
+    assert entry.next_due_date > utc_today(), 'an edit must not schedule into the past'
 
 
 def test_turning_recurring_on_does_not_fabricate_history(app, client, user, auth_headers):
     """The whole point: no back-dated 'paid' rows conjured from a checkbox."""
     with app.app_context():
         vehicle = _vehicle(user.id)
-        tax = _tax(user.id, vehicle.id, date=TODAY - relativedelta(years=2))
+        tax = _tax(user.id, vehicle.id, date=utc_today() - relativedelta(years=2))
         tax_id = tax.id
         before = TaxEntry.query.count()
 
@@ -157,7 +156,7 @@ def test_turning_recurring_on_does_not_fabricate_history(app, client, user, auth
 
 def test_explicit_next_due_date_wins(app, client, user, auth_headers):
     """A client that sends its own next_due_date is never second-guessed."""
-    chosen = TODAY + relativedelta(months=5)
+    chosen = utc_today() + relativedelta(months=5)
     with app.app_context():
         vehicle = _vehicle(user.id)
         tax = _tax(user.id, vehicle.id)
@@ -175,7 +174,7 @@ def test_explicit_next_due_date_wins(app, client, user, auth_headers):
 
 def test_changing_frequency_reschedules(app, client, user, auth_headers):
     """annual → monthly must take effect now, not up to a year from now."""
-    far_off = TODAY + relativedelta(months=11)
+    far_off = utc_today() + relativedelta(months=11)
     with app.app_context():
         vehicle = _vehicle(user.id)
         tax = _tax(user.id, vehicle.id, recurring=True, recurrence_type='annual',
@@ -187,14 +186,14 @@ def test_changing_frequency_reschedules(app, client, user, auth_headers):
 
     entry = _reload(app, tax_id)
     assert entry.next_due_date != far_off
-    assert TODAY < entry.next_due_date <= TODAY + relativedelta(months=1)
+    assert utc_today() < entry.next_due_date <= utc_today() + relativedelta(months=1)
 
 
 # --- the invariant: an unrelated edit must not move the schedule ---------------
 
 def test_editing_other_fields_leaves_the_schedule_alone(app, client, user, auth_headers):
     """The form posts every field on every save; only real changes reschedule."""
-    scheduled = TODAY + relativedelta(months=7)
+    scheduled = utc_today() + relativedelta(months=7)
     with app.app_context():
         vehicle = _vehicle(user.id)
         tax = _tax(user.id, vehicle.id, recurring=True, recurrence_type='annual',

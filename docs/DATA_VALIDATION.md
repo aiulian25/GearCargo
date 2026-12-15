@@ -9,6 +9,15 @@ CSV retains its existing per-row result contract: valid rows import and invalid
 rows appear in `errors`. Personal backups reject invalid records before restore. Exports continue to
 preserve historical domain values so they can be backed up before review.
 
+A CSV import counts every invalid row in `error_count` and lists the first 50 in
+`errors`. One file may hold at most 10,000 rows and must fit the 2 MB request
+limit. A larger file is refused whole, with HTTP 400 for its rows or 413 for its
+size, and nothing is imported. So is a file with a line the CSV reader cannot
+read, such as a field longer than 131,072 characters: HTTP 400, with the line's
+number. Evidence:
+[CSV import budget](../backend/tests/test_csv_import_budget.py),
+[unreadable CSV line](../backend/tests/test_csv_unreadable_line.py).
+
 ## Client contract
 
 - Numbers may be JSON numbers or decimal strings with a dot separator. Booleans,

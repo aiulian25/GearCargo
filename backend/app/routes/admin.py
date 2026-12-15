@@ -16,7 +16,7 @@ from app.utils.entryparse import (
 from app.models import User, Vehicle, Entry, Backup, ActivityLog, BlockedIP, BlockedDevice
 from app.routes.auth import admin_required, MIN_PASSWORD_LENGTH, _identity_field_error
 from app.routes.backup import format_file_size
-from app.services import account_storage
+from app.services import account_storage, attachment_files
 from app.services.administrators import lock_administrators
 
 admin_bp = Blueprint('admin', __name__)
@@ -540,38 +540,15 @@ def run_cleanup(current_user):
     # silent no-op against a nonexistent path. Resolves the same way as
     # attachments.py:get_upload_folder() and backup.py:get_attachment_folder().
     attachments_dir = current_app.config.get('UPLOAD_FOLDER', '/app/volumes/attachments')
-    orphaned_files = []
+    orphaned_files = attachment_files.orphaned_files(attachments_dir)
     orphaned_size = 0
-    
-    if os.path.exists(attachments_dir):
-        from app.models import Attachment
-        # R4-18: every referenced filename in ONE query, instead of an
-        # unindexed `filepath LIKE '%name'` per file on disk. The comparison is
-        # also now exact: LIKE treated `_` and `%` in a filename as wildcards
-        # and matched any path merely ENDING with it, so a file whose name was
-        # a suffix of a referenced one looked referenced and was never cleaned.
-        # Attachments are written to `<user folder>/<uuid>.<ext>` and stored at
-        # that same path (routes/attachments.py:358), so the basename of
-        # `filepath` is exactly the name on disk.
-        referenced_filenames = {
-            os.path.basename(filepath)
-            for (filepath,) in db.session.query(Attachment.filepath).filter(
-                Attachment.filepath.isnot(None)
-            ).all()
-        }
 
-        for root, dirs, files in os.walk(attachments_dir):
-            for filename in files:
-                if filename in referenced_filenames:
-                    continue
+    for file_path in orphaned_files:
+        try:
+            orphaned_size += os.path.getsize(file_path)
+        except OSError:
+            pass
 
-                file_path = os.path.join(root, filename)
-                orphaned_files.append(file_path)
-                try:
-                    orphaned_size += os.path.getsize(file_path)
-                except OSError:
-                    pass
-    
     results['items'].append({
         'type': 'orphaned_attachments',
         'label': 'Orphaned attachment files',

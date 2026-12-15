@@ -16,7 +16,6 @@ from app import db
 from app.models import Vehicle, ParkingEntry
 from app.utils.timeutils import utc_today
 
-TODAY = utc_today()
 PARKING_URL = '/api/parking'
 
 
@@ -31,7 +30,7 @@ def _vehicle(user_id, name='Golf'):
 def _permit(user_id, vehicle_id, **kwargs):
     fields = dict(
         user_id=user_id, vehicle_id=vehicle_id,
-        date=TODAY - relativedelta(months=1), amount=40, currency='EUR',
+        date=utc_today() - relativedelta(months=1), amount=40, currency='EUR',
         parking_type='permit', title='City Permit', location='City Centre',
         recurring=False, recurrence_type=None, next_due_date=None,
         permit_expires=None,
@@ -54,7 +53,7 @@ def _reload(app, entry_id):
 
 def test_quarterly_permit_schedules_three_months_out(app, client, user, auth_headers):
     """The form offers 'quarterly'; create used to fall through to annual."""
-    expires = TODAY + relativedelta(months=1)
+    expires = utc_today() + relativedelta(months=1)
     with app.app_context():
         vehicle = _vehicle(user.id)
         vehicle_id = vehicle.id
@@ -73,7 +72,7 @@ def test_quarterly_permit_schedules_three_months_out(app, client, user, auth_hea
 
 def test_semi_annual_permit_is_supported(app, client, user, auth_headers):
     """_recurrence_step covers semi_annual; the old chain did not."""
-    expires = TODAY + relativedelta(months=1)
+    expires = utc_today() + relativedelta(months=1)
     with app.app_context():
         vehicle = _vehicle(user.id)
         vehicle_id = vehicle.id
@@ -90,7 +89,7 @@ def test_semi_annual_permit_is_supported(app, client, user, auth_headers):
 
 def test_monthly_permit_unchanged(app, client, user, auth_headers):
     """Regression guard: the frequencies the old chain got right still work."""
-    expires = TODAY + relativedelta(months=1)
+    expires = utc_today() + relativedelta(months=1)
     with app.app_context():
         vehicle = _vehicle(user.id)
         vehicle_id = vehicle.id
@@ -109,12 +108,12 @@ def test_monthly_permit_unchanged(app, client, user, auth_headers):
 
 def test_next_due_date_can_be_edited(app, client, user, auth_headers):
     """"Update date" — previously impossible: no alias mapped it."""
-    chosen = TODAY + relativedelta(months=4)
+    chosen = utc_today() + relativedelta(months=4)
     with app.app_context():
         vehicle = _vehicle(user.id)
         entry = _permit(user.id, vehicle.id, recurring=True,
                         recurrence_type='monthly',
-                        next_due_date=TODAY + relativedelta(months=1))
+                        next_due_date=utc_today() + relativedelta(months=1))
         entry_id = entry.id
 
     resp = client.put(f'{PARKING_URL}/{entry_id}',
@@ -132,7 +131,7 @@ def test_turning_recurring_off_clears_next_due_date(app, client, user, auth_head
         vehicle = _vehicle(user.id)
         entry = _permit(user.id, vehicle.id, recurring=True,
                         recurrence_type='monthly',
-                        next_due_date=TODAY + relativedelta(months=1))
+                        next_due_date=utc_today() + relativedelta(months=1))
         entry_id = entry.id
 
     client.put(f'{PARKING_URL}/{entry_id}', json={'recurring': False},
@@ -144,7 +143,7 @@ def test_turning_recurring_off_clears_next_due_date(app, client, user, auth_head
 def test_turning_recurring_on_schedules_a_future_date(app, client, user, auth_headers):
     with app.app_context():
         vehicle = _vehicle(user.id)
-        entry = _permit(user.id, vehicle.id, date=TODAY - relativedelta(years=2))
+        entry = _permit(user.id, vehicle.id, date=utc_today() - relativedelta(years=2))
         entry_id = entry.id
 
     client.put(f'{PARKING_URL}/{entry_id}',
@@ -153,16 +152,16 @@ def test_turning_recurring_on_schedules_a_future_date(app, client, user, auth_he
 
     entry = _reload(app, entry_id)
     assert entry.next_due_date is not None
-    assert entry.next_due_date > TODAY
+    assert entry.next_due_date > utc_today()
 
 
 def test_changing_frequency_reschedules(app, client, user, auth_headers):
-    far_off = TODAY + relativedelta(months=11)
+    far_off = utc_today() + relativedelta(months=11)
     with app.app_context():
         vehicle = _vehicle(user.id)
         entry = _permit(user.id, vehicle.id, recurring=True,
                         recurrence_type='annual', next_due_date=far_off,
-                        permit_expires=TODAY)
+                        permit_expires=utc_today())
         entry_id = entry.id
 
     client.put(f'{PARKING_URL}/{entry_id}', json={'recurrence_type': 'monthly'},
@@ -170,17 +169,17 @@ def test_changing_frequency_reschedules(app, client, user, auth_headers):
 
     entry = _reload(app, entry_id)
     assert entry.next_due_date != far_off
-    assert TODAY < entry.next_due_date <= TODAY + relativedelta(months=1)
+    assert utc_today() < entry.next_due_date <= utc_today() + relativedelta(months=1)
 
 
 def test_moving_permit_expiry_reschedules_the_series(app, client, user, auth_headers):
     """Renewing a permit shifts when the next renewal is due."""
-    new_expiry = TODAY + relativedelta(months=6)
+    new_expiry = utc_today() + relativedelta(months=6)
     with app.app_context():
         vehicle = _vehicle(user.id)
         entry = _permit(user.id, vehicle.id, recurring=True,
-                        recurrence_type='monthly', permit_expires=TODAY,
-                        next_due_date=TODAY + relativedelta(days=1))
+                        recurrence_type='monthly', permit_expires=utc_today(),
+                        next_due_date=utc_today() + relativedelta(days=1))
         entry_id = entry.id
 
     client.put(f'{PARKING_URL}/{entry_id}',
@@ -197,7 +196,7 @@ def test_non_boolean_recurrence_is_rejected_without_changing_schedule(app, clien
         vehicle = _vehicle(user.id)
         entry = _permit(user.id, vehicle.id, recurring=True,
                         recurrence_type='monthly',
-                        next_due_date=TODAY + relativedelta(months=1))
+                        next_due_date=utc_today() + relativedelta(months=1))
         entry_id = entry.id
 
     response = client.put(f'{PARKING_URL}/{entry_id}', json={'recurring': ''},
@@ -207,17 +206,17 @@ def test_non_boolean_recurrence_is_rejected_without_changing_schedule(app, clien
 
     entry = _reload(app, entry_id)
     assert entry.recurring is True
-    assert entry.next_due_date == TODAY + relativedelta(months=1)
+    assert entry.next_due_date == utc_today() + relativedelta(months=1)
 
 
 # --- invariants ------------------------------------------------------------------
 
 def test_editing_other_fields_leaves_the_schedule_alone(app, client, user, auth_headers):
-    scheduled = TODAY + relativedelta(months=7)
+    scheduled = utc_today() + relativedelta(months=7)
     with app.app_context():
         vehicle = _vehicle(user.id)
         entry = _permit(user.id, vehicle.id, recurring=True,
-                        recurrence_type='annual', permit_expires=TODAY,
+                        recurrence_type='annual', permit_expires=utc_today(),
                         next_due_date=scheduled)
         entry_id = entry.id
 
@@ -225,7 +224,7 @@ def test_editing_other_fields_leaves_the_schedule_alone(app, client, user, auth_
         f'{PARKING_URL}/{entry_id}',
         json={'notes': 'renewed at the kiosk', 'amount': 45.5,
               'recurring': True, 'recurrence_type': 'annual',
-              'permit_expires': TODAY.isoformat()},
+              'permit_expires': utc_today().isoformat()},
         headers=auth_headers(user.id),
     )
     assert resp.status_code == 200, resp.data[:200]
@@ -236,7 +235,7 @@ def test_editing_other_fields_leaves_the_schedule_alone(app, client, user, auth_
 
 
 def test_explicit_next_due_date_wins_over_recompute(app, client, user, auth_headers):
-    chosen = TODAY + relativedelta(months=9)
+    chosen = utc_today() + relativedelta(months=9)
     with app.app_context():
         vehicle = _vehicle(user.id)
         entry = _permit(user.id, vehicle.id)

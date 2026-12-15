@@ -17,6 +17,7 @@ import pytest
 from app import db
 from app.models import Backup, BackupSchedule, Vehicle
 from app.routes import backup
+from tests.streamed_response import remote_file
 
 PASSPHRASE = 'independent backup secret 2026!'
 
@@ -226,8 +227,7 @@ def test_remote_restore_authenticates_before_saving_or_parsing(client, user, aut
     with crypto.protect_stream(archive, PASSPHRASE) as encrypted: data = encrypted.read()
     monkeypatch.setattr(backup, '_is_allowed_webdav_url', lambda url: True)
     monkeypatch.setattr(backup, '_resolve_webdav_auth', lambda *a: (('user', 'password'), None))
-    class Response: status_code = 200; content = data
-    monkeypatch.setattr(backup, '_safe_webdav_request', lambda *a, **kw: Response())
+    monkeypatch.setattr(backup, '_safe_webdav_request', lambda *a, **kw: remote_file(data))
     headers = auth_headers(user.id)
     payload = {'filename': 'remote.zip.gcb', 'url': 'https://backup.invalid', 'passphrase': 'wrong passphrase 123'}
     response = client.post('/api/backup/external/restore', headers=headers, json=payload)

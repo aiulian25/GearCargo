@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { AuthProvider } from '../contexts/AuthContext'
 import Login from '../pages/auth/Login'
 import { translations } from '../i18n/translations'
@@ -29,6 +29,9 @@ function translate(key) {
 const LOGIN_PATH = '/login'
 const HOME_PATH = '/'
 const HOME_PAGE_TEXT = 'Signed in'
+const PROFILE_PATH = '/settings/profile'
+const PASSWORD_TAB_SIGN_IN = '/login?profileTab=password'
+const PASSWORD_TAB_ADDRESS = '/settings/profile#password'
 const LOGIN_ENDPOINT = '/auth/login'
 const UNAUTHENTICATED_STATUS = 401
 const EMAIL = 'driver@example.invalid'
@@ -42,13 +45,19 @@ const SIGN_IN_BUTTON = translations.en.auth.login.toUpperCase()
 
 const expectedBody = (codes = {}) => ({ email: EMAIL, password: PASSWORD, totp_code: null, backup_code: null, ...codes })
 
-const mount = () => act(async () => {
+function ProfileAddress() {
+  const location = useLocation()
+  return <p>{location.pathname + location.hash}</p>
+}
+
+const mount = (address = LOGIN_PATH) => act(async () => {
   render(
-    <MemoryRouter initialEntries={[LOGIN_PATH]}>
+    <MemoryRouter initialEntries={[address]}>
       <AuthProvider>
         <Routes>
           <Route path={LOGIN_PATH} element={<Login />} />
           <Route path={HOME_PATH} element={<p>{HOME_PAGE_TEXT}</p>} />
+          <Route path={PROFILE_PATH} element={<ProfileAddress />} />
         </Routes>
       </AuthProvider>
     </MemoryRouter>,
@@ -95,6 +104,14 @@ it('signs in with the email and password alone', async () => {
   expect(await screen.findByText(HOME_PAGE_TEXT)).toBeTruthy()
   expect(api.post).toHaveBeenCalledTimes(1)
   expect(api.post).toHaveBeenCalledWith(LOGIN_ENDPOINT, expectedBody())
+})
+
+it('lands on the linked profile tab after signing in', async () => {
+  api.post.mockResolvedValueOnce(SIGNED_IN_RESPONSE)
+  await mount(PASSWORD_TAB_SIGN_IN)
+  await submitPassword()
+
+  expect(await screen.findByText(PASSWORD_TAB_ADDRESS)).toBeTruthy()
 })
 
 it('sends an authenticator code as totp_code', async () => {

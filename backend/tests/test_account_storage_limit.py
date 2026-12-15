@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 import zipfile
 
@@ -13,6 +14,7 @@ from app.models import Attachment, Backup, BackupSchedule, User
 from app.routes import backup
 from app.services import account_storage
 from app.services.account_storage import BYTES_PER_MEGABYTE, LIMIT_REACHED_CODE
+from tests.streamed_response import remote_file
 
 LIMIT_MEGABYTES = 1
 LIMIT_BYTES = LIMIT_MEGABYTES * BYTES_PER_MEGABYTE
@@ -33,6 +35,13 @@ GENERATED_BACKUP_REQUESTS = [
     ('/api/backup/run-now', {'include_attachments': False}),
     ('/api/backup/export', {'format': 'zip', 'include_attachments': False, 'save_to_storage': True}),
 ]
+REMOTE_RESTORE_REQUEST = {'filename': 'remote.zip', 'url': 'https://backup.invalid'}
+SECOND_WRITER_FILE = 'second-writer.bin'
+SECOND_WRITER_BYTES = LIMIT_BYTES // 2
+# With the account's lock held by the first writer the second cannot finish; the first waits this long for it.
+SECOND_WRITER_WAIT_SECONDS = 0.5
+# The reproduction of audit C-01: two writes that each fit a 1 MB limit, and together do not.
+AUDIT_WRITE_BYTES = 614_400
 
 
 @pytest.fixture(autouse=True)
@@ -77,6 +86,52 @@ def account(name, is_admin=False):
     db.session.add(created)
     db.session.commit()
     return created
+
+
+def serve_remote_archive(monkeypatch, archive):
+    monkeypatch.setattr(backup, '_is_allowed_webdav_url', lambda url: True)
+    monkeypatch.setattr(backup, '_resolve_webdav_auth', lambda *args: (('user', 'password'), None))
+    monkeypatch.setattr(backup, '_safe_webdav_request', lambda *args, **kwargs: remote_file(archive))
+
+
+def generated_backup_request(url, payload):
+    return lambda client, headers, archive: client.post(url, headers=headers, json=payload)
+
+
+def race_second_writer(app, monkeypatch, user_id, setting, size):
+    """A second writer of the same account, started the moment the first has read what the account keeps.
+
+    That is the window of audit C-01: neither file is on disk yet, so both writers used to be admitted.
+    Returns the thread and the list that receives whether the second writer was admitted.
+    """
+    admitted = []
+    writer_account = SimpleNamespace(id=user_id, is_admin=False)
+    target = Path(app.config[setting]) / str(user_id) / SECOND_WRITER_FILE
+
+    def write():
+        with app.app_context():
+            try:
+                with account_storage.reserved_room(writer_account, size):
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(bytes(size))
+            except account_storage.StorageLimitReached:
+                admitted.append(False)
+                return
+            admitted.append(True)
+
+    second_writer = threading.Thread(target=write)
+    count_kept_bytes = account_storage.used_bytes
+
+    def count_then_let_the_second_writer_in(counted_user_id):
+        used = count_kept_bytes(counted_user_id)
+        first_writer_is_counting = second_writer.ident is None
+        if first_writer_is_counting:
+            second_writer.start()
+            second_writer.join(SECOND_WRITER_WAIT_SECONDS)
+        return used
+
+    monkeypatch.setattr(account_storage, 'used_bytes', count_then_let_the_second_writer_in)
+    return second_writer, admitted
 
 
 @pytest.mark.parametrize('spare, status, code, kept', [
@@ -170,13 +225,9 @@ def test_a_remote_restore_that_does_not_fit_keeps_no_copy_and_restores_nothing(a
     archive = backup_with_receipt(user, tmp_path)
     target = account('restored')
     folder = fill(app, 'BACKUP_FOLDER', target.id, len(archive) - 1)
-    monkeypatch.setattr(backup, '_is_allowed_webdav_url', lambda url: True)
-    monkeypatch.setattr(backup, '_resolve_webdav_auth', lambda *args: (('user', 'password'), None))
-    monkeypatch.setattr(backup, '_safe_webdav_request',
-                        lambda *args, **kwargs: SimpleNamespace(status_code=200, content=archive))
+    serve_remote_archive(monkeypatch, archive)
 
-    response = client.post(EXTERNAL_RESTORE_URL, headers=auth_headers(target.id),
-                           json={'filename': 'remote.zip', 'url': 'https://backup.invalid'})
+    response = client.post(EXTERNAL_RESTORE_URL, headers=auth_headers(target.id), json=REMOTE_RESTORE_REQUEST)
 
     assert_refused(response)
     assert [path.name for path in folder.iterdir()] == [FILLER]
@@ -200,9 +251,52 @@ def test_administrators_and_a_limit_of_zero_are_not_limited(app, client, user, a
 def test_a_file_that_replaces_another_counts_only_what_it_adds(app, user):
     replaced = fill(app, 'BACKUP_FOLDER', user.id, 0) / FILLER
 
-    account_storage.ensure_room(user, LIMIT_BYTES, replacing=replaced)
+    with account_storage.reserved_room(user, LIMIT_BYTES, replacing=replaced):
+        pass
     with pytest.raises(account_storage.StorageLimitReached):
-        account_storage.ensure_room(user, LIMIT_BYTES + 1, replacing=replaced)
+        with account_storage.reserved_room(user, LIMIT_BYTES + 1, replacing=replaced):
+            pass
+
+
+def test_two_simultaneous_writes_that_each_fit_are_not_both_admitted(app, user, monkeypatch):
+    first_file = Path(app.config['UPLOAD_FOLDER']) / str(user.id) / FILLER
+    first_file.parent.mkdir(parents=True)
+    second_writer, second_admitted = race_second_writer(app, monkeypatch, user.id, 'BACKUP_FOLDER',
+                                                        AUDIT_WRITE_BYTES)
+
+    with account_storage.reserved_room(user, AUDIT_WRITE_BYTES):
+        first_file.write_bytes(bytes(AUDIT_WRITE_BYTES))
+    second_writer.join()
+
+    assert second_admitted == [False]
+    assert account_storage.used_bytes(user.id) == AUDIT_WRITE_BYTES
+
+
+@pytest.mark.parametrize('second_writer_setting, status, send', [
+    ('BACKUP_FOLDER', 201, lambda client, headers, archive: upload_attachment(client, headers)),
+    ('UPLOAD_FOLDER', 200, lambda client, headers, archive: upload_backup(client, headers, archive, 'parked.zip')),
+    *[('UPLOAD_FOLDER', 200, generated_backup_request(url, payload)) for url, payload in GENERATED_BACKUP_REQUESTS],
+    ('BACKUP_FOLDER', 200, lambda client, headers, archive:
+     client.post(IMPORT_URL, headers=headers, data={'file': (BytesIO(archive), 'backup.zip')})),
+    ('UPLOAD_FOLDER', 200, lambda client, headers, archive:
+     client.post(EXTERNAL_RESTORE_URL, headers=headers, json=REMOTE_RESTORE_REQUEST)),
+], ids=['attachment', 'stored-upload', 'run-now', 'export-and-store', 'restore', 'remote-restore'])
+def test_a_request_and_a_simultaneous_writer_cannot_both_take_the_last_room(
+        app, client, user, auth_headers, tmp_path, monkeypatch, second_writer_setting, status, send):
+    archive = backup_with_receipt(user, tmp_path)
+    target = account('restored')
+    headers = auth_headers(target.id)
+    fill(app, second_writer_setting, target.id, SECOND_WRITER_BYTES)
+    serve_remote_archive(monkeypatch, archive)
+    second_writer, second_admitted = race_second_writer(app, monkeypatch, target.id, second_writer_setting,
+                                                        SECOND_WRITER_BYTES)
+
+    response = send(client, headers, archive)
+    second_writer.join()
+
+    assert response.status_code == status, response.json
+    assert second_admitted == [False]
+    assert account_storage.used_bytes(target.id) <= LIMIT_BYTES
 
 
 def test_administrators_see_what_each_account_keeps(app, client, user, auth_headers):

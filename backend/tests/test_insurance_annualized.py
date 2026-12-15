@@ -9,8 +9,6 @@ from app.models import User, Vehicle
 from app.models.insurance import InsurancePolicy
 from app.utils.timeutils import utc_today
 
-TODAY = utc_today()
-
 
 @pytest.fixture(autouse=True)
 def _no_fx(monkeypatch):
@@ -33,8 +31,8 @@ def _mk_policy(user_id, vehicle_id, premium, frequency):
     p = InsurancePolicy(
         user_id=user_id, vehicle_id=vehicle_id, provider='Aviva',
         policy_number='POL', premium=premium, payment_frequency=frequency,
-        currency='GBP', status='active', start_date=TODAY - timedelta(days=30),
-        end_date=TODAY + timedelta(days=335))
+        currency='GBP', status='active', start_date=utc_today() - timedelta(days=30),
+        end_date=utc_today() + timedelta(days=335))
     db.session.add(p)
     db.session.commit()
     return p

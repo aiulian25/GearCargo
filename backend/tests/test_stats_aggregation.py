@@ -27,8 +27,6 @@ from app.models.reminder import Reminder
 from app.models.attachment import Attachment
 from app.utils.timeutils import utc_today
 
-TODAY = utc_today()
-
 
 def _mk(currency="GBP"):
     u = User(username="statsu", email="stats@example.com", is_active=True, currency=currency)
@@ -46,9 +44,9 @@ def test_fuel_stats(app, client, auth_headers):
         uid, vid = _mk(currency="GBP")
         db.session.add_all([
             FuelEntry(user_id=uid, vehicle_id=vid, currency="GBP", total_price=50,
-                      liters=40, fuel_efficiency=8.0, trip_distance=500, price_per_liter=1.25, date=TODAY),
+                      liters=40, fuel_efficiency=8.0, trip_distance=500, price_per_liter=1.25, date=utc_today()),
             FuelEntry(user_id=uid, vehicle_id=vid, currency="GBP", total_price=30,
-                      liters=20, fuel_efficiency=None, price_per_liter=None, date=TODAY),
+                      liters=20, fuel_efficiency=None, price_per_liter=None, date=utc_today()),
         ])
         db.session.commit()
 
@@ -70,11 +68,11 @@ def test_service_stats(app, client, auth_headers):
         uid, vid = _mk()
         db.session.add_all([
             ServiceEntry(user_id=uid, vehicle_id=vid, service_type="oil_change",
-                         amount=100, labor_cost=40, parts_cost=60, date=TODAY),
+                         amount=100, labor_cost=40, parts_cost=60, date=utc_today()),
             ServiceEntry(user_id=uid, vehicle_id=vid, service_type="oil_change",
-                         amount=50, labor_cost=20, parts_cost=30, date=TODAY),
+                         amount=50, labor_cost=20, parts_cost=30, date=utc_today()),
             ServiceEntry(user_id=uid, vehicle_id=vid, service_type=None,
-                         amount=25, labor_cost=0, parts_cost=0, date=TODAY),
+                         amount=25, labor_cost=0, parts_cost=0, date=utc_today()),
         ])
         db.session.commit()
 
@@ -94,13 +92,13 @@ def test_repair_stats(app, client, auth_headers):
         uid, vid = _mk()
         db.session.add_all([
             RepairEntry(user_id=uid, vehicle_id=vid, repair_types=["brakes", "suspension"],
-                        amount=200, severity="high", under_warranty=False, date=TODAY),
+                        amount=200, severity="high", under_warranty=False, date=utc_today()),
             RepairEntry(user_id=uid, vehicle_id=vid, repair_types=["brakes"],
-                        amount=100, severity="low", under_warranty=True, date=TODAY),
+                        amount=100, severity="low", under_warranty=True, date=utc_today()),
             RepairEntry(user_id=uid, vehicle_id=vid, repair_type="engine", repair_types=None,
-                        amount=50, severity="unknownsev", under_warranty=False, date=TODAY),
+                        amount=50, severity="unknownsev", under_warranty=False, date=utc_today()),
             RepairEntry(user_id=uid, vehicle_id=vid, repair_type=None, repair_types=None,
-                        amount=10, severity=None, under_warranty=False, date=TODAY),
+                        amount=10, severity=None, under_warranty=False, date=utc_today()),
         ])
         db.session.commit()
 
@@ -145,13 +143,13 @@ def test_parking_stats(app, client, auth_headers):
         uid, vid = _mk()
         db.session.add_all([
             ParkingEntry(user_id=uid, vehicle_id=vid, parking_type="street", amount=5,
-                         duration_minutes=60, location="Downtown", date=TODAY),
+                         duration_minutes=60, location="Downtown", date=utc_today()),
             ParkingEntry(user_id=uid, vehicle_id=vid, parking_type="street", amount=3,
-                         duration_minutes=30, location="Downtown", date=TODAY),
+                         duration_minutes=30, location="Downtown", date=utc_today()),
             ParkingEntry(user_id=uid, vehicle_id=vid, parking_type="garage", amount=10,
-                         duration_minutes=120, location="Mall", date=TODAY),
+                         duration_minutes=120, location="Mall", date=utc_today()),
             ParkingEntry(user_id=uid, vehicle_id=vid, parking_type=None, amount=2,
-                         duration_minutes=None, location=None, date=TODAY),
+                         duration_minutes=None, location=None, date=utc_today()),
         ])
         db.session.commit()
 
@@ -177,16 +175,16 @@ def test_insurance_stats(app, client, auth_headers):
         db.session.add_all([
             InsurancePolicy(user_id=uid, vehicle_id=vid, currency="GBP", provider="Acme", policy_type="auto",
                             premium=1200, status="active",
-                            start_date=TODAY - timedelta(days=100), end_date=TODAY + timedelta(days=100)),
+                            start_date=utc_today() - timedelta(days=100), end_date=utc_today() + timedelta(days=100)),
             InsurancePolicy(user_id=uid, vehicle_id=vid, currency="GBP", provider="Beta", policy_type="auto",
                             premium=600, status="active",
-                            start_date=TODAY - timedelta(days=10), end_date=TODAY + timedelta(days=15)),
+                            start_date=utc_today() - timedelta(days=10), end_date=utc_today() + timedelta(days=15)),
             InsurancePolicy(user_id=uid, vehicle_id=vid, currency="GBP", provider="Acme", policy_type="home",
                             premium=300, status="active",
-                            start_date=TODAY - timedelta(days=400), end_date=TODAY - timedelta(days=40)),
+                            start_date=utc_today() - timedelta(days=400), end_date=utc_today() - timedelta(days=40)),
             InsurancePolicy(user_id=uid, vehicle_id=vid, currency="GBP", provider="Acme", policy_type="auto",
                             premium=999, status="cancelled",
-                            start_date=TODAY - timedelta(days=10), end_date=TODAY + timedelta(days=200)),
+                            start_date=utc_today() - timedelta(days=10), end_date=utc_today() + timedelta(days=200)),
         ])
         db.session.commit()
 
@@ -210,13 +208,13 @@ def test_reminder_stats(app, client, auth_headers):
         uid, vid = _mk()
         db.session.add_all([
             Reminder(user_id=uid, vehicle_id=vid, title="a", reminder_type="maintenance",
-                     completed=True, dismissed=False, due_date=TODAY - timedelta(days=5)),
+                     completed=True, dismissed=False, due_date=utc_today() - timedelta(days=5)),
             Reminder(user_id=uid, vehicle_id=vid, title="b", reminder_type="maintenance",
-                     completed=False, dismissed=False, due_date=TODAY + timedelta(days=5)),
+                     completed=False, dismissed=False, due_date=utc_today() + timedelta(days=5)),
             Reminder(user_id=uid, vehicle_id=vid, title="c", reminder_type="insurance",
-                     completed=False, dismissed=False, due_date=TODAY - timedelta(days=3)),
+                     completed=False, dismissed=False, due_date=utc_today() - timedelta(days=3)),
             Reminder(user_id=uid, vehicle_id=vid, title="d", reminder_type=None,
-                     completed=False, dismissed=True, due_date=TODAY - timedelta(days=10)),
+                     completed=False, dismissed=True, due_date=utc_today() - timedelta(days=10)),
         ])
         db.session.commit()
 

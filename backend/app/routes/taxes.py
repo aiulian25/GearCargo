@@ -93,6 +93,8 @@ def create_tax_entry(current_user):
         payload, status = invalid_field_response(invalid)
         return jsonify(payload), status
 
+    recorded_as_paid = data.get('status', TaxEntry.STATUS_PAID) == TaxEntry.STATUS_PAID
+
     # Parse next due date for recurring
     next_due_date = None
     if data.get('next_due_date'):
@@ -102,10 +104,8 @@ def create_tax_entry(current_user):
             payload, status = invalid_field_response(invalid)
             return jsonify(payload), status
     elif data.get('recurring'):
-        # Auto-calculate next due date — use due_date if set, otherwise entry_date
         from dateutil.relativedelta import relativedelta
-        from app.services import _first_occurrence_after
-        base = due_date or entry_date
+        from app.services import _next_tax_payment
         recurrence_type = data.get('recurrence_type', 'monthly')
         if recurrence_type == 'monthly':
             step = relativedelta(months=1)
@@ -115,7 +115,7 @@ def create_tax_entry(current_user):
             step = relativedelta(months=6)
         else:  # annual
             step = relativedelta(years=1)
-        next_due_date = _first_occurrence_after(base, step, utc_today())
+        next_due_date = _next_tax_payment(entry_date, due_date, step, recorded_as_paid, utc_today())
     
     # Validate insurance_policy_id if provided
     insurance_policy_id = None
@@ -139,9 +139,9 @@ def create_tax_entry(current_user):
         tax_type=data['tax_type'],
         tax_year=data.get('tax_year') or entry_date.year,
         tax_period=data.get('tax_period'),
-        status=data.get('status', 'paid'),
+        status=data.get('status', TaxEntry.STATUS_PAID),
         due_date=due_date,
-        paid_date=entry_date if data.get('status', 'paid') == 'paid' else None,
+        paid_date=entry_date if recorded_as_paid else None,
         reference_number=data.get('reference_number'),
         notes=data.get('notes'),
         recurring=data.get('recurring', False),
@@ -151,10 +151,17 @@ def create_tax_entry(current_user):
         insurance_policy_id=insurance_policy_id,
     )
     
+    replaced_series = []
+    if entry.recurring:
+        from app.services import _end_recurring_taxes
+        replaced_series = _end_recurring_taxes(vehicle.id, entry.tax_type)
+
     db.session.add(entry)
     commit_mutation()
-    
+
     sync_entry_to_calendar_safe(current_user, 'tax', entry, 'create')
+    for ended_series in replaced_series:
+        sync_entry_to_calendar_safe(current_user, 'tax', ended_series, 'update')
 
     return jsonify({
         'message': 'Tax entry created',
@@ -267,9 +274,15 @@ def update_tax_entry(current_user, entry_id):
         entry.next_due_date = None      # same settlement as cancel_tax_entry
     elif (turned_on or frequency_changed) and 'next_due_date' not in data:
         # An explicit next_due_date in the payload always wins (above).
-        from app.services import _next_future_occurrence
-        entry.next_due_date = _next_future_occurrence(
-            entry.due_date or entry.date, entry.recurrence_type)
+        from app.services import _next_tax_payment, _recurrence_step
+        entry.next_due_date = _next_tax_payment(
+            entry.date, entry.due_date, _recurrence_step(entry.recurrence_type),
+            entry.status == TaxEntry.STATUS_PAID)
+
+    replaced_series = []
+    if turned_on:
+        from app.services import _end_recurring_taxes
+        replaced_series = _end_recurring_taxes(entry.vehicle_id, entry.tax_type, replaced_by=entry)
 
     # insurance_policy_id — ownership-validated (kept from the original handler).
     if 'insurance_policy_id' in data:
@@ -287,6 +300,8 @@ def update_tax_entry(current_user, entry_id):
     commit_mutation()
 
     sync_entry_to_calendar_safe(current_user, 'tax', entry, 'update')
+    for ended_series in replaced_series:
+        sync_entry_to_calendar_safe(current_user, 'tax', ended_series, 'update')
 
     return jsonify({
         'message': 'Tax entry updated',

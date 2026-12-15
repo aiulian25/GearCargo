@@ -7,9 +7,9 @@ import { useAuth } from '../../contexts/AuthContext'
 import { useTranslation } from '../../contexts/LanguageContext'
 import { useBackgroundSync } from '../../hooks/useBackgroundSync'
 import { notifyPendingCleanup } from '../../utils/deletionFeedback'
+import { secondFactorFields } from '../../utils/secondFactor'
 import { serverMessage } from '../../utils/serverMessage'
 
-const AUTHENTICATOR_CODE_PATTERN = /^\d{6}$/
 const SIGN_IN_PATH = '/login'
 const OFFLINE_CHANGES_PATH = '/settings#offline-changes'
 const TOO_MANY_REQUESTS_STATUS = 429
@@ -17,13 +17,6 @@ const SERVICE_UNAVAILABLE_STATUS = 503
 const AUTH_UNAVAILABLE_CODE = 'AUTH_UNAVAILABLE'
 const SERVER_BUSY_CODE = 'SERVER_BUSY'
 const CODE_INVALID_MESSAGE_KEY = 'profile.deleteAccountCodeInvalid'
-
-// Six digits are an authenticator code; anything else is tried as a backup code.
-function secondFactorFields(code) {
-  const value = code.trim()
-  if (!value) return {}
-  return AUTHENTICATOR_CODE_PATTERN.test(value) ? { totp_code: value } : { backup_code: value }
-}
 
 // This 503 arrives either before the deletion ran or after it committed, when
 // saving the browser session failed. Staying signed in is right either way: once

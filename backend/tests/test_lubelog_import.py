@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 import pytest
 
 from app import db
-from app.models import InsurancePolicy, User, Vehicle
+from app.models import InsurancePolicy, Reminder, User, Vehicle
 from app.services.lubelog_import import import_lubelog_to_gearcargo
 
 
@@ -181,6 +181,100 @@ def test_the_counter_is_always_reported(app):
 
         assert result['imported']['skipped_unmatched_policies'] == 0
         assert result['imported']['skipped_unmatched_records'] == 0
+
+
+# ---------------------------------------------------------------------------
+# Audit C-02 — a reminder whose vehicle is not in the backup passed through
+# map_to_gearcargo and was dropped by the import loop, which counted only
+# policies: the result reported nothing unmatched and carried no warning.
+# ---------------------------------------------------------------------------
+
+UNMATCHED_REFERENCE_CODE = 'unmatched_reference'
+REMINDERS_COLLECTION = 'reminders'
+LUBELOG_IMPORT_URL = '/api/backup/import/lubelog'
+
+
+def _reminder_record(record_id, vehicle_id, description='Oil change due'):
+    """A LubeLogger reminderrecord: classify_documents knows it by ReminderMileageInterval."""
+    return {
+        '_id': record_id, 'VehicleId': vehicle_id, 'Description': description,
+        'Date': datetime(2027, 3, 1), 'ReminderMileageInterval': 'Other',
+    }
+
+
+def _unmatched_reminder_warnings(imported):
+    return [warning for warning in imported['warnings']
+            if (warning['code'], warning['path']) == (UNMATCHED_REFERENCE_CODE, REMINDERS_COLLECTION)]
+
+
+def test_a_reminder_for_a_missing_vehicle_is_dropped_counted_and_named(app):
+    with app.app_context():
+        user = _make_user('reminder-orphan@example.com')
+        archive = _lubelog_zip([VEHICLE_ONE, _reminder_record(20, vehicle_id=2)])
+
+        result = import_lubelog_to_gearcargo(user, archive, merge_mode='merge',
+                                             distance_unit='km')
+
+        assert result.get('error') is None, result
+        imported = result['imported']
+        assert imported['reminders'] == 0
+        assert Reminder.query.count() == 0                    # not pinned onto the Golf
+        assert imported['skipped_unmatched_records'] == 1     # was: 0
+        [warning] = _unmatched_reminder_warnings(imported)    # was: no warning
+        assert warning['message'].endswith(': 1.')
+
+
+def test_only_the_reminders_without_a_vehicle_are_dropped(app):
+    with app.app_context():
+        user = _make_user('reminder-mixed@example.com')
+        archive = _lubelog_zip([
+            VEHICLE_ONE,
+            _reminder_record(20, vehicle_id=1, description='MOT due'),
+            _reminder_record(21, vehicle_id=2),
+            _reminder_record(22, vehicle_id=3),
+            _insurance_record(10, vehicle_id=2),  # map_to_gearcargo's own count, added to the reminders'
+        ])
+
+        result = import_lubelog_to_gearcargo(user, archive, merge_mode='merge',
+                                             distance_unit='km')
+
+        imported = result['imported']
+        assert imported['reminders'] == 1
+        assert imported['skipped_unmatched_records'] == 3
+        [warning] = _unmatched_reminder_warnings(imported)
+        assert warning['message'].endswith(': 2.')
+
+        reminder = Reminder.query.one()
+        assert reminder.title == 'MOT due'
+        assert reminder.vehicle_id == Vehicle.query.one().id
+
+
+def test_a_reminder_for_a_known_vehicle_imports_without_a_warning(app):
+    with app.app_context():
+        user = _make_user('reminder-match@example.com')
+        archive = _lubelog_zip([VEHICLE_ONE, _reminder_record(20, vehicle_id=1)])
+
+        result = import_lubelog_to_gearcargo(user, archive, merge_mode='merge',
+                                             distance_unit='km')
+
+        imported = result['imported']
+        assert imported['reminders'] == 1
+        assert imported['skipped_unmatched_records'] == 0
+        assert _unmatched_reminder_warnings(imported) == []
+
+
+def test_the_import_response_reports_the_dropped_reminder(app, client, user, auth_headers):
+    archive = _lubelog_zip([VEHICLE_ONE, _reminder_record(20, vehicle_id=2)])
+
+    response = client.post(LUBELOG_IMPORT_URL, headers=auth_headers(user.id),
+                           data={'file': (archive, 'lubelog.zip'), 'distance_unit': 'km'},
+                           content_type='multipart/form-data')
+
+    assert response.status_code == 200, response.get_json()
+    imported = response.get_json()['imported']
+    assert imported['reminders'] == 0
+    assert imported['skipped_unmatched_records'] == 1
+    assert len(_unmatched_reminder_warnings(imported)) == 1
 
 
 # ---------------------------------------------------------------------------

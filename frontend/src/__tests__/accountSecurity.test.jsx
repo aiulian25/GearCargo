@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { translations } from '../i18n/translations'
+import { LOCATION_SETTINGS_ANCHOR } from '../config/location'
 
-const { api, authApi, auth, navigate, toast, confirm, confirmResult, backgroundSync, useBackgroundSync } = vi.hoisted(() => ({
+const {
+  api, authApi, auth, navigate, routeLocation, toast, confirm, confirmResult, backgroundSync, useBackgroundSync,
+} = vi.hoisted(() => ({
   api: { get: vi.fn() },
   authApi: {
     getAvatars: vi.fn(), getSessions: vi.fn(), revokeSession: vi.fn(),
@@ -10,6 +13,7 @@ const { api, authApi, auth, navigate, toast, confirm, confirmResult, backgroundS
   },
   auth: { user: {}, logout: vi.fn(), updateUser: vi.fn(), refreshUser: vi.fn() },
   navigate: vi.fn(),
+  routeLocation: { state: null, hash: '' },
   toast: Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn() }),
   confirm: vi.fn(),
   confirmResult: { value: true },
@@ -19,7 +23,7 @@ const { api, authApi, auth, navigate, toast, confirm, confirmResult, backgroundS
 
 vi.mock('../services/api', () => ({ default: api, authApi }))
 vi.mock('react-hot-toast', () => ({ default: toast }))
-vi.mock('react-router-dom', () => ({ useNavigate: () => navigate, useLocation: () => ({ state: null }) }))
+vi.mock('react-router-dom', () => ({ useNavigate: () => navigate, useLocation: () => routeLocation }))
 vi.mock('../contexts/AuthContext', () => ({ useAuth: () => auth }))
 vi.mock('../contexts/LanguageContext', () => {
   const t = (key, params = {}) => {
@@ -61,10 +65,17 @@ const PHONE = {
 }
 const PHONE_SIGN_OUT = 'Sign out Chrome · Android'
 const PASSWORD = 'StrongPass123!'
+// The server's sign-in alert e-mails link to these two names (backend/tests/test_login_alert_links.py).
+const PASSWORD_TAB_LINK = '#password'
+const SECURITY_TAB_LINK = '#security'
+const LOCATION_CARD_LINK = `#${LOCATION_SETTINGS_ANCHOR}`
+const UNKNOWN_LINK = '#no-such-tab'
+const NO_LINK = ''
 
 afterEach(cleanup)
 beforeEach(() => {
   vi.clearAllMocks()
+  routeLocation.hash = NO_LINK
   auth.user = { name: 'Driver', email: 'driver@example.com', two_factor_enabled: false }
   authApi.getAvatars.mockResolvedValue({ data: { avatar_history: [] } })
   authApi.getSessions.mockResolvedValue({ data: { sessions: [THIS_LAPTOP, PHONE] } })
@@ -80,6 +91,11 @@ const clickAndSettle = async (element) => {
 }
 
 const typeInto = (element, value) => fireEvent.change(element, { target: { value } })
+
+const openProfileFromLink = async (hash) => {
+  routeLocation.hash = hash
+  await act(async () => { render(<Profile />) })
+}
 
 const openSecurityTab = async () => {
   render(<Profile />)
@@ -321,5 +337,41 @@ describe('account deletion', () => {
     expect(screen.getByText(en.profile.deleteAccountUnsentDrafts, { exact: false })).toBeTruthy()
     typeInto(screen.getByLabelText(en.common.password), PASSWORD)
     expect(submitButton().disabled).toBe(false)
+  })
+})
+
+describe('links that open a tab', () => {
+  it('opens the Password tab from a link that names it', async () => {
+    await openProfileFromLink(PASSWORD_TAB_LINK)
+
+    expect(screen.getByLabelText(en.profile.currentPassword)).toBeTruthy()
+    expect(screen.queryByLabelText(en.profile.displayName)).toBeNull()
+  })
+
+  it('opens the Security tab from a link that names it', async () => {
+    await openProfileFromLink(SECURITY_TAB_LINK)
+
+    await waitFor(() => expect(screen.getByText('Firefox · Linux')).toBeTruthy())
+    expect(screen.queryByLabelText(en.profile.displayName)).toBeNull()
+  })
+
+  it.each([
+    ['no anchor', NO_LINK],
+    ['an anchor inside the first tab', LOCATION_CARD_LINK],
+    ['an unknown anchor', UNKNOWN_LINK],
+  ])('opens the first tab from a link with %s', async (_description, hash) => {
+    await openProfileFromLink(hash)
+
+    expect(screen.getByLabelText(en.profile.displayName)).toBeTruthy()
+    expect(screen.queryByLabelText(en.profile.currentPassword)).toBeNull()
+  })
+
+  it('still lets the person switch tabs after arriving by link', async () => {
+    await openProfileFromLink(PASSWORD_TAB_LINK)
+
+    await clickAndSettle(screen.getByRole('button', { name: en.profile.security }))
+
+    await waitFor(() => expect(screen.getByText('Firefox · Linux')).toBeTruthy())
+    expect(screen.queryByLabelText(en.profile.currentPassword)).toBeNull()
   })
 })

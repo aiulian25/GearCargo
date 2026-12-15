@@ -6,7 +6,7 @@ import { authApi } from '../../services/api'
 
 export default function VerifyEmail() {
   const { t } = useLanguage()
-  const { refreshUser } = useAuth()
+  const { refreshUser, isLoading: sessionCheckPending } = useAuth()
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   
@@ -21,9 +21,14 @@ export default function VerifyEmail() {
       setError(t('auth.noVerificationToken') || 'No verification token provided')
       return
     }
-    
+
+    // The token verifies once. For a signed-in person the app is mounted again when the session
+    // check ends (AccountApp keys it on the user), so a token sent before that was sent twice,
+    // and the refused second send showed "Link Expired" for a link that had just worked.
+    if (sessionCheckPending) return
+
     verifyToken(token)
-  }, [searchParams])
+  }, [searchParams, sessionCheckPending])
   
   const verifyToken = async (token) => {
     try {

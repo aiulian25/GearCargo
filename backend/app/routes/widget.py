@@ -19,6 +19,20 @@ from app.utils.timeutils import utc_today
 
 widget_bp = Blueprint('widget', __name__)
 
+API_KEY_HEADER = 'X-API-Key'
+API_KEY_ENDPOINTS = frozenset({'widget.homepage_widget', 'widget.homepage_vehicles'})
+PRIVATE_AND_NEVER_STORED = 'private, no-store'
+
+
+@widget_bp.after_request
+def keep_api_key_answers_out_of_caches(response):
+    """Audit N-10: caches do not treat the key header as a credential, so one that kept an answer served it to any caller."""
+    if request.endpoint not in API_KEY_ENDPOINTS:
+        return response
+    response.headers['Cache-Control'] = PRIVATE_AND_NEVER_STORED
+    response.vary.add(API_KEY_HEADER)
+    return response
+
 
 def _hash_api_key(raw_key: str) -> str:
     """Return the SHA-256 hex digest of a raw API key (S07)."""
@@ -33,7 +47,7 @@ def api_key_required(f):
     """
     @wraps(f)
     def decorated(*args, **kwargs):
-        api_key = request.headers.get('X-API-Key')
+        api_key = request.headers.get(API_KEY_HEADER)
 
         if not api_key:
             return jsonify({'error': 'API key is required'}), 401

@@ -22,6 +22,7 @@ from app.utils.entryparse import (
 from app.routes.auth import token_required, token_required_query_param
 from app.utils.timeutils import utc_today
 from app.services import account_storage
+from app.services.attachment_files import UPLOAD_TEMPORARY_SUFFIX
 from app.services.decoder_slots import DecoderBusy
 
 attachments_bp = Blueprint('attachments', __name__)
@@ -222,7 +223,7 @@ def _transcode_heic_to_jpeg(src_path, dest_folder):
     """
     from app.services.image_decoder import transcode_jpeg
     unique = f"{uuid.uuid4().hex}.jpg"
-    temp = os.path.join(dest_folder, unique + '.tmp')
+    temp = os.path.join(dest_folder, unique + UPLOAD_TEMPORARY_SUFFIX)
     try:
         transcode_jpeg(src_path, temp)
         os.chmod(temp, 0o640)
@@ -385,8 +386,6 @@ def upload_attachment(current_user):
         if not Vehicle.query.filter_by(id=vehicle_id, user_id=current_user.id).first():
             return jsonify({'error': 'Receipt parent has inconsistent vehicle ownership.', 'code': 'RECEIPT_PARENT_MISMATCH'}), 409
 
-    account_storage.ensure_room(current_user, size)
-
     # Generate unique filename
     original_filename = fit_original_filename(secure_filename(file.filename))
     ext = original_filename.rsplit('.', 1)[1].lower() if '.' in original_filename else ''
@@ -400,9 +399,10 @@ def upload_attachment(current_user):
     filepath = os.path.join(user_folder, unique_filename)
 
     # Write to a temp path first — promoted to the final name only after DB commit
-    temp_path = filepath + '.tmp'
+    temp_path = filepath + UPLOAD_TEMPORARY_SUFFIX
     try:
-        file.save(temp_path)
+        with account_storage.reserved_room(current_user, size):
+            file.save(temp_path)
         os.chmod(temp_path, 0o640)
     except OSError as e:
         current_app.logger.error(

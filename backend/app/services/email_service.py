@@ -1088,6 +1088,11 @@ class PasswordResetEmailService:
 # NEW DEVICE LOGIN ALERT
 # ============================================================
 
+# The web app's Profile page opens the tab named after the "#" (frontend/src/utils/profileTabs.js).
+# Its Security tab holds the sessions and 2FA; the app has no page of its own for security.
+CHANGE_PASSWORD_PATH = '/settings/profile#password'
+ACCOUNT_SECURITY_PATH = '/settings/profile#security'
+
 NEW_LOGIN_ALERT_TEMPLATE = """
 <div class="header" style="background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);">
     <img src="{{ logo_url }}" alt="GearCargo" class="header-logo">
@@ -1258,8 +1263,8 @@ def send_new_login_alert(user, device_info: dict) -> bool:
             location=location,
             isp=isp if isp and isp != 'Private Network' else None,
             logo_url=logo_url,
-            change_password_url=f"{user_domain}/settings/security",
-            settings_url=f"{user_domain}/settings/security"
+            change_password_url=f"{user_domain}{CHANGE_PASSWORD_PATH}",
+            settings_url=f"{user_domain}{ACCOUNT_SECURITY_PATH}"
         )
         
         return EmailService.send_email(
@@ -1360,8 +1365,8 @@ def send_suspicious_location_alert(user, location_info: dict, known_locations: l
             login_time=datetime.now(timezone.utc).strftime('%B %d, %Y at %I:%M %p UTC'),
             known_locations=known_locations_display,
             logo_url=logo_url,
-            change_password_url=f"{user_domain}/settings/security",
-            sessions_url=f"{user_domain}/settings/security"
+            change_password_url=f"{user_domain}{CHANGE_PASSWORD_PATH}",
+            sessions_url=f"{user_domain}{ACCOUNT_SECURITY_PATH}"
         )
         
         return EmailService.send_email(
@@ -1372,6 +1377,80 @@ def send_suspicious_location_alert(user, location_info: dict, known_locations: l
         
     except Exception as e:
         logger.error(f"Failed to send suspicious location alert to {user.email}: {e}")
+        return False
+
+
+# ============================================================
+# PASSKEY ADDED ALERT
+# ============================================================
+
+PASSKEY_ADDED_SUBJECT = 'A Passkey Was Added to Your Account'
+PASSKEY_SETTINGS_PATH = '/settings'
+PASSKEY_ADDED_TIME_FORMAT = '%B %d, %Y at %I:%M %p UTC'
+
+PASSKEY_ADDED_TEMPLATE = """
+<div class="header" style="background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);">
+    <img src="{{ logo_url }}" alt="GearCargo" class="header-logo">
+    <h1>🔑 Passkey Added</h1>
+    <p class="header-subtitle">Security Alert for {{ user_name }}</p>
+</div>
+<div class="content">
+    <p>Hi {{ user_name }},</p>
+    <p style="color: #f1f5f9;">A passkey was added to your GearCargo account. A passkey signs in on its own, without your password or a code.</p>
+
+    <div class="alert-card info">
+        <div class="alert-title">New Passkey</div>
+        <div class="stat-row">
+            <span class="stat-label">Name</span>
+            <span class="stat-value">{{ passkey_name }}</span>
+        </div>
+        <div class="stat-row">
+            <span class="stat-label">Time</span>
+            <span class="stat-value">{{ added_time }}</span>
+        </div>
+        <div class="stat-row">
+            <span class="stat-label">IP Address</span>
+            <span class="stat-value">{{ ip_address }}</span>
+        </div>
+    </div>
+
+    <p style="color: #f1f5f9;">If you added it, you can safely ignore this email.</p>
+    <p style="color: #ef4444; font-weight: 600;">If you did NOT add it:</p>
+    <ol style="color: #94a3b8;">
+        <li><strong>Remove the passkey</strong> in Settings, under Passkeys</li>
+        <li>Change your password</li>
+        <li>Sign out your other devices from your profile</li>
+    </ol>
+
+    <a href="{{ settings_url }}" class="btn" style="background-color: #ef4444;">Review Passkeys</a>
+</div>
+"""
+
+
+def send_passkey_added_alert(user, passkey_name: str, ip_address: str) -> bool:
+    """Audit N-01: tell the account's own address that it has a new way to sign in.
+
+    Not tied to the login-alert preference: a session holder can switch that off.
+    """
+    if not EmailService.is_enabled():
+        return False
+
+    try:
+        user_domain = link_domain_for(user)
+        # Rendered by Jinja, so every value is auto-escaped (M10), the passkey name the
+        # person chose included.
+        content_html = render_template_string(
+            PASSKEY_ADDED_TEMPLATE,
+            user_name=user.display_name or user.username,
+            passkey_name=passkey_name,
+            added_time=datetime.now(timezone.utc).strftime(PASSKEY_ADDED_TIME_FORMAT),
+            ip_address=ip_address,
+            logo_url=f'{user_domain}/icons/logo.png',
+            settings_url=f'{user_domain}{PASSKEY_SETTINGS_PATH}',
+        )
+        return EmailService.send_email(to=user.email, subject=PASSKEY_ADDED_SUBJECT, content_html=content_html)
+    except Exception as error:
+        logger.error('Failed to send passkey alert for user %s: %s', user.id, error)
         return False
 
 

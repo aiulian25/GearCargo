@@ -48,7 +48,7 @@ def _unknown_account_password_hash():
 EMAIL_VERIFICATION_TTL_HOURS = 48
 
 # Lifetime of a password-reset link. A module constant (not just a default arg)
-# so `_password_reset_cooldown_elapsed` can derive the issue time from the
+# so `_reserve_password_reset` can derive the issue time from the
 # stored expiry the way the verification cooldown already does.
 PASSWORD_RESET_TTL_HOURS = 24
 

@@ -6,6 +6,9 @@ import re as _re
 import sys
 
 logger = logging.getLogger(__name__)
+# pypdf passes on what a font's ToUnicode map names, even a lone UTF-16 surrogate. A str holds
+# one, but it has no UTF-8 form: printing the result would fail, and the job with it.
+_SURROGATE_STRIP_TABLE = dict.fromkeys(range(0xD800, 0xE000))
 
 
 def extract_image_text(filepath):
@@ -149,6 +152,7 @@ def extract_pdf_text(filepath):
     reader = PdfReader(filepath)
     text = '\n'.join(page.extract_text() or '' for page in reader.pages[:10])
     text = ''.join(char for char in text if ord(char) >= 32 or char in '\n\t\r')
+    text = text.translate(_SURROGATE_STRIP_TABLE)
     text = _re.sub(r'[ \t]{2,}', ' ', text.strip())
     return _re.sub(r'\n{3,}', '\n\n', text)[:10000] or None
 

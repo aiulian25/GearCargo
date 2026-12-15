@@ -31,6 +31,9 @@ LEASE_RETRY_SECONDS = 0.1
 RETRY_AFTER_SECONDS = 5
 SERVER_BUSY_CODE = 'SERVER_BUSY'
 SERVER_BUSY_MESSAGE = 'The server is busy right now. Try again in a few seconds.'
+NOTHING_TO_RECOVER = 'idle'
+# Where start-up leaves what it recovered (app.extensions), for `flask recover-restores` to report.
+STARTUP_RECOVERY = 'restore_recovery_at_startup'
 _local = threading.local()
 _open_fds = set()
 _fd_lock = threading.Lock()
@@ -445,16 +448,35 @@ def recover_unfinished():
     path = state_root() / 'active.json'
     # Idle starts take no lease; the re-check under the lease covers a concurrent recovery.
     if not path.exists():
-        return 'idle'
+        return NOTHING_TO_RECOVER
     with activity_guard(exclusive=True, pending=True):
         if not path.exists():
-            return 'idle'
+            return NOTHING_TO_RECOVER
         data = json.loads(path.read_text())
         if data.get('version') != JOURNAL_VERSION or not isinstance(data.get('id'), str) or \
                 len(data['id']) != 32 or any(c not in '0123456789abcdef' for c in data['id']):
             raise RuntimeError('Unsupported or invalid restore journal; operator recovery required.')
         _validate_journal_paths(data)
         return recover(Journal(data))
+
+
+def note_startup_recovery(app, outcome):
+    """Keep what start-up recovered for `flask recover-restores`, and say it in the log."""
+    app.extensions[STARTUP_RECOVERY] = outcome
+    if outcome == NOTHING_TO_RECOVER:
+        return
+    app.logger.warning('Restore recovery at start-up resolved an interrupted restore: %s.', outcome)
+
+
+def _reported_outcome(outcome):
+    """What `flask recover-restores` tells the operator, once.
+
+    The command's own process starts the application first, and start-up recovers before any
+    command runs: by then nothing is left to recover, and the answer is what start-up did.
+    """
+    if outcome != NOTHING_TO_RECOVER:
+        return outcome
+    return current_app.extensions.pop(STARTUP_RECOVERY, outcome)
 
 
 def _validate_journal_paths(data):
@@ -562,5 +584,5 @@ def init_restore_coordination(app):
     @app.cli.command('recover-restores')
     def recover_command():
         import click
-        click.echo(recover_unfinished())
+        click.echo(_reported_outcome(recover_unfinished()))
 

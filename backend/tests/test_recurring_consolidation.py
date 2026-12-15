@@ -21,8 +21,6 @@ from app.services import (
 )
 from app.utils.timeutils import utc_today
 
-TODAY = utc_today()
-
 
 def _mk_vehicle(user_id, name='Qashqai'):
     v = Vehicle(user_id=user_id, name=name, make='Nissan', model='Qashqai')
@@ -46,8 +44,8 @@ def test_generated_tax_occurrence_is_not_a_template(app, user):
     """A backfilled occurrence must be a plain paid row (recurring=False)."""
     with app.app_context():
         v = _mk_vehicle(user.id)
-        _mk_recurring_tax(user.id, v.id, TODAY - timedelta(days=40),
-                          next_due=TODAY - timedelta(days=10))
+        _mk_recurring_tax(user.id, v.id, utc_today() - timedelta(days=40),
+                          next_due=utc_today() - timedelta(days=10))
         db.session.commit()
 
         process_recurring_tax_entries(app)
@@ -56,7 +54,7 @@ def test_generated_tax_occurrence_is_not_a_template(app, user):
         assert len(rows) >= 2  # template + at least one generated occurrence
         template, generated = rows[0], rows[1:]
         assert template.recurring is True
-        assert template.next_due_date > TODAY  # advanced into the future
+        assert template.next_due_date > utc_today()  # advanced into the future
         for g in generated:
             assert g.recurring is False
             assert g.next_due_date is None
@@ -68,10 +66,10 @@ def test_duplicate_tax_templates_consolidated(app, client, user, auth_headers):
         v = _mk_vehicle(user.id)
         # Five historical occurrences, ALL wrongly recurring with the same
         # next_due_date (the exact state observed in production).
-        next_due = TODAY + timedelta(days=1)
+        next_due = utc_today() + timedelta(days=1)
         for months_ago in range(5):
             _mk_recurring_tax(user.id, v.id,
-                              TODAY - timedelta(days=30 * (months_ago + 1)),
+                              utc_today() - timedelta(days=30 * (months_ago + 1)),
                               next_due=next_due)
         db.session.commit()
 
@@ -93,11 +91,11 @@ def test_duplicate_parking_templates_consolidated(app, user):
         for months_ago in range(3):
             db.session.add(ParkingEntry(
                 user_id=user.id, vehicle_id=v.id, amount=30,
-                date=TODAY - timedelta(days=30 * (months_ago + 1)),
+                date=utc_today() - timedelta(days=30 * (months_ago + 1)),
                 parking_type='permit', location='Downtown', title='Monthly permit',
                 recurring=True, recurrence_type='monthly',
-                next_due_date=TODAY + timedelta(days=2),
-                permit_expires=TODAY + timedelta(days=2),
+                next_due_date=utc_today() + timedelta(days=2),
+                permit_expires=utc_today() + timedelta(days=2),
             ))
         db.session.commit()
 
@@ -117,11 +115,11 @@ def test_dedupe_duplicate_reminders(app, client, user, auth_headers):
         for _ in range(3):
             db.session.add(Reminder(
                 user_id=user.id, vehicle_id=v.id, title='MOT',
-                due_date=TODAY - timedelta(days=10), reminder_type='inspection'))
+                due_date=utc_today() - timedelta(days=10), reminder_type='inspection'))
         # A DIFFERENT due date is a legitimate separate occurrence — kept.
         db.session.add(Reminder(
             user_id=user.id, vehicle_id=v.id, title='MOT',
-            due_date=TODAY + timedelta(days=300), reminder_type='inspection'))
+            due_date=utc_today() + timedelta(days=300), reminder_type='inspection'))
         db.session.commit()
 
         dedupe_duplicate_reminders(app)
@@ -144,23 +142,23 @@ def test_superseded_service_pointer_not_materialized(app, user):
         v = _mk_vehicle(user.id)
         old = ServiceEntry(
             user_id=user.id, vehicle_id=v.id, amount=100,
-            date=TODAY - timedelta(days=400), service_type='inspection',
-            title='MOT', next_due_date=TODAY - timedelta(days=35))
+            date=utc_today() - timedelta(days=400), service_type='inspection',
+            title='MOT', next_due_date=utc_today() - timedelta(days=35))
         newer = ServiceEntry(
             user_id=user.id, vehicle_id=v.id, amount=100,
-            date=TODAY - timedelta(days=30), service_type='inspection',
-            title='MOT', next_due_date=TODAY + timedelta(days=335))
+            date=utc_today() - timedelta(days=30), service_type='inspection',
+            title='MOT', next_due_date=utc_today() + timedelta(days=335))
         db.session.add_all([old, newer])
         # A stale auto-reminder previously created from the old pointer.
         db.session.add(Reminder(
             user_id=user.id, vehicle_id=v.id, title='MOT',
-            reminder_type='maintenance', due_date=TODAY - timedelta(days=35),
+            reminder_type='maintenance', due_date=utc_today() - timedelta(days=35),
             source_service_id=None))
         db.session.commit()
         old_id = old.id
         db.session.add(Reminder(
             user_id=user.id, vehicle_id=v.id, title='MOT (auto)',
-            reminder_type='maintenance', due_date=TODAY - timedelta(days=35),
+            reminder_type='maintenance', due_date=utc_today() - timedelta(days=35),
             source_service_id=old_id))
         db.session.commit()
 
@@ -179,15 +177,15 @@ def test_due_feed_skips_superseded_service_and_paid_tax(app, client, user, auth_
         # Superseded service pointer (newer same-type service exists).
         db.session.add(ServiceEntry(
             user_id=user.id, vehicle_id=v.id, amount=100,
-            date=TODAY - timedelta(days=400), service_type='inspection',
-            next_due_date=TODAY - timedelta(days=35)))
+            date=utc_today() - timedelta(days=400), service_type='inspection',
+            next_due_date=utc_today() - timedelta(days=35)))
         db.session.add(ServiceEntry(
             user_id=user.id, vehicle_id=v.id, amount=100,
-            date=TODAY - timedelta(days=30), service_type='inspection'))
+            date=utc_today() - timedelta(days=30), service_type='inspection'))
         # A settled one-time tax with a past due date must not nag.
         db.session.add(TaxEntry(
-            user_id=user.id, vehicle_id=v.id, amount=15, date=TODAY - timedelta(days=60),
-            tax_type='road_tax', status='paid', due_date=TODAY - timedelta(days=60)))
+            user_id=user.id, vehicle_id=v.id, amount=15, date=utc_today() - timedelta(days=60),
+            tax_type='road_tax', status='paid', due_date=utc_today() - timedelta(days=60)))
         db.session.commit()
 
     body = client.get('/api/due', headers=auth_headers(user.id)).get_json()

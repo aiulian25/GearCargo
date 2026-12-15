@@ -12,7 +12,7 @@ were the odd ones out: a user could enable 2FA on a skewed clock and then be
 unable to log in with it. These tests pin every path to the same window.
 """
 
-import time
+from datetime import datetime, timedelta, timezone
 
 import pyotp
 import pytest
@@ -24,6 +24,7 @@ from app.models import User
 TIME_STEP_SECONDS = 30
 EMAIL = 'skew@example.com'
 PASSWORD = 'StrongPass123!'
+SETUP_CODE_REFUSED = 403  # never 401: the web client signs out on any 401
 
 
 def _user_with_2fa(email=EMAIL):
@@ -51,16 +52,35 @@ def _no_redis(monkeypatch):
     monkeypatch.setattr(auth_module, 'redis_client', None)
 
 
+@pytest.fixture()
+def pinned_now(monkeypatch):
+    """The auth module's clock, stopped at the present.
+
+    A test computes its code first and the server checks it later. On a running clock a 30 s step can end
+    in between: a previous-step code then falls out of the accepted window and a code two steps ahead
+    falls into it.
+    """
+    moment = datetime.now(timezone.utc)
+
+    class PinnedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return moment
+
+    monkeypatch.setattr(auth_module, 'datetime', PinnedClock)
+    return moment
+
+
 @pytest.mark.parametrize('offset_seconds, label', [
     (0, 'current step'),
     (-TIME_STEP_SECONDS, 'previous step — the code just rolled over'),
     (TIME_STEP_SECONDS, 'next step — the phone clock runs fast'),
 ])
-def test_login_accepts_one_adjacent_step(app, client, offset_seconds, label):
+def test_login_accepts_one_adjacent_step(app, client, pinned_now, offset_seconds, label):
     with app.app_context():
         secret = _user_with_2fa()
 
-    code = pyotp.TOTP(secret).at(time.time() + offset_seconds)
+    code = pyotp.TOTP(secret).at(pinned_now + timedelta(seconds=offset_seconds))
 
     response = _login(client, code)
 
@@ -71,12 +91,12 @@ def test_login_accepts_one_adjacent_step(app, client, offset_seconds, label):
     -2 * TIME_STEP_SECONDS,
     2 * TIME_STEP_SECONDS,
 ])
-def test_login_still_rejects_two_steps_away(app, client, offset_seconds):
+def test_login_still_rejects_two_steps_away(app, client, pinned_now, offset_seconds):
     """The window widens by one step, not indefinitely."""
     with app.app_context():
         secret = _user_with_2fa()
 
-    code = pyotp.TOTP(secret).at(time.time() + offset_seconds)
+    code = pyotp.TOTP(secret).at(pinned_now + timedelta(seconds=offset_seconds))
 
     assert _login(client, code).status_code == 401
 
@@ -93,7 +113,7 @@ def test_login_still_rejects_a_wrong_code(app, client):
     (-TIME_STEP_SECONDS, 'previous step'),
     (TIME_STEP_SECONDS, 'next step'),
 ])
-def test_enabling_2fa_accepts_one_adjacent_step(app, client, auth_headers,
+def test_enabling_2fa_accepts_one_adjacent_step(app, client, auth_headers, pinned_now,
                                                 offset_seconds, label):
     """The enable check must not be stricter than login — otherwise a user can
     enable 2FA on a skewed clock and then be locked out of the account they
@@ -109,7 +129,7 @@ def test_enabling_2fa_accepts_one_adjacent_step(app, client, auth_headers,
         db.session.commit()
         user_id = user.id
 
-    code = pyotp.TOTP(secret).at(time.time() + offset_seconds)
+    code = pyotp.TOTP(secret).at(pinned_now + timedelta(seconds=offset_seconds))
 
     response = client.post('/api/auth/2fa/verify', headers=auth_headers(user_id),
                            json={'code': code})
@@ -119,7 +139,7 @@ def test_enabling_2fa_accepts_one_adjacent_step(app, client, auth_headers,
         assert db.session.get(User, user_id).two_factor_enabled is True
 
 
-def test_enabling_2fa_still_rejects_two_steps_away(app, client, auth_headers):
+def test_enabling_2fa_still_rejects_two_steps_away(app, client, auth_headers, pinned_now):
     from app.routes.auth import _set_totp_secret
 
     with app.app_context():
@@ -131,12 +151,12 @@ def test_enabling_2fa_still_rejects_two_steps_away(app, client, auth_headers):
         db.session.commit()
         user_id = user.id
 
-    code = pyotp.TOTP(secret).at(time.time() - 2 * TIME_STEP_SECONDS)
+    code = pyotp.TOTP(secret).at(pinned_now - timedelta(seconds=2 * TIME_STEP_SECONDS))
 
     response = client.post('/api/auth/2fa/verify', headers=auth_headers(user_id),
                            json={'code': code})
 
-    assert response.status_code == 401
+    assert response.status_code == SETUP_CODE_REFUSED
     with app.app_context():
         assert db.session.get(User, user_id).two_factor_enabled is not True
 

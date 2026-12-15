@@ -1425,6 +1425,7 @@ export const translations = {
       historyUnavailable: 'No history yet',
       updatedJustNow: 'Updated just now',
       updatedAgo: 'Updated {n} min ago',
+      updatedHoursAgo: 'Updated {n} h ago',
     },
 
     // Location consent (dashboard fuel prices)
@@ -2220,6 +2221,7 @@ export const translations = {
       unavailableBrowser: 'This browser cannot use passkeys.',
       add: 'Add a passkey',
       adding: 'Waiting for your device\u2026',
+      confirmIdentity: 'A passkey signs in without your password, so confirm it is you before adding one.',
       added: 'Passkey added.',
       empty: 'No passkeys yet. Add one to sign in without your password.',
       remove: 'Remove',
@@ -2236,6 +2238,9 @@ export const translations = {
       errorNotAdded: 'That passkey could not be added. Please try again.',
       errorRefused: 'That passkey was not accepted. Try your password instead.',
       errorNotFound: 'That passkey no longer exists.',
+      errorPasswordInvalid: 'That password is not correct.',
+      errorCodeInvalid: 'Enter a valid authentication code or backup code.',
+      errorTooManyAttempts: 'Too many attempts. Try again later.',
     },
     twoFactor: {
       // Titles and headers
@@ -4444,6 +4449,7 @@ export const translations = {
       historyUnavailable: 'Încă fără istoric',
       updatedJustNow: 'Actualizat acum',
       updatedAgo: 'Actualizat acum {n} min',
+      updatedHoursAgo: 'Actualizat acum {n} h',
     },
 
     // Location consent (dashboard fuel prices)
@@ -5240,6 +5246,7 @@ export const translations = {
       unavailableBrowser: 'Acest browser nu poate folosi chei de acces.',
       add: 'Adaug\u0103 o cheie de acces',
       adding: 'Se a\u0219teapt\u0103 dispozitivul\u2026',
+      confirmIdentity: 'O cheie de acces te autentific\u0103 f\u0103r\u0103 parol\u0103, a\u0219a c\u0103 confirm\u0103 c\u0103 e\u0219ti tu \u00eenainte de a ad\u0103uga una.',
       added: 'Cheie de acces ad\u0103ugat\u0103.',
       empty: '\u00CEnc\u0103 nicio cheie de acces. Adaug\u0103 una ca s\u0103 te autentifici f\u0103r\u0103 parol\u0103.',
       remove: '\u0218terge',
@@ -5256,6 +5263,9 @@ export const translations = {
       errorNotAdded: 'Cheia de acces nu a putut fi ad\u0103ugat\u0103. \u00CEncearc\u0103 din nou.',
       errorRefused: 'Cheia de acces nu a fost acceptat\u0103. \u00CEncearc\u0103 cu parola.',
       errorNotFound: 'Aceast\u0103 cheie de acces nu mai exist\u0103.',
+      errorPasswordInvalid: 'Parola nu este corect\u0103.',
+      errorCodeInvalid: 'Introdu un cod de autentificare sau un cod de backup valid.',
+      errorTooManyAttempts: 'Prea multe \u00eencerc\u0103ri. \u00CEncearc\u0103 din nou mai t\u00e2rziu.',
     },
     twoFactor: {
       // Titluri și antete
@@ -7463,6 +7473,7 @@ export const translations = {
       historyUnavailable: 'Aún sin historial',
       updatedJustNow: 'Actualizado ahora mismo',
       updatedAgo: 'Actualizado hace {n} min',
+      updatedHoursAgo: 'Actualizado hace {n} h',
     },
 
     // Location consent (dashboard fuel prices)
@@ -8259,6 +8270,7 @@ export const translations = {
       unavailableBrowser: 'Este navegador no puede usar llaves de acceso.',
       add: 'A\u00f1adir una llave de acceso',
       adding: 'Esperando tu dispositivo\u2026',
+      confirmIdentity: 'Una llave de acceso inicia sesi\u00f3n sin tu contrase\u00f1a, as\u00ed que confirma que eres t\u00fa antes de a\u00f1adir una.',
       added: 'Llave de acceso a\u00f1adida.',
       empty: 'A\u00fan no hay llaves de acceso. A\u00f1ade una para entrar sin contrase\u00f1a.',
       remove: 'Eliminar',
@@ -8275,6 +8287,9 @@ export const translations = {
       errorNotAdded: 'No se pudo a\u00f1adir esa llave de acceso. Int\u00e9ntalo de nuevo.',
       errorRefused: 'No se acept\u00f3 esa llave de acceso. Prueba con tu contrase\u00f1a.',
       errorNotFound: 'Esa llave de acceso ya no existe.',
+      errorPasswordInvalid: 'La contrase\u00f1a no es correcta.',
+      errorCodeInvalid: 'Ingresa un c\u00f3digo de autenticaci\u00f3n o de respaldo v\u00e1lido.',
+      errorTooManyAttempts: 'Demasiados intentos. Int\u00e9ntalo de nuevo m\u00e1s tarde.',
     },
     twoFactor: {
       // Títulos y encabezados

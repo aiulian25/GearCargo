@@ -43,7 +43,7 @@ from app.services.backup_schema import (
 
 from app.services import restore_transaction as restore_tx
 from app.services import backup_encryption as backup_crypto
-from app.services import backup_mirror, account_storage
+from app.services import backup_mirror, account_storage, limited_download
 from app.services.system_restore_budget import Budget, CHUNK
 
 backup_bp = Blueprint('backup', __name__)
@@ -725,12 +725,13 @@ def save_backup_to_disk(user, zip_buffer, include_attachments=True):
     filename = f'{safe_app}_{safe_user}_{timestamp}{suffix}'
     filepath = os.path.join(user_folder, filename)
     position = zip_buffer.tell()
-    account_storage.ensure_room(user, zip_buffer.seek(0, os.SEEK_END) - position, replacing=filepath)
+    backup_bytes = zip_buffer.seek(0, os.SEEK_END) - position
     zip_buffer.seek(position)
     
     # Write file
-    backup_crypto.atomic_write(zip_buffer, filepath,
-                               scheduled_run.lock.check if scheduled_run else None)
+    with account_storage.reserved_room(user, backup_bytes, replacing=filepath):
+        backup_crypto.atomic_write(zip_buffer, filepath,
+                                   scheduled_run.lock.check if scheduled_run else None)
     
     # Get file size
     file_size = os.path.getsize(filepath)
@@ -1868,10 +1869,10 @@ def _perform_personal_restore(user, data, prepared, merge_mode, media=None, arch
                 photos[source_id] = filename
             media_paths[(collection, source_id)] = path
             planned.setdefault(path, (collection, item))
-        account_storage.ensure_room(user, sum(item['size'] for collection, item in planned.values()
-                                              if collection == 'attachments'))
-        for path, (_, item) in planned.items():
-            journal.stage_file(archive.read(item['member']), path)
+        attachment_bytes = sum(item['size'] for collection, item in planned.values() if collection == 'attachments')
+        with account_storage.reserved_room(user, attachment_bytes):
+            for path, (_, item) in planned.items():
+                journal.stage_file(archive.read(item['member']), path)
         journal.data['db_started'] = True
         journal.save('importing')
         restore_tx.lock_database_transaction()
@@ -2676,6 +2677,9 @@ def browse_external_files(current_user):
         return jsonify({'error': 'Failed to browse external server. Check the URL, path, and credentials.'}), 400
 
 
+REMOTE_BACKUP_TOO_LARGE = 'The backup on the external server is too large. The limit here is {limit}.'
+
+
 @backup_bp.route('/external/restore', methods=['POST'])
 @token_required
 def restore_from_external(current_user):
@@ -2732,8 +2736,8 @@ def restore_from_external(current_user):
         elif response.status_code not in [200]:
             return jsonify({'error': f'Server returned {response.status_code}'}), 400
 
-        # Read the file content
-        file_content = response.content
+        # Audit N-07: read in pieces, and no more than the largest backup this server takes as an upload.
+        file_content = limited_download.read_body(response, current_app.config['MAX_UPLOAD_SIZE'])
         merge_mode = data.get('merge_mode', 'merge')
 
         # Authenticate before storing, parsing or applying anything. Keep the
@@ -2744,14 +2748,16 @@ def restore_from_external(current_user):
             if data.get('preview') not in (True, 'true'):
                 user_folder = os.path.join(get_backup_folder(), str(current_user.id))
                 local_copy = os.path.join(user_folder, filename)
-                account_storage.ensure_room(current_user, len(file_content), replacing=local_copy)
-                os.makedirs(user_folder, exist_ok=True)
-                backup_crypto.atomic_write(BytesIO(file_content), local_copy)
+                with account_storage.reserved_room(current_user, len(file_content), replacing=local_copy):
+                    os.makedirs(user_folder, exist_ok=True)
+                    backup_crypto.atomic_write(BytesIO(file_content), local_copy)
             return restore_from_zip(current_user, plaintext, merge_mode)
     except backup_crypto.BackupEncryptionError as exc:
         return _encryption_error(exc)
     except account_storage.StorageLimitReached:
         raise
+    except limited_download.DownloadTooLarge as too_large:
+        return jsonify({'error': REMOTE_BACKUP_TOO_LARGE.format(limit=format_file_size(too_large.limit))}), 413
     except requests.exceptions.Timeout:
         return jsonify({'error': 'Download timed out. The external server did not respond in time.'}), 504
     except requests.exceptions.RequestException as e:
@@ -2787,7 +2793,6 @@ def upload_backup(current_user):
                 raise backup_crypto.BackupEncryptionError('Use a ZIP backup for stored uploads.')
             with zipfile.ZipFile(plaintext, 'r') as zf:
                 _read_backup_archive(zf)
-        account_storage.ensure_room(current_user, len(content))
 
         # Save to backup storage
         backup_folder = get_backup_folder()
@@ -2807,7 +2812,8 @@ def upload_backup(current_user):
             safe_name = f'{base}_{uuid.uuid4().hex[:12]}{ext}'
             filepath = os.path.join(user_folder, safe_name)
 
-        backup_crypto.atomic_write(BytesIO(content), filepath)
+        with account_storage.reserved_room(current_user, len(content)):
+            backup_crypto.atomic_write(BytesIO(content), filepath)
 
         return jsonify({
             'message': 'Backup uploaded successfully',

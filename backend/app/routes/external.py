@@ -11,6 +11,7 @@ import requests
 from flask import Blueprint, request, jsonify, current_app
 
 from app.routes.auth import token_required
+from app.services import request_spacing
 from app.utils.timeutils import utc_today
 
 external_bp = Blueprint('external', __name__)
@@ -115,6 +116,23 @@ def get_cached(key, fetch_func, cache_duration=CACHE_DURATION):
         return cached[0] if cached is not None else None
 
 
+# A forced refresh downloads again from GOV.UK or the EU bulletin. Both publish weekly, so one
+# forced download a day per country is enough; the other requests get the stored prices.
+FORCED_REFRESH_INTERVAL = timedelta(days=1)
+_FORCED_REFRESH_KEY = 'fuel_prices_forced_{country}'
+
+
+def _claim_forced_refresh(country):
+    """True for the first forced refresh of *country* in FORCED_REFRESH_INTERVAL, which it then claims."""
+    key = _FORCED_REFRESH_KEY.format(country=country)
+    now = datetime.now(timezone.utc)
+    last_claim = _store_get(key)
+    if last_claim is not None and now - last_claim[1] < FORCED_REFRESH_INTERVAL:
+        return False
+    _store_set(key, True, now)
+    return True
+
+
 @external_bp.route('/fuel-prices', methods=['GET'])
 @token_required
 def get_fuel_prices(current_user):
@@ -125,7 +143,8 @@ def get_fuel_prices(current_user):
     - EU: https://energy.ec.europa.eu/data-and-analysis/weekly-oil-bulletin_en
 
     Prices are national averages updated weekly (typically Monday).
-    Supports force_refresh=true to bypass cache and fetch live data.
+    force_refresh=true bypasses the cache and fetches live data, once a day per
+    country; further forced requests that day get the stored prices.
 
     With lat/lon, one Nominatim reverse lookup supplies both the country and
     the place name (the browser never calls a geocoder); country_detected says
@@ -138,13 +157,14 @@ def get_fuel_prices(current_user):
     location = request.args.get('location')
     lat = request.args.get('lat', type=float)
     lon = request.args.get('lon', type=float)
-    force_refresh = request.args.get('force_refresh', 'false').lower() == 'true'
+    refresh_requested = request.args.get('force_refresh', 'false').lower() == 'true'
 
     place = reverse_geocode(lat, lon, current_user.language) if lat and lon else {}
     country = place.get('country') or country
     location = place.get('location') or location or EU_COUNTRY_NAMES.get(country, _DEFAULT_LOCATION_NAME)
 
     cache_key = f"fuel_prices_{country}"
+    force_refresh = refresh_requested and _claim_forced_refresh(country)
 
     # On force refresh, invalidate the route-level cache (Redis entry and the
     # in-process fallback) so get_cached must call the service again (F20 —
@@ -235,22 +255,29 @@ def _place_name(address):
     return ', '.join(part for part in (locality, address.get('country')) if part) or None
 
 
+def _claim_nominatim_request():
+    """True for the one request that may go to Nominatim in each interval, across workers."""
+    redis_client = _get_redis()
+    if redis_client is None:
+        # Audit N-08: with no Redis client nothing spaced the requests. The shared state folder does then.
+        return request_spacing.claim(_NOMINATIM_THROTTLE_KEY, _NOMINATIM_MIN_INTERVAL_MS)
+    # SET NX with automatic expiry — acts as a cross-worker throttle
+    return bool(redis_client.set(_NOMINATIM_THROTTLE_KEY, 1, px=_NOMINATIM_MIN_INTERVAL_MS, nx=True))
+
+
 def reverse_geocode(lat, lon, language):
     """Return {'country': 'GB', 'location': 'Westminster, United Kingdom'} from one lookup.
 
     Place names come back in *language*, the account's UI language.
 
-    Complies with the Nominatim Usage Policy (max 1 req/s) by acquiring a
-    short-lived Redis lock before each request.  If the lock is already held
-    by another worker, or the lookup fails, {} is returned so the caller keeps
-    the client's country and location.
+    Complies with the Nominatim Usage Policy (max 1 req/s) by claiming a
+    short-lived slot before each request: a Redis lock, or the shared state
+    folder when there is no Redis client.  If the slot is already held by
+    another worker, cannot be claimed, or the lookup fails, {} is returned so
+    the caller keeps the client's country and location.
     """
     try:
-        from app import redis_client
-        # SET NX with automatic expiry — acts as a cross-worker throttle
-        throttled = redis_client is not None and not redis_client.set(
-            _NOMINATIM_THROTTLE_KEY, 1, px=_NOMINATIM_MIN_INTERVAL_MS, nx=True)
-        if throttled:
+        if not _claim_nominatim_request():
             current_app.logger.debug('Nominatim throttle active — skipping reverse-geocode request')
             return {}
 

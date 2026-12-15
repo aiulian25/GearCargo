@@ -65,7 +65,7 @@ def test_leaked_stored_hash_cannot_be_replayed(app, client):
         uid = user.id
 
     resp = client.post("/api/auth/email/verify", json={"token": stored})
-    assert resp.status_code == 401, resp.data[:150]
+    assert resp.status_code == 403, resp.data[:150]
 
     with app.app_context():
         db.session.remove()
@@ -103,7 +103,7 @@ def test_notification_token_is_stored_hashed_and_verifies(app, client, auth_head
 
     # The raw token from the email verifies; the stored hash does not.
     assert client.post("/api/auth/notification-email/verify", json={"token": stored},
-                       headers=auth_headers(uid)).status_code == 401
+                       headers=auth_headers(uid)).status_code == 403
     assert client.post("/api/auth/notification-email/verify", json={"token": raw},
                        headers=auth_headers(uid)).status_code == 200
 

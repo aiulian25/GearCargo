@@ -9,8 +9,6 @@ from app.models import (
 )
 from app.utils.timeutils import utc_today
 
-TODAY = utc_today()
-
 
 def _mk_vehicle(user_id, name='Focus', mileage=0, archived=False):
     v = Vehicle(user_id=user_id, name=name, make='Ford', model='Focus',
@@ -25,28 +23,28 @@ def _seed_one_of_each(user_id, vehicle_id):
     """Seed a due/expiring record of every kind (all within the 30-day window)."""
     db.session.add(Reminder(
         user_id=user_id, vehicle_id=vehicle_id, title='Oil change',
-        due_date=TODAY + timedelta(days=3), reminder_type='maintenance'))
+        due_date=utc_today() + timedelta(days=3), reminder_type='maintenance'))
     db.session.add(ServiceEntry(
-        user_id=user_id, vehicle_id=vehicle_id, date=TODAY, amount=0,
-        service_type='oil', next_due_date=TODAY + timedelta(days=10)))
+        user_id=user_id, vehicle_id=vehicle_id, date=utc_today(), amount=0,
+        service_type='oil', next_due_date=utc_today() + timedelta(days=10)))
     db.session.add(TaxEntry(
-        user_id=user_id, vehicle_id=vehicle_id, date=TODAY, amount=0,
-        tax_type='road_tax', next_due_date=TODAY + timedelta(days=15)))
+        user_id=user_id, vehicle_id=vehicle_id, date=utc_today(), amount=0,
+        tax_type='road_tax', next_due_date=utc_today() + timedelta(days=15)))
     db.session.add(InsurancePolicy(
         user_id=user_id, vehicle_id=vehicle_id, provider='Acme',
         premium=500, status='active',
-        start_date=TODAY - timedelta(days=340), end_date=TODAY + timedelta(days=20)))
+        start_date=utc_today() - timedelta(days=340), end_date=utc_today() + timedelta(days=20)))
     db.session.add(Attachment(
         user_id=user_id, vehicle_id=vehicle_id, filename='mot.pdf',
         filepath='/x/mot.pdf', original_filename='MOT.pdf',
-        expires_at=TODAY + timedelta(days=25)))
+        expires_at=utc_today() + timedelta(days=25)))
     db.session.add(ParkingEntry(
-        user_id=user_id, vehicle_id=vehicle_id, date=TODAY, amount=0,
+        user_id=user_id, vehicle_id=vehicle_id, date=utc_today(), amount=0,
         parking_type='permit', location='Downtown',
-        permit_expires=TODAY + timedelta(days=12)))
+        permit_expires=utc_today() + timedelta(days=12)))
     # Consumable worn to 100% → 'replace' (mileage-based).
     db.session.add(ConsumableEntry(
-        user_id=user_id, vehicle_id=vehicle_id, date=TODAY, amount=0,
+        user_id=user_id, vehicle_id=vehicle_id, date=utc_today(), amount=0,
         consumable_type='tire', install_odometer=0, odometer=0,
         expected_lifespan_km=1000))
     db.session.commit()
@@ -82,11 +80,11 @@ def test_overdue_reminder_sorts_above_future_insurance(app, client, user, auth_h
         v = _mk_vehicle(user.id, 'Golf')
         db.session.add(Reminder(
             user_id=user.id, vehicle_id=v.id, title='Overdue inspection',
-            due_date=TODAY - timedelta(days=5), reminder_type='inspection'))
+            due_date=utc_today() - timedelta(days=5), reminder_type='inspection'))
         db.session.add(InsurancePolicy(
             user_id=user.id, vehicle_id=v.id, provider='Acme', premium=500,
-            status='active', start_date=TODAY - timedelta(days=340),
-            end_date=TODAY + timedelta(days=20)))
+            status='active', start_date=utc_today() - timedelta(days=340),
+            end_date=utc_today() + timedelta(days=20)))
         db.session.commit()
 
     # Insurance ends in 20 days — wider than the default alert_days_before
@@ -110,7 +108,7 @@ def test_days_horizon_excludes_far_future(app, client, user, auth_headers):
         v = _mk_vehicle(user.id, 'Golf')
         db.session.add(Reminder(
             user_id=user.id, vehicle_id=v.id, title='Far reminder',
-            due_date=TODAY + timedelta(days=200), reminder_type='maintenance'))
+            due_date=utc_today() + timedelta(days=200), reminder_type='maintenance'))
         db.session.commit()
 
     # Default 30-day window hides it…
@@ -125,8 +123,8 @@ def test_archived_vehicle_entries_excluded(app, client, user, auth_headers):
     with app.app_context():
         v = _mk_vehicle(user.id, 'Archived', mileage=1000, archived=True)
         db.session.add(ServiceEntry(
-            user_id=user.id, vehicle_id=v.id, date=TODAY, amount=0,
-            service_type='oil', next_due_date=TODAY + timedelta(days=5)))
+            user_id=user.id, vehicle_id=v.id, date=utc_today(), amount=0,
+            service_type='oil', next_due_date=utc_today() + timedelta(days=5)))
         db.session.commit()
 
     # Service on an archived vehicle must not surface.
@@ -140,7 +138,7 @@ def test_duplicates_collapse_to_most_urgent(app, client, user, auth_headers):
         for days_ago in (30, 20, 10):  # three overdue MOT reminders
             db.session.add(Reminder(
                 user_id=user.id, vehicle_id=v.id, title='MOT',
-                due_date=TODAY - timedelta(days=days_ago), reminder_type='inspection'))
+                due_date=utc_today() - timedelta(days=days_ago), reminder_type='inspection'))
         db.session.commit()
 
     body = client.get('/api/due', headers=auth_headers(user.id)).get_json()
@@ -161,11 +159,11 @@ def test_duplicates_not_merged_across_vehicles_or_kinds(app, client, user, auth_
         for vid in (v1.id, v2.id):
             db.session.add(Reminder(
                 user_id=user.id, vehicle_id=vid, title='MOT',
-                due_date=TODAY + timedelta(days=2), reminder_type='inspection'))
+                due_date=utc_today() + timedelta(days=2), reminder_type='inspection'))
         # Same title, different kind (tax vs reminder) on v1 → separate row.
         db.session.add(TaxEntry(
-            user_id=user.id, vehicle_id=v1.id, date=TODAY, amount=0,
-            tax_type='road_tax', title='MOT', next_due_date=TODAY + timedelta(days=2)))
+            user_id=user.id, vehicle_id=v1.id, date=utc_today(), amount=0,
+            tax_type='road_tax', title='MOT', next_due_date=utc_today() + timedelta(days=2)))
         db.session.commit()
 
     items = client.get('/api/due', headers=auth_headers(user.id)).get_json()['items']
@@ -182,7 +180,7 @@ def test_ownership_isolation(app, client, user, auth_headers):
         ov = _mk_vehicle(other.id, 'Theirs')
         db.session.add(Reminder(
             user_id=other.id, vehicle_id=ov.id, title='Their reminder',
-            due_date=TODAY + timedelta(days=2), reminder_type='maintenance'))
+            due_date=utc_today() + timedelta(days=2), reminder_type='maintenance'))
         db.session.commit()
 
     # The requesting user sees none of the other user's due items.
@@ -201,7 +199,7 @@ def test_snoozed_reminder_hidden_then_reappears(app, client, user, auth_headers)
     with app.app_context():
         v = _mk_vehicle(user.id)
         r = Reminder(user_id=user.id, vehicle_id=v.id, title='Snoozed MOT',
-                     due_date=TODAY + timedelta(days=3), reminder_type='inspection',
+                     due_date=utc_today() + timedelta(days=3), reminder_type='inspection',
                      snoozed_until=datetime.now(timezone.utc) + timedelta(days=5))
         db.session.add(r)
         db.session.commit()
@@ -222,7 +220,7 @@ def test_never_snoozed_reminder_still_shows(app, client, user, auth_headers):
     with app.app_context():
         v = _mk_vehicle(user.id)
         db.session.add(Reminder(user_id=user.id, vehicle_id=v.id, title='Plain',
-                                due_date=TODAY + timedelta(days=2),
+                                due_date=utc_today() + timedelta(days=2),
                                 reminder_type='maintenance'))  # snoozed_until NULL
         db.session.commit()
     assert 'Plain' in _due_kinds(client, user, auth_headers)
@@ -243,7 +241,7 @@ def test_check_due_reminders_skips_snoozed(app, user, monkeypatch):
         # Overdue but snoozed 3 days out → must stay silent.
         db.session.add(Reminder(
             user_id=user.id, vehicle_id=v.id, title='Overdue-but-snoozed',
-            due_date=TODAY - timedelta(days=1), reminder_type='inspection',
+            due_date=utc_today() - timedelta(days=1), reminder_type='inspection',
             notify_push=True,
             snoozed_until=datetime.now(timezone.utc) + timedelta(days=3)))
         db.session.commit()
@@ -262,7 +260,7 @@ def test_default_horizon_follows_alert_days_before(app, client, user, auth_heade
         v = _mk_vehicle(user.id)
         # Due in 10 days — inside 30, outside the user's 7-day horizon.
         db.session.add(Reminder(user_id=user.id, vehicle_id=v.id, title='In10',
-                                due_date=TODAY + timedelta(days=10),
+                                due_date=utc_today() + timedelta(days=10),
                                 reminder_type='maintenance'))
         db.session.commit()
 
@@ -283,7 +281,7 @@ def test_build_due_items_none_days_uses_pref_else_30(app, user):
         db.session.commit()
         v = _mk_vehicle(user.id)
         db.session.add(Reminder(user_id=user.id, vehicle_id=v.id, title='In25',
-                                due_date=TODAY + timedelta(days=25),
+                                due_date=utc_today() + timedelta(days=25),
                                 reminder_type='maintenance'))
         db.session.commit()
         # days=None with no pref → 30-day fallback includes the 25-day item.
@@ -298,14 +296,14 @@ def test_todo_with_due_date_appears_and_dismisses(app, client, user, auth_header
     with app.app_context():
         v = _mk_vehicle(user.id)
         t = Todo(user_id=user.id, vehicle_id=v.id, title='Buy roof rack',
-                 due_date=TODAY + timedelta(days=3), completed=False)
+                 due_date=utc_today() + timedelta(days=3), completed=False)
         db.session.add(t)
         # A standalone (no-vehicle) todo also surfaces.
         db.session.add(Todo(user_id=user.id, title='Renew club membership',
-                            due_date=TODAY + timedelta(days=2), completed=False))
+                            due_date=utc_today() + timedelta(days=2), completed=False))
         # Completed / date-less todos never appear.
         db.session.add(Todo(user_id=user.id, title='Done thing',
-                            due_date=TODAY, completed=True))
+                            due_date=utc_today(), completed=True))
         db.session.add(Todo(user_id=user.id, title='No date', completed=False))
         db.session.commit()
         tid = t.id
@@ -342,7 +340,7 @@ def test_todo_dismiss_ownership_enforced(app, client, user, auth_headers):
         db.session.add(other)
         db.session.commit()
         ot = Todo(user_id=other.id, title='Their todo',
-                  due_date=TODAY + timedelta(days=1), completed=False)
+                  due_date=utc_today() + timedelta(days=1), completed=False)
         db.session.add(ot)
         db.session.commit()
         otid = ot.id

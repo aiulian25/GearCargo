@@ -68,6 +68,11 @@ class PushSubscription(db.Model):
         # Deactivate after too many errors
         if self.error_count >= 5:
             self.active = False
+
+    def remove_keeping_history(self):
+        """Audit N-11: a delivery log naming the subscription blocked its removal on PostgreSQL and outlived it on SQLite."""
+        NotificationLog.query.filter_by(subscription_id=self.id).update({NotificationLog.subscription_id: None})
+        db.session.delete(self)
     
     def to_dict(self):
         """Convert to dictionary."""

@@ -17,7 +17,7 @@ from functools import wraps
 
 from flask import Blueprint, request, jsonify, current_app, g
 from markupsafe import escape  # M10: HTML-escape user-controlled values in f-string email bodies
-from sqlalchemy import or_, update
+from sqlalchemy import Text, cast, or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 import jwt
 
@@ -427,6 +427,18 @@ def get_lockout_key(email):
     return f'lockout:{email.lower()}'
 
 
+def _end_expired_lock(user_id, now):
+    """Clear the account's lock and its count, but only a lock that has run out by `now`.
+
+    Audit N-04: the condition is checked by the database when it writes. A request that read an
+    expired lock used to clear whatever was stored by then, also a lock set since.
+    """
+    db.session.execute(
+        update(User).where(User.id == user_id, User.locked_until <= now)
+        .values(locked_until=None, failed_login_attempts=0)
+        .execution_options(synchronize_session=False))
+
+
 def _db_is_account_locked(email):
     """DB-backed lockout check used when Redis is unavailable."""
     try:
@@ -438,9 +450,7 @@ def _db_is_account_locked(email):
             if user.locked_until > now:
                 remaining = int((user.locked_until - now).total_seconds())
                 return True, remaining
-            # Lock expired — clear it
-            user.locked_until = None
-            user.failed_login_attempts = 0
+            _end_expired_lock(user.id, now)
             db.session.commit()
     except Exception as e:
         current_app.logger.error(f"[Security] DB lockout check failed: {e}")
@@ -449,36 +459,42 @@ def _db_is_account_locked(email):
 
 
 def _db_record_failed_login(email):
-    """DB-backed failed login recording used when Redis is unavailable."""
+    """DB-backed failed login recording used when Redis is unavailable.
+
+    Audit N-04: the database adds the failure to the count it holds. The count used to be the
+    number this request had read with the account before its slow password check, plus one, so
+    failures that arrived together counted as one. The row stays locked from the increment to
+    the commit, which makes one of them the failure that reaches the limit.
+    """
     try:
-        user = User.query.filter_by(email=email.lower()).first()
-        if not user:
+        user_id = db.session.execute(select(User.id).where(User.email == email.lower())).scalar()
+        if user_id is None:
             return False, 0, 0
 
         # Naive UTC throughout so the value we store matches what we read back
         # for comparison (the column is tz-naive).
         now = _utcnow_naive()
-        # If a previous lock expired, reset the counter first
-        if user.locked_until and user.locked_until <= now:
-            user.locked_until = None
-            user.failed_login_attempts = 0
-
-        user.failed_login_attempts = (user.failed_login_attempts or 0) + 1
-        attempts = user.failed_login_attempts
-
-        if attempts >= MAX_LOGIN_ATTEMPTS:
-            user.locked_until = now + timedelta(seconds=LOCKOUT_DURATION)
-            user.failed_login_attempts = 0
+        _end_expired_lock(user_id, now)
+        attempts = db.session.execute(
+            update(User).where(User.id == user_id)
+            .values(failed_login_attempts=User.failed_login_attempts + 1)
+            .returning(User.failed_login_attempts)
+            .execution_options(synchronize_session=False)).scalar_one()
+        if attempts < MAX_LOGIN_ATTEMPTS:
             db.session.commit()
-            current_app.logger.warning(
-                '[Security] DB-backed account lock triggered after %d failed attempts: %s '
-                '(Redis unavailable — lockout is active but NOT cross-worker)',
-                attempts, email
-            )
-            return True, LOCKOUT_DURATION, attempts
+            return False, 0, attempts
 
+        db.session.execute(
+            update(User).where(User.id == user_id)
+            .values(locked_until=now + timedelta(seconds=LOCKOUT_DURATION), failed_login_attempts=0)
+            .execution_options(synchronize_session=False))
         db.session.commit()
-        return False, 0, attempts
+        current_app.logger.warning(
+            '[Security] DB-backed account lock triggered after %d failed attempts: %s '
+            '(Redis unavailable — lockout is active but NOT cross-worker)',
+            attempts, email
+        )
+        return True, LOCKOUT_DURATION, attempts
     except Exception as e:
         current_app.logger.error(f"[Security] DB failed-login recording failed: {e}")
         db.session.rollback()
@@ -1747,6 +1763,78 @@ def parse_user_agent(ua_string):
     return result
 
 
+EVENT_SIGN_IN_BLOCKED_ADDRESS = 'login_blocked_ip'
+EVENT_SIGN_IN_BLOCKED_DEVICE = 'login_blocked_device'
+ERROR_ADDRESS_BLOCKED = ('Access denied. Your IP address has been blocked due to suspicious activity. '
+                         'Contact support if you believe this is an error.')
+ERROR_DEVICE_BLOCKED = ('Access denied. This device has been blocked due to suspicious activity. '
+                        'Contact support if you believe this is an error.')
+BLOCK_TYPE_ADDRESS = 'ip'
+BLOCK_TYPE_DEVICE = 'device'
+BLOCKED_CALLER_STATUS = 403
+FINGERPRINT_PREVIEW_LENGTH = 8
+
+
+def _blocked_address_refusal(attempt):
+    """The refusal for a caller whose address is blocked, or ``None``. A lookup that fails blocks nobody."""
+    ip_address = get_real_client_ip()
+    try:
+        is_blocked, block = BlockedIP.is_blocked(ip_address)
+    except Exception as error:
+        current_app.logger.error(f'Database error checking blocked IP: {error}')
+        return None
+    if not is_blocked:
+        return None
+    ActivityLog.log(
+        event_type=EVENT_SIGN_IN_BLOCKED_ADDRESS,
+        event_category='auth',
+        description=f'Login blocked - IP address blocked: {ip_address}',
+        success=False,
+        error_message='IP address is blocked',
+        extra_data={**attempt, 'ip': ip_address, 'block_id': block.id}
+    )
+    return jsonify({
+        'error': ERROR_ADDRESS_BLOCKED,
+        'blocked': True,
+        'block_type': BLOCK_TYPE_ADDRESS
+    }), BLOCKED_CALLER_STATUS
+
+
+def _blocked_device_refusal(attempt):
+    """The refusal for a caller whose browser is blocked, or ``None``. A lookup that fails blocks nobody."""
+    try:
+        is_blocked, block = BlockedDevice.is_blocked(request.headers.get('User-Agent', ''))
+    except Exception as error:
+        current_app.logger.error(f'Database error checking blocked device: {error}')
+        db.session.rollback()
+        return None
+    if not is_blocked:
+        return None
+    ActivityLog.log(
+        event_type=EVENT_SIGN_IN_BLOCKED_DEVICE,
+        event_category='auth',
+        description=f'Login blocked - device blocked: {block.device_fingerprint[:FINGERPRINT_PREVIEW_LENGTH]}...',
+        success=False,
+        error_message='Device is blocked',
+        extra_data={**attempt, 'device_id': block.id}
+    )
+    return jsonify({
+        'error': ERROR_DEVICE_BLOCKED,
+        'blocked': True,
+        'block_type': BLOCK_TYPE_DEVICE
+    }), BLOCKED_CALLER_STATUS
+
+
+def _blocked_caller_refusal(attempt):
+    """The refusal for a caller whose address or device is blocked, or ``None``.
+
+    Both ways of signing in, the password and the passkey, ask this before they check a credential.
+    ``attempt`` is what the activity log keeps about the try: the e-mail typed with a password, the
+    method for a passkey.
+    """
+    return _blocked_address_refusal(attempt) or _blocked_device_refusal(attempt)
+
+
 @auth_bp.route('/login', methods=['POST'])
 def login():
     """Login user with account lockout protection and IP/device blocking."""
@@ -1765,56 +1853,13 @@ def login():
     if not email or not password:
         return jsonify({'error': 'Email and password required'}), 400
     
-    # Get IP address and user agent for blocking checks
     # S11: request.remote_addr is set by ProxyFix to the real client IP.
     ip_address = request.remote_addr or 'Unknown'
-    user_agent = request.headers.get('User-Agent', '')
-    
-    # Check if IP is blocked
-    try:
-        ip_blocked, blocked_ip_record = BlockedIP.is_blocked(ip_address)
-    except Exception as e:
-        current_app.logger.error(f'Database error checking blocked IP: {e}')
-        ip_blocked = False
-        blocked_ip_record = None
-    if ip_blocked:
-        ActivityLog.log(
-            event_type='login_blocked_ip',
-            event_category='auth',
-            description=f'Login blocked - IP address blocked: {ip_address}',
-            success=False,
-            error_message='IP address is blocked',
-            extra_data={'email': email, 'ip': ip_address, 'block_id': blocked_ip_record.id}
-        )
-        return jsonify({
-            'error': 'Access denied. Your IP address has been blocked due to suspicious activity. Contact support if you believe this is an error.',
-            'blocked': True,
-            'block_type': 'ip'
-        }), 403
-    
-    # Check if device is blocked  
-    try:
-        device_blocked, blocked_device_record = BlockedDevice.is_blocked(user_agent)
-    except Exception as e:
-        current_app.logger.error(f'Database error checking blocked device: {e}')
-        db.session.rollback()
-        device_blocked = False
-        blocked_device_record = None
-    if device_blocked:
-        ActivityLog.log(
-            event_type='login_blocked_device',
-            event_category='auth',
-            description=f'Login blocked - device blocked: {blocked_device_record.device_fingerprint[:8]}...',
-            success=False,
-            error_message='Device is blocked',
-            extra_data={'email': email, 'device_id': blocked_device_record.id}
-        )
-        return jsonify({
-            'error': 'Access denied. This device has been blocked due to suspicious activity. Contact support if you believe this is an error.',
-            'blocked': True,
-            'block_type': 'device'
-        }), 403
-    
+
+    blocked = _blocked_caller_refusal({'email': email})
+    if blocked:
+        return blocked
+
     # Check if account is locked
     locked, remaining_seconds = is_account_locked(email)
     if locked:
@@ -1946,23 +1991,12 @@ def login():
         if totp_code:
             code_valid = _accept_totp_code(user, totp_code)
         
-        # Try backup code if TOTP failed or wasn't provided
-        if not code_valid and backup_code and user.two_factor_backup_codes:
-            from werkzeug.security import check_password_hash
-            remaining_codes = []
-            
-            for hashed_code in user.two_factor_backup_codes:
-                if not code_valid and check_password_hash(hashed_code, backup_code):
-                    code_valid = True
-                    used_backup_code = True
-                    # Don't add this code to remaining (it's used up)
-                else:
-                    remaining_codes.append(hashed_code)
-            
-            if code_valid:
-                # Update remaining backup codes
-                user.two_factor_backup_codes = remaining_codes if remaining_codes else None
-        
+        # Try backup code if TOTP failed or wasn't provided. A code works once, also for two
+        # sign-ins that bring it at the same moment (audit N-03).
+        if not code_valid and backup_code:
+            used_backup_code = _spend_backup_code(user, data)
+            code_valid = used_backup_code
+
         if not code_valid:
             # M7: count the failed 2FA attempt toward the email-keyed account
             # lockout. The password was already correct to reach here, so without
@@ -2384,6 +2418,12 @@ def get_offline_identity(current_user):
     return response
 
 
+# A password or code refused by one of the web app's signed-in forms answers 403, not 401.
+# The session is sound, and the web client reads every 401 as an expired session: it
+# refreshes, retries, and then signs the person out for a mistyped password.
+STEP_UP_REFUSED_STATUS = 403
+
+
 @auth_bp.route('/me', methods=['PUT'])
 @token_required
 def update_profile(current_user):
@@ -2406,10 +2446,10 @@ def update_profile(current_user):
             return jsonify({
                 'error': 'Password required for account changes',
                 'requires_verification': True
-            }), 401
+            }), STEP_UP_REFUSED_STATUS
         
         if not current_user.check_password(password):
-            return jsonify({'error': 'Incorrect password'}), 401
+            return jsonify({'error': 'Incorrect password'}), STEP_UP_REFUSED_STATUS
         
         # Check 2FA if enabled
         if current_user.two_factor_enabled:
@@ -2418,10 +2458,10 @@ def update_profile(current_user):
                 return jsonify({
                     'error': '2FA code required',
                     'requires_2fa': True
-                }), 401
+                }), STEP_UP_REFUSED_STATUS
             
             if not _accept_totp_code(current_user, totp_code):
-                return jsonify({'error': 'Invalid 2FA code'}), 401
+                return jsonify({'error': 'Invalid 2FA code'}), STEP_UP_REFUSED_STATUS
     
     # Updateable profile fields.
     # M11: 'username' is deliberately NOT here — it is validated/applied only by
@@ -2578,7 +2618,7 @@ def change_password(current_user):
         return jsonify({'error': 'New passwords do not match'}), 400
     
     if not current_user.check_password(current_password):
-        return jsonify({'error': 'Current password is incorrect'}), 401
+        return jsonify({'error': 'Current password is incorrect'}), STEP_UP_REFUSED_STATUS
     
     # Check 2FA if enabled
     if current_user.two_factor_enabled:
@@ -2587,10 +2627,10 @@ def change_password(current_user):
             return jsonify({
                 'error': '2FA code required',
                 'requires_2fa': True
-            }), 401
+            }), STEP_UP_REFUSED_STATUS
         
         if not _accept_totp_code(current_user, totp_code):
-            return jsonify({'error': 'Invalid 2FA code'}), 401
+            return jsonify({'error': 'Invalid 2FA code'}), STEP_UP_REFUSED_STATUS
     
     # Validate password strength
     is_valid, errors, score, strength = validate_password_strength(new_password)
@@ -2838,7 +2878,7 @@ def verify_2fa(current_user):
     if pending_secret:
         # Happy path: secret was staged in Redis.
         if not _accept_totp_code(current_user, code, secret=pending_secret):
-            return jsonify({'error': 'Invalid verification code'}), 401
+            return jsonify({'error': 'Invalid verification code'}), STEP_UP_REFUSED_STATUS
         # TOTP verified — now encrypt and persist the secret.
         _set_totp_secret(current_user, pending_secret)
         try:
@@ -2851,7 +2891,7 @@ def verify_2fa(current_user):
         if not current_user.two_factor_secret:
             return jsonify({'error': 'Please setup 2FA first'}), 400
         if not _accept_totp_code(current_user, code):
-            return jsonify({'error': 'Invalid verification code'}), 401
+            return jsonify({'error': 'Invalid verification code'}), STEP_UP_REFUSED_STATUS
     
     # Generate backup codes
     import secrets
@@ -2884,8 +2924,9 @@ def verify_2fa(current_user):
 def _second_factor_valid(user, data):
     """A live TOTP code or an unused backup code; never says which one failed.
 
-    The matching backup code is not consumed: both callers end it anyway
-    (disabling 2FA wipes every code, account deletion removes the account).
+    The matching backup code is not consumed: every caller ends it anyway
+    (disabling 2FA wipes every code, regenerating replaces them all, account
+    deletion removes the account).
     """
     totp_code = data.get('totp_code')
     # Live TOTP first, through the check every TOTP gate shares (adjacent step, each code once).
@@ -2916,7 +2957,7 @@ def disable_2fa(current_user):
     password = data.get('password')
 
     if not password or not current_user.check_password(password):
-        return jsonify({'error': 'Password verification failed'}), 401
+        return jsonify({'error': 'Password verification failed'}), STEP_UP_REFUSED_STATUS
 
     # Second-factor challenge. Only meaningful while 2FA is actually enabled; if
     # it is already off, this endpoint stays an idempotent no-op.
@@ -2928,7 +2969,7 @@ def disable_2fa(current_user):
             description=f'2FA disable denied (invalid/missing second factor) for: {current_user.email}',
             success=False
         )
-        return jsonify({'error': 'Invalid or missing 2FA code'}), 401
+        return jsonify({'error': 'Invalid or missing 2FA code'}), STEP_UP_REFUSED_STATUS
 
     current_user.two_factor_enabled = False
     current_user.two_factor_secret = None
@@ -2961,45 +3002,49 @@ def verify_backup_code(current_user):
     if not current_user.two_factor_backup_codes:
         return jsonify({'error': 'No backup codes available'}), 400
     
-    # Check each hashed backup code
-    from werkzeug.security import check_password_hash
-    
-    remaining_codes = []
-    code_valid = False
-    
-    for hashed_code in current_user.two_factor_backup_codes:
-        if not code_valid and check_password_hash(hashed_code, backup_code):
-            code_valid = True
-            # Don't add this code to remaining (it's used up)
-        else:
-            remaining_codes.append(hashed_code)
-    
-    if not code_valid:
+    # Audit N-03: spent through the same check as sign-in, so a code is taken once across both.
+    if not _spend_backup_code(current_user, data):
         return jsonify({'error': 'Invalid backup code'}), 401
-    
-    # Update remaining backup codes
-    current_user.two_factor_backup_codes = remaining_codes if remaining_codes else None
-    db.session.commit()
-    
+
     return jsonify({
         'message': 'Backup code verified',
-        'remaining_codes': len(remaining_codes)
+        'remaining_codes': len(current_user.two_factor_backup_codes or [])
     })
+
+
+EVENT_BACKUP_REGENERATION_DENIED = '2fa_backup_regeneration_denied'
+ERROR_SECOND_FACTOR_INVALID = 'Invalid or missing 2FA code'
 
 
 @auth_bp.route('/2fa/regenerate-backup', methods=['POST'])
 @token_required
 def regenerate_backup_codes(current_user):
-    """Regenerate backup codes (requires password)."""
+    """Regenerate backup codes.
+
+    Audit N-02: needs the password AND a second factor (a live TOTP code or an
+    unused backup code), as disabling 2FA does. With the password alone, a
+    session holder could mint ten fresh codes and use one to disable 2FA or to
+    sign in.
+    """
     data = request.get_json()
     password = data.get('password')
     
     if not password or not current_user.check_password(password):
-        return jsonify({'error': 'Password verification failed'}), 401
+        return jsonify({'error': 'Password verification failed'}), STEP_UP_REFUSED_STATUS
     
     if not current_user.two_factor_enabled:
         return jsonify({'error': '2FA is not enabled'}), 400
-    
+
+    if not _second_factor_valid(current_user, data):
+        ActivityLog.log(
+            event_type=EVENT_BACKUP_REGENERATION_DENIED,
+            event_category='auth',
+            user_id=current_user.id,
+            description=f'Backup code regeneration denied (invalid/missing second factor) for: {current_user.email}',
+            success=False
+        )
+        return jsonify({'error': ERROR_SECOND_FACTOR_INVALID}), STEP_UP_REFUSED_STATUS
+
     # Generate new backup codes
     import secrets
     backup_codes = [secrets.token_hex(4).upper() for _ in range(10)]
@@ -3028,8 +3073,8 @@ def get_2fa_status(current_user):
     })
 
 
-def _password_reset_cooldown_elapsed(user):
-    """True when a fresh reset email may be sent to *user*.
+def _reserve_password_reset(user_id):
+    """True for the one job that may send the account a fresh reset email; it starts the cooldown.
 
     R4-04: the per-IP limit registered in create_app() cannot stop a distributed
     bomb aimed at ONE address, and every request rotated the reset token —
@@ -3038,14 +3083,24 @@ def _password_reset_cooldown_elapsed(user):
     "issued at" column, and the token TTL is fixed, so the issue time is derived
     from the stored expiry. Deliberately NOT Redis-backed — password recovery
     must keep working (and stay throttled) during a Redis outage.
-    """
-    from app.models.user import PASSWORD_RESET_TTL_HOURS, _as_utc
 
-    expires = _as_utc(user.password_reset_expires)
-    if not expires:
-        return True  # no outstanding token (never requested, or already used)
-    issued_at = expires - timedelta(hours=PASSWORD_RESET_TTL_HOURS)
-    return (datetime.now(timezone.utc) - issued_at) >= PASSWORD_RESET_COOLDOWN
+    Audit N-05: the database checks the cooldown as it writes the new expiry, and the row stays
+    locked until the caller commits the token. The check used to be made on the account as the
+    job had read it, so jobs that read it together all passed: each mailed a link and replaced
+    the token of the one before.
+    """
+    from app.models.user import PASSWORD_RESET_TTL_HOURS
+
+    # Aware UTC, as generate_reset_token writes the column.
+    new_expiry = datetime.now(timezone.utc) + timedelta(hours=PASSWORD_RESET_TTL_HOURS)
+    no_link_out = User.password_reset_expires.is_(None)  # never requested, or already used
+    last_link_older_than_cooldown = User.password_reset_expires <= new_expiry - PASSWORD_RESET_COOLDOWN
+    reserved = db.session.execute(
+        update(User)
+        .where(User.id == user_id, or_(no_link_out, last_link_older_than_cooldown))
+        .values(password_reset_expires=new_expiry)
+        .execution_options(synchronize_session=False))
+    return reserved.rowcount == 1
 
 
 PASSWORD_RESET_TASK = 'password reset e-mail'
@@ -3059,7 +3114,9 @@ def send_password_reset(email):
     """
     from app.services.email_service import PasswordResetEmailService
     user = User.query.filter_by(email=email).first()
-    if not user or not _password_reset_cooldown_elapsed(user):
+    if not user or not _reserve_password_reset(user.id):
+        # A refused reservation that waited for another job still holds the account's row.
+        db.session.rollback()
         return
     token = user.generate_reset_token()
     db.session.commit()
@@ -3156,6 +3213,12 @@ def send_verification_email(current_user):
         return jsonify({'error': 'Failed to send verification email'}), 500
 
 
+# Same rule as STEP_UP_REFUSED_STATUS: a link that no longer verifies says nothing about the
+# session, so never 401. The web app opens an e-mailed link by itself, and a 401 signed out
+# whoever clicked an old or already-used one while signed in.
+VERIFICATION_LINK_REFUSED_STATUS = STEP_UP_REFUSED_STATUS
+
+
 @auth_bp.route('/email/verify', methods=['POST'])
 def verify_email():
     """Verify email with token."""
@@ -3168,7 +3231,7 @@ def verify_email():
     user = User.verify_email_token(token)
     
     if not user:
-        return jsonify({'error': 'Invalid or expired verification token'}), 401
+        return jsonify({'error': 'Invalid or expired verification token'}), VERIFICATION_LINK_REFUSED_STATUS
     
     user.mark_email_verified()
 
@@ -3418,12 +3481,12 @@ def verify_notification_email(current_user):
     # before comparing (constant-time, per the reset-token path).
     stored_hash = current_user.notification_email_token
     if not stored_hash or not secrets.compare_digest(stored_hash, User._hash_reset_token(token)):
-        return jsonify({'error': 'Invalid verification token'}), 401
+        return jsonify({'error': 'Invalid verification token'}), VERIFICATION_LINK_REFUSED_STATUS
 
     from app.models.user import _as_utc
     if not current_user.notification_email_token_exp or \
        _as_utc(current_user.notification_email_token_exp) < datetime.now(timezone.utc):
-        return jsonify({'error': 'Verification token has expired. Please request a new one.'}), 401
+        return jsonify({'error': 'Verification token has expired. Please request a new one.'}), VERIFICATION_LINK_REFUSED_STATUS
 
     # Mark as verified
     current_user.notification_email_verified = True
@@ -3970,11 +4033,89 @@ def remove_current_avatar(current_user):
 # sign-in both require user verification, so the device has already proven who
 # is present. Sign-in therefore issues tokens directly instead of returning
 # 'requires_2fa'.
+#
+# Audit N-01: the device's lock proves that someone holds the new device, not
+# that the account holder agreed to add it. Enrolment therefore also asks for
+# the factors the account already has.
 # ---------------------------------------------------------------------------
+
+MESSAGE_PASSKEY_PASSWORD_INVALID = 'passkeys.errorPasswordInvalid'
+MESSAGE_PASSKEY_CODE_INVALID = 'passkeys.errorCodeInvalid'
+EVENT_PASSKEY_ENROLMENT_DENIED = 'passkey_enrolment_denied'
+ERROR_PASSKEY_PASSWORD_INVALID = 'Password verification failed'
+ERROR_PASSKEY_CODE_INVALID = 'Invalid or missing 2FA code'
+
 
 def _passkey_refusal(error):
     """A refused ceremony, carrying the key the client translates."""
     return jsonify({'error': 'Passkey refused', 'message_key': error.message_key}), 400
+
+
+def _refuse_passkey_enrolment(user, error, message_key):
+    """403, not 401: the web client reads every 401 as an expired session and signs the person out."""
+    ActivityLog.log(
+        event_type=EVENT_PASSKEY_ENROLMENT_DENIED,
+        event_category='auth',
+        user_id=user.id,
+        description=f'Passkey enrolment denied for: {user.email}',
+        success=False,
+    )
+    return jsonify({'error': error, 'message_key': message_key}), 403
+
+
+def _spend_backup_code(user, data):
+    """Use up the backup code in ``data``. True when this request is the one that spent it.
+
+    Audit N-03: the codes are read from the database again, not taken from the loaded account, and the
+    matching one is removed by one conditional UPDATE, committed at once, that only applies while the
+    stored list is still the one just read. Of two requests bringing the same code, the second finds
+    the list changed (on PostgreSQL it first waits for the other's row lock) and is refused. So is a
+    request whose own, different code lost that race; its code stays unused.
+    """
+    # Same normalization as login.
+    backup_code = str(data.get('backup_code') or '').upper().replace('-', '').replace(' ', '')
+    if not backup_code:
+        return False
+    stored_codes = cast(User.two_factor_backup_codes, Text)
+    codes_as_read = db.session.execute(select(stored_codes).where(User.id == user.id)).scalar_one_or_none()
+    unused_codes = (json.loads(codes_as_read) if codes_as_read else None) or []
+    from werkzeug.security import check_password_hash
+    spent_code = next((hashed for hashed in unused_codes if check_password_hash(hashed, backup_code)), None)
+    if spent_code is None:
+        return False
+    remaining_codes = [hashed for hashed in unused_codes if hashed != spent_code]
+    spent = db.session.execute(
+        update(User).where(User.id == user.id, stored_codes == codes_as_read)
+        .values(two_factor_backup_codes=remaining_codes or None)
+        .execution_options(synchronize_session=False))
+    db.session.commit()
+    return spent.rowcount == 1
+
+
+def _spend_second_factor(user, data):
+    """A live TOTP code, or an unused backup code that this call uses up.
+
+    Unlike ``_second_factor_valid``, whose callers end the account's 2FA, the caller here
+    leaves it on, so a backup code has to stop working once it is used.
+    """
+    totp_code = data.get('totp_code')
+    if totp_code and user.two_factor_secret and _accept_totp_code(user, totp_code):
+        return True
+    return _spend_backup_code(user, data)
+
+
+def _passkey_enrolment_refusal(user, data):
+    """Audit N-01: the refusal for a caller who has not proven the account's factors, or None.
+
+    A passkey signs in on its own, so adding one takes what signing in takes: the password,
+    and a second factor while 2FA is on. A session alone is not enough.
+    """
+    password = data.get('password')
+    if not password or not user.check_password(password):
+        return _refuse_passkey_enrolment(user, ERROR_PASSKEY_PASSWORD_INVALID, MESSAGE_PASSKEY_PASSWORD_INVALID)
+    if user.two_factor_enabled and not _spend_second_factor(user, data):
+        return _refuse_passkey_enrolment(user, ERROR_PASSKEY_CODE_INVALID, MESSAGE_PASSKEY_CODE_INVALID)
+    return None
 
 
 @auth_bp.route('/passkeys', methods=['GET'])
@@ -3990,7 +4131,11 @@ def list_user_passkeys(current_user):
 @auth_bp.route('/passkeys/options', methods=['POST'])
 @token_required
 def passkey_enrolment_options(current_user):
-    """Challenge for adding a passkey to the signed-in account."""
+    """Challenge for adding a passkey, given only to a caller who proves the account's factors."""
+    body = request.get_json(silent=True)
+    refusal = _passkey_enrolment_refusal(current_user, body if isinstance(body, dict) else {})
+    if refusal:
+        return refusal
     try:
         return jsonify(passkey_service.registration_options(current_user))
     except passkey_service.PasskeyError as error:
@@ -4000,7 +4145,11 @@ def passkey_enrolment_options(current_user):
 @auth_bp.route('/passkeys', methods=['POST'])
 @token_required
 def add_user_passkey(current_user):
-    """Store a passkey the browser just created."""
+    """Store a passkey the browser just created.
+
+    The account's factors were proven when its challenge was issued: only that route opens an
+    enrolment, and this one stores nothing without one.
+    """
     data = request.get_json(silent=True) or {}
     credential = data.get('credential')
     if not isinstance(credential, dict):
@@ -4026,6 +4175,9 @@ def add_user_passkey(current_user):
         description=f'Passkey added: {passkey.name}',
         success=True,
     )
+    # The owner hears of every new sign-in method; a send that fails leaves the passkey in place.
+    from app.services.email_service import send_passkey_added_alert
+    send_passkey_added_alert(current_user, passkey.name, get_real_client_ip())
     return jsonify({'message': 'Passkey added', 'passkey': passkey.to_dict(
         passkey.relying_party_id)}), 201
 
@@ -4068,9 +4220,15 @@ def passkeys_offered_here():
     return jsonify({'available': passkey_service.passkeys_available()})
 
 
+PASSKEY_SIGN_IN_ATTEMPT = {'method': 'passkey'}
+
+
 @auth_bp.route('/passkeys/login/options', methods=['POST'])
 def passkey_sign_in_options():
     """Challenge for signing in. Names no account: passkeys here are discoverable."""
+    blocked = _blocked_caller_refusal(PASSKEY_SIGN_IN_ATTEMPT)
+    if blocked:
+        return blocked
     try:
         return jsonify(passkey_service.authentication_options())
     except passkey_service.PasskeyError as error:
@@ -4084,6 +4242,10 @@ def passkey_sign_in():
     credential = data.get('credential')
     if not isinstance(credential, dict):
         return jsonify({'error': 'Invalid request body'}), 400
+
+    blocked = _blocked_caller_refusal(PASSKEY_SIGN_IN_ATTEMPT)
+    if blocked:
+        return blocked
 
     ip_address = get_real_client_ip()
     try:

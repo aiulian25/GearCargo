@@ -10,6 +10,7 @@ import { useTranslation } from '../../contexts/LanguageContext'
 import { useAuth } from '../../contexts/AuthContext'
 import { useDateFormat } from '../../hooks/useDateFormat'
 import { APP_LOGO_SRC, APP_NAME } from '../../config/brand'
+import { secondFactorFields } from '../../utils/secondFactor'
 
 // Backup-codes PDF header geometry, in millimetres (jsPDF's default unit).
 const HEADER_HEIGHT_MM = 35
@@ -132,6 +133,8 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
   // Regenerate backup codes states
   const [showRegenerate, setShowRegenerate] = useState(false)
   const [regeneratePassword, setRegeneratePassword] = useState('')
+  // Audit N-02: new backup codes also need a live TOTP or one of the current backup codes.
+  const [regenerateCode, setRegenerateCode] = useState('')
   
   // Backup codes saved confirmation
   const [backupCodesSaved, setBackupCodesSaved] = useState(false)
@@ -212,10 +215,14 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
     setLoading(true)
     setError('')
     try {
-      const response = await api.post('/auth/2fa/regenerate-backup', { password: regeneratePassword })
+      const response = await api.post('/auth/2fa/regenerate-backup', {
+        password: regeneratePassword,
+        ...secondFactorFields(regenerateCode),
+      })
       setBackupCodes(response.data.backup_codes)
       setShowRegenerate(false)
       setRegeneratePassword('')
+      setRegenerateCode('')
       setBackupCodesSaved(false)
     } catch (err) {
       setError(err.response?.data?.error || t('common.errorOccurred') || 'An error occurred')
@@ -387,6 +394,7 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
     setShowRegenerate(false)
     setDisablePassword('')
     setRegeneratePassword('')
+    setRegenerateCode('')
     setBackupCodesSaved(false)
     onClose()
   }
@@ -553,18 +561,41 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
                   required
                 />
               </div>
+
+              <div>
+                <label htmlFor="two-factor-regenerate-code" className="block text-sm font-medium mb-2">
+                  {t('twoFactor.disableCodeLabel') || 'Authentication code'}
+                </label>
+                <input
+                  id="two-factor-regenerate-code"
+                  type="text"
+                  value={regenerateCode}
+                  onChange={(e) => setRegenerateCode(e.target.value)}
+                  className="input w-full font-mono tracking-wider"
+                  placeholder={t('twoFactor.codeOrBackupPlaceholder') || '6-digit or backup code'}
+                  inputMode="text"
+                  autoComplete="one-time-code"
+                  autoCapitalize="characters"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  required
+                />
+                <p className="mt-2 text-xs text-(--color-text-muted)">
+                  {t('twoFactor.disableCodeHint') || 'Enter a 6-digit code from your authenticator app, or one of your backup codes.'}
+                </p>
+              </div>
               
               <div className="flex gap-3">
                 <button
                   type="button"
-                  onClick={() => { setShowRegenerate(false); setRegeneratePassword(''); setError(''); }}
+                  onClick={() => { setShowRegenerate(false); setRegeneratePassword(''); setRegenerateCode(''); setError(''); }}
                   className="btn btn-secondary flex-1"
                 >
                   {t('common.cancel') || 'Cancel'}
                 </button>
                 <button
                   type="submit"
-                  disabled={loading || !regeneratePassword}
+                  disabled={loading || !regeneratePassword || !regenerateCode.trim()}
                   className="btn btn-primary flex-1"
                 >
                   {loading ? (t('common.loading') || 'Loading...') : (t('twoFactor.regenerate') || 'Regenerate')}

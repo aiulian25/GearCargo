@@ -1,6 +1,6 @@
 # GearCargo — Deployment Guide
 
-Complete step-by-step guide to deploy GearCargo on any Docker-capable machine — Linux servers, Synology NAS, cloud VMs, or Raspberry Pi.
+Complete step-by-step guide to deploy GearCargo on any Docker-capable amd64 (x86-64) machine — Linux servers, Synology NAS, or cloud VMs.
 
 > GearCargo runs as a **single all-in-one container** —
 > `ghcr.io/aiulian25/gearcargo:latest`, used by the root `docker-compose.yml`.
@@ -42,6 +42,7 @@ Complete step-by-step guide to deploy GearCargo on any Docker-capable machine �
 
 ## 1. Prerequisites
 
+- An **amd64 (x86-64)** machine
 - **Docker Engine** 20.10+ and **Docker Compose** v2
 - At least **1 GB RAM** and **2 GB disk** free
 - A terminal / SSH session on the target machine
@@ -495,6 +496,17 @@ server {
 
 Both domains point to the same backend — the app uses the Host header to enforce access policies.
 
+**Caching:** calendar feed links (`/api/calendar/feed/…`) are answered with `Cache-Control: private, no-store`,
+so a cache in front of GearCargo that follows the origin keeps no copy of a feed. Do not override that header for
+this path in a proxy or CDN (for example nginx `proxy_ignore_headers Cache-Control`): the cache would then
+keep serving a feed link after it is revoked.
+
+The widget endpoints (`/api/widget/v1/…`) are answered with `Cache-Control: private, no-store` and
+`Vary: X-API-Key`. Caches do not treat `X-API-Key` as a credential, so a cache that kept a widget answer would
+hand one account's vehicles to any caller of the same URL, with another key or with none. Do not override these
+headers for this path. A cache that must ignore `Cache-Control` should bypass `/api/widget/` altogether: it
+would otherwise keep a copy per key and go on serving it after the key is revoked.
+
 ---
 
 ## 10. Updating to a New Version
@@ -626,7 +638,8 @@ If domain-based access control is enabled and you get "Access denied for this do
 
 ### Synology DSM (Container Manager / SSH)
 
-On Synology the **standard single-container `docker-compose.yml` works as-is** —
+On Synology models with an Intel or AMD processor the **standard single-container
+`docker-compose.yml` works as-is** —
 just set `APP_PORT=5050` in `.env` (DSM uses 5000/5001). The single image starts
 as root and drops each service to its own user, so it fixes volume ownership
 automatically (no PUID/PGID juggling), and it carries no hard resource limits
@@ -719,14 +732,9 @@ automatically (no PUID/PGID juggling), and it carries no hard resource limits
 3. Add environment variables in the **Environment variables** section (same as `.env`)
 4. Volume paths use absolute host paths — adjust to your system
 
-### Oracle Cloud (Free Tier / ARM)
+### Oracle Cloud (Free Tier)
 
-The image is built for **linux/amd64**; `1.9.0` is the last release published for arm64. If running on ARM (Ampere A1):
-- Pin `ghcr.io/aiulian25/gearcargo:1.9.0` (it gets no later updates),
-- Build from source, or
-- Use QEMU emulation: `docker run --platform linux/amd64 ...` (slow)
-
-For AMD64 instances (VM.Standard.E2.1.Micro — free tier), the image works natively.
+Use an AMD64 instance (VM.Standard.E2.1.Micro — free tier), where the image works natively.
 
 Firewall: Oracle Cloud has both **iptables** and a **VCN Security List**. You must open the port in both:
 
@@ -737,18 +745,6 @@ sudo netfilter-persistent save
 
 # VCN: Oracle Cloud Console → Networking → VCN → Security Lists → Add Ingress Rule
 ```
-
-### Raspberry Pi
-
-- Use a **Pi 4 with 2GB+ RAM** minimum
-- The image is amd64 (`1.9.0` is the last release published for arm64) — to run a newer version on ARM, build from the Dockerfile:
-  ```bash
-  git clone https://github.com/aiulian25/gearcargo.git
-  cd gearcargo
-  docker compose -f docker-compose.yml build
-  docker compose -f docker-compose.yml up -d
-  ```
-- Consider reducing Gunicorn workers in `.env`: `GUNICORN_WORKERS=2`
 
 ---
 

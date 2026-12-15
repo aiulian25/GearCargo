@@ -7,8 +7,6 @@ from app.models import FuelPriceHistory
 from app.services.fuel_price_service import record_price_history
 from app.utils.timeutils import utc_today
 
-TODAY = utc_today()
-
 
 def _payload(last_update, diesel=1.50, petrol=1.40):
     return {
@@ -20,9 +18,9 @@ def _payload(last_update, diesel=1.50, petrol=1.40):
 
 def test_record_is_idempotent_per_country_and_date(app):
     with app.app_context():
-        record_price_history('UK', _payload(TODAY.isoformat(), diesel=1.50), app)
+        record_price_history('UK', _payload(utc_today().isoformat(), diesel=1.50), app)
         # Same (country, date) again — e.g. two scheduler runs in one week.
-        record_price_history('UK', _payload(TODAY.isoformat(), diesel=1.55), app)
+        record_price_history('UK', _payload(utc_today().isoformat(), diesel=1.55), app)
 
         rows = FuelPriceHistory.query.filter_by(country='UK').all()
         assert len(rows) == 1
@@ -31,8 +29,8 @@ def test_record_is_idempotent_per_country_and_date(app):
 
 def test_distinct_weeks_accrue_rows(app):
     with app.app_context():
-        record_price_history('UK', _payload((TODAY - timedelta(weeks=1)).isoformat()), app)
-        record_price_history('UK', _payload(TODAY.isoformat()), app)
+        record_price_history('UK', _payload((utc_today() - timedelta(weeks=1)).isoformat()), app)
+        record_price_history('UK', _payload(utc_today().isoformat()), app)
         assert FuelPriceHistory.query.filter_by(country='UK').count() == 2
 
 
@@ -47,7 +45,7 @@ def test_history_endpoint_orders_and_clamps(app, client, user, auth_headers):
     with app.app_context():
         for weeks_ago in (10, 2, 0):
             record_price_history(
-                'RO', _payload((TODAY - timedelta(weeks=weeks_ago)).isoformat(),
+                'RO', _payload((utc_today() - timedelta(weeks=weeks_ago)).isoformat(),
                                diesel=1.0 + weeks_ago), app)
 
     # Auth required.

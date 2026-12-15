@@ -1,13 +1,20 @@
 """Tests for F11 — 12-month forward cost forecast."""
 
+import calendar
+from datetime import date, timedelta
+
+import pytest
 from dateutil.relativedelta import relativedelta
 
 from app import db
-from app.models import User, Vehicle, TaxEntry
+from app.models import User, Vehicle, TaxEntry, ParkingEntry
 from app.models.insurance import InsurancePolicy
+from app.routes.vehicles import _build_forecast
 from app.utils.timeutils import utc_today
 
-FIRST = utc_today().replace(day=1)
+
+def _first_of_this_month():
+    return utc_today().replace(day=1)
 
 
 def _mk_vehicle(user_id, name='Focus', budget=None):
@@ -19,10 +26,11 @@ def _mk_vehicle(user_id, name='Focus', budget=None):
     return v
 
 
-def _mk_recurring_tax(user_id, vehicle_id, amount, currency='GBP'):
-    t = TaxEntry(user_id=user_id, vehicle_id=vehicle_id, date=FIRST, amount=amount,
+def _mk_recurring_tax(user_id, vehicle_id, amount, currency='GBP', recurrence_type='monthly', next_due_date=None):
+    first = _first_of_this_month()
+    t = TaxEntry(user_id=user_id, vehicle_id=vehicle_id, date=first, amount=amount,
                  currency=currency, tax_type='road_tax', recurring=True,
-                 recurrence_type='monthly', next_due_date=FIRST)
+                 recurrence_type=recurrence_type, next_due_date=next_due_date or first)
     db.session.add(t)
     db.session.commit()
     return t
@@ -41,7 +49,7 @@ def test_twelve_buckets_in_user_currency(app, client, user, auth_headers):
     assert body['months'] == 12
     assert body['currency'] == (user.currency or 'GBP')
     # First bucket is the current month.
-    assert body['buckets'][0]['month'] == FIRST.strftime('%Y-%m')
+    assert body['buckets'][0]['month'] == _first_of_this_month().strftime('%Y-%m')
 
 
 def test_monthly_recurring_tax_appears_every_month(app, client, user, auth_headers):
@@ -61,8 +69,8 @@ def test_annual_insurance_spread_to_monthly(app, client, user, auth_headers):
         db.session.add(InsurancePolicy(
             user_id=user.id, vehicle_id=v.id, provider='Aviva', premium=1200,
             payment_frequency='annual', currency=user.currency or 'GBP', status='active',
-            start_date=FIRST - relativedelta(months=1),
-            end_date=FIRST + relativedelta(months=18)))
+            start_date=_first_of_this_month() - relativedelta(months=1),
+            end_date=_first_of_this_month() + relativedelta(months=18)))
         db.session.commit()
         vid = v.id
     body = client.get(f'/api/vehicles/{vid}/forecast', headers=auth_headers(user.id)).get_json()
@@ -104,3 +112,137 @@ def test_fleet_forecast_sums_vehicles(app, client, user, auth_headers):
     assert len(body['buckets']) == 12
     # Both vehicles' monthly taxes summed into each month.
     assert body['buckets'][0]['breakdown']['tax'] == 50.0
+
+
+# Audit C-03: each recurring cost stopped after 500 steps counted from its due date. A daily cost
+# has up to 731 dates in a 24-month forecast, so the later months showed too little or nothing, and
+# a daily cost more than 500 days overdue never reached the forecast at all.
+
+LONGEST_FORECAST_MONTHS = 24
+DEFAULT_FORECAST_MONTHS = 12
+VEHICLE_FORECAST_URL = '/api/vehicles/{vehicle_id}/forecast?months={months}'
+FLEET_FORECAST_URL = '/api/forecast?months={months}'
+PERMIT_CHARGE = 2
+DAYS_BETWEEN_CHARGES = {'daily': 1, 'weekly': 7}
+AUDITED_DAY = date(2026, 12, 6)
+AUDITED_FIRST_DUE = date(2026, 12, 1)
+AUDITED_DAILY_DATES = 731
+AUDITED_LAST_MONTH = '2028-11'
+DAYS_IN_NOVEMBER = 30
+QUARTERLY_TAX = 90
+MONTHS_OVERDUE = 14
+
+
+def _mk_recurring_permit(user, vehicle_id, next_due_date, recurrence_type='daily'):
+    db.session.add(ParkingEntry(
+        user_id=user.id, vehicle_id=vehicle_id, date=next_due_date, amount=PERMIT_CHARGE,
+        currency=user.currency or 'GBP', parking_type='permit', recurring=True,
+        recurrence_type=recurrence_type, next_due_date=next_due_date))
+    db.session.commit()
+
+
+def _vehicle_with_permit(app, user, next_due_date, recurrence_type='daily'):
+    with app.app_context():
+        vehicle = _mk_vehicle(user.id)
+        _mk_recurring_permit(user, vehicle.id, next_due_date, recurrence_type)
+        return vehicle.id
+
+
+def _parking_by_month(forecast):
+    return {bucket['month']: bucket['breakdown']['parking'] for bucket in forecast['buckets']}
+
+
+def _charges_in(month, first_due, recurrence_type):
+    """Permit charges in *month* ('YYYY-MM'): one on each date of the series that starts on *first_due*."""
+    year, month_number = (int(part) for part in month.split('-'))
+    days_in_month = calendar.monthrange(year, month_number)[1]
+    days_since_first_due = [(date(year, month_number, day) - first_due).days for day in range(1, days_in_month + 1)]
+    return sum(days >= 0 and days % DAYS_BETWEEN_CHARGES[recurrence_type] == 0 for days in days_since_first_due)
+
+
+def _expected_parking(forecast, first_due, recurrence_type='daily'):
+    return {bucket['month']: PERMIT_CHARGE * _charges_in(bucket['month'], first_due, recurrence_type)
+            for bucket in forecast['buckets']}
+
+
+@pytest.mark.parametrize('url', [VEHICLE_FORECAST_URL, FLEET_FORECAST_URL], ids=['one vehicle', 'fleet'])
+def test_a_daily_cost_is_counted_on_every_day_of_the_longest_forecast(app, client, user, auth_headers, url):
+    first_due = _first_of_this_month()
+    vehicle_id = _vehicle_with_permit(app, user, first_due)
+
+    forecast = client.get(url.format(vehicle_id=vehicle_id, months=LONGEST_FORECAST_MONTHS),
+                          headers=auth_headers(user.id)).get_json()
+
+    assert len(forecast['buckets']) == LONGEST_FORECAST_MONTHS
+    assert _parking_by_month(forecast) == _expected_parking(forecast, first_due)   # was: nothing after the 500th day
+
+
+def test_the_audited_window_holds_all_731_daily_charges(app, user):
+    with app.app_context():
+        vehicle = _mk_vehicle(user.id)
+        _mk_recurring_permit(user, vehicle.id, AUDITED_FIRST_DUE)
+        forecast = _build_forecast(user, [vehicle], LONGEST_FORECAST_MONTHS, today=AUDITED_DAY)
+
+    parking = _parking_by_month(forecast)
+    assert sum(parking.values()) == PERMIT_CHARGE * AUDITED_DAILY_DATES      # was: 500 charges
+    assert list(parking)[-1] == AUDITED_LAST_MONTH
+    assert parking[AUDITED_LAST_MONTH] == PERMIT_CHARGE * DAYS_IN_NOVEMBER   # was: 0
+
+
+@pytest.mark.parametrize('recurrence_type, days_overdue', [('daily', 600), ('weekly', 45)])
+def test_an_overdue_cost_keeps_its_dates_and_is_forecast_from_this_month(
+        app, client, user, auth_headers, recurrence_type, days_overdue):
+    first_due = _first_of_this_month() - timedelta(days=days_overdue)
+    vehicle_id = _vehicle_with_permit(app, user, first_due, recurrence_type)
+
+    forecast = client.get(VEHICLE_FORECAST_URL.format(vehicle_id=vehicle_id, months=DEFAULT_FORECAST_MONTHS),
+                          headers=auth_headers(user.id)).get_json()
+
+    # was, for the daily cost 600 days overdue: 0 in every month
+    assert _parking_by_month(forecast) == _expected_parking(forecast, first_due, recurrence_type)
+
+
+@pytest.mark.parametrize('until_first_due', [
+    relativedelta(months=2, days=9),
+    relativedelta(months=DEFAULT_FORECAST_MONTHS, days=-1),
+    relativedelta(months=DEFAULT_FORECAST_MONTHS),
+], ids=['part-way through', 'on its last day', 'the day after it ends'])
+def test_a_daily_cost_is_counted_from_its_first_due_date_to_the_end_of_the_forecast(
+        app, client, user, auth_headers, until_first_due):
+    first_due = _first_of_this_month() + until_first_due
+    vehicle_id = _vehicle_with_permit(app, user, first_due)
+
+    forecast = client.get(VEHICLE_FORECAST_URL.format(vehicle_id=vehicle_id, months=DEFAULT_FORECAST_MONTHS),
+                          headers=auth_headers(user.id)).get_json()
+
+    assert _parking_by_month(forecast) == _expected_parking(forecast, first_due)
+
+
+def test_an_overdue_quarterly_cost_falls_in_every_third_month(app, client, user, auth_headers):
+    with app.app_context():
+        vehicle = _mk_vehicle(user.id)
+        _mk_recurring_tax(user.id, vehicle.id, QUARTERLY_TAX, currency=user.currency or 'GBP',
+                          recurrence_type='quarterly',
+                          next_due_date=_first_of_this_month() - relativedelta(months=MONTHS_OVERDUE))
+        vehicle_id = vehicle.id
+
+    forecast = client.get(VEHICLE_FORECAST_URL.format(vehicle_id=vehicle_id, months=DEFAULT_FORECAST_MONTHS),
+                          headers=auth_headers(user.id)).get_json()
+
+    # Fourteen months overdue: the fifth quarter after it falls next month.
+    taxed_months = [index for index, bucket in enumerate(forecast['buckets']) if bucket['breakdown']['tax']]
+    assert taxed_months == [1, 4, 7, 10]
+    assert {forecast['buckets'][index]['breakdown']['tax'] for index in taxed_months} == {QUARTERLY_TAX}
+
+
+def test_a_monthly_cost_due_on_the_31st_is_forecast_in_every_month(app, client, user, auth_headers):
+    with app.app_context():
+        vehicle = _mk_vehicle(user.id)
+        _mk_recurring_tax(user.id, vehicle.id, QUARTERLY_TAX, currency=user.currency or 'GBP',
+                          next_due_date=date(2024, 1, 31))
+        vehicle_id = vehicle.id
+
+    forecast = client.get(VEHICLE_FORECAST_URL.format(vehicle_id=vehicle_id, months=DEFAULT_FORECAST_MONTHS),
+                          headers=auth_headers(user.id)).get_json()
+
+    assert [bucket['breakdown']['tax'] for bucket in forecast['buckets']] == [QUARTERLY_TAX] * DEFAULT_FORECAST_MONTHS

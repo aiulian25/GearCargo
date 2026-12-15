@@ -1,7 +1,8 @@
 import UnsavedChangesProvider from './components/UnsavedChangesProvider'
 import { useEffect, lazy, Suspense } from 'react'
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom'
-import { REMINDER_ROUTE, reminderAuthPath, reminderIdFromPath, reminderReturnPath } from './utils/reminderRoutes'
+import { REMINDER_ROUTE } from './utils/reminderRoutes'
+import { signInPath, signInReturnPath } from './utils/signInReturn'
 import toast, { Toaster, useToasterStore } from 'react-hot-toast'
 import { useAuth } from './contexts/AuthContext'
 
@@ -77,7 +78,6 @@ const SharedReport = lazy(() => import('./pages/SharedReport'))
 const ProtectedRoute = ({ children, allowPasswordChange = false }) => {
   const { isAuthenticated, isLoading, user } = useAuth()
   const location = useLocation()
-  const reminderId = reminderIdFromPath(location.pathname) || new URLSearchParams(location.search).get('reminder')
   
   if (isLoading) {
     return (
@@ -88,19 +88,19 @@ const ProtectedRoute = ({ children, allowPasswordChange = false }) => {
   }
   
   if (!isAuthenticated) {
-    return <Navigate to={reminderAuthPath('/login', reminderId)} replace />
+    return <Navigate to={signInPath('/login', location)} replace />
   }
   
   // Force password change if required (except on the password change page itself)
   if (user?.must_change_password && !allowPasswordChange) {
-    return <Navigate to={reminderAuthPath('/change-password', reminderId)} replace />
+    return <Navigate to={signInPath('/change-password', location)} replace />
   }
   
   return children
 }
 
 // Public Route (redirect to app if authenticated)
-const PublicRoute = ({ children }) => {
+const PublicRoute = ({ children, allowSignedIn = false }) => {
   const { isAuthenticated, isLoading } = useAuth()
   const location = useLocation()
   
@@ -112,8 +112,8 @@ const PublicRoute = ({ children }) => {
     )
   }
   
-  if (isAuthenticated) {
-    return <Navigate to={reminderReturnPath(location.search)} replace />
+  if (isAuthenticated && !allowSignedIn) {
+    return <Navigate to={signInReturnPath(location.search)} replace />
   }
   
   return children
@@ -184,8 +184,11 @@ function App() {
         {/* Auth Routes - Public only */}
         <Route path="/login" element={<AuthLayout><PublicRoute><Login /></PublicRoute></AuthLayout>} />
         <Route path="/register" element={<AuthLayout><PublicRoute><Register /></PublicRoute></AuthLayout>} />
-        <Route path="/forgot-password" element={<AuthLayout><PublicRoute><ForgotPassword /></PublicRoute></AuthLayout>} />
-        <Route path="/reset-password" element={<AuthLayout><PublicRoute><ResetPassword /></PublicRoute></AuthLayout>} />
+
+        {/* Password Reset - Accessible when logged in or logged out: the server asks for no sign-in to reset a
+            password. Still held back while the session check runs, which mounts the app again when it ends. */}
+        <Route path="/forgot-password" element={<AuthLayout><PublicRoute allowSignedIn><ForgotPassword /></PublicRoute></AuthLayout>} />
+        <Route path="/reset-password" element={<AuthLayout><PublicRoute allowSignedIn><ResetPassword /></PublicRoute></AuthLayout>} />
         
         {/* Email Verification - Accessible when logged in or logged out */}
         <Route path="/verify-email" element={<VerifyEmail />} />

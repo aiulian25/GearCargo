@@ -48,6 +48,8 @@ import threading
 from app.models import AppSetting
 from app.services import restore_transaction as tx
 
+BACKEND = Path(__file__).resolve().parents[1]
+
 
 class SimulatedCrash(BaseException):
     pass
@@ -245,6 +247,31 @@ def test_startup_recovery_failure_still_logs_error_with_traceback(app, caplog):
     assert journal_path.exists()
 
 
+def leave_interrupted_restore(app, *, committed):
+    # What a killed process leaves: its journal, and the commit marker when its transaction had ended.
+    with app.app_context(), tx.activity_guard(exclusive=True):
+        journal = tx.Journal.create('personal')
+        if not committed:
+            return
+        journal.data['db_started'] = True
+        journal.save('committing')
+        journal.mark_transaction()
+        db.session.commit()
+
+
+@pytest.mark.parametrize('committed, outcome', [(False, 'rolled_back'), (True, 'completed')])
+def test_recovery_command_reports_what_startup_resolved(app, caplog, committed, outcome):
+    # `flask recover-restores` starts the application before its command runs, and start-up recovers first.
+    leave_interrupted_restore(app, committed=committed)
+    restarted = restart_application(app)
+    command = restarted.test_cli_runner().invoke(args=['recover-restores'])
+    assert (command.exit_code, command.output.split()) == (0, [outcome])
+    assert [(record.levelno, record.getMessage()) for record in startup_recovery_logs(caplog)] == [
+        (logging.WARNING, f'Restore recovery at start-up resolved an interrupted restore: {outcome}.')]
+    # Told once: a second run in the same process has nothing to report.
+    assert restarted.test_cli_runner().invoke(args=['recover-restores']).output.split() == ['idle']
+
+
 def test_journal_recovered_elsewhere_after_precheck_reports_idle(app, monkeypatch):
     with app.app_context(), tx.activity_guard(exclusive=True):
         journal = tx.Journal.create('personal')
@@ -417,6 +444,59 @@ def test_real_postgres_system_restore(app, user, tmp_path, monkeypatch, fault):
     assert not (tx.state_root() / 'active.json').exists()
 
 
+MIGRATION_TABLE = 'alembic_version'
+# SQL after a dump of this installation that makes it the dump of another one, and the refusal it earns.
+OTHER_INSTALLATIONS = {
+    'missing-table': (b'DROP TABLE public.todos CASCADE;', 'schema is incompatible'),
+    'changed-column': (b'ALTER TABLE public.vehicles ALTER COLUMN name TYPE text;', 'columns are incompatible'),
+    'other-revision': (b"UPDATE public.alembic_version SET version_num = 'another_release';", 'migration version differs'),
+}
+
+
+def legacy_system_archive(path, dump):
+    # Version 3.0, as the container script writes it: no checksum inventory to keep in step with the dump.
+    manifest = {'version': '3.0', 'type': 'system_full', 'database': {'engine': 'postgresql'}}
+    members = {'manifest.json': json.dumps(manifest).encode(), 'database/database.sql.gz': gzip.compress(dump)}
+    with tarfile.open(path, 'w:gz') as output:
+        for name, body in members.items():
+            item = tarfile.TarInfo(name); item.size = len(body); output.addfile(item, BytesIO(body))
+    return path
+
+
+@pytest.mark.skipif(os.environ.get('GC_RESTORE_POSTGRES_TESTS') != '1', reason='requires disposable PostgreSQL and CLI tools')
+@pytest.mark.parametrize('difference', sorted(OTHER_INSTALLATIONS))
+def test_real_postgres_refuses_a_dump_of_another_installation(app, user, tmp_path, monkeypatch, difference):
+    from app.routes import backup
+    statement, refusal = OTHER_INSTALLATIONS[difference]
+    roots = [tmp_path / 'pg-attachments', tmp_path / 'pg-uploads']
+    for root in roots:
+        root.mkdir(); (root / 'receipt.txt').write_bytes(b'live media')
+    monkeypatch.setattr(backup, 'get_attachment_folder', lambda: str(roots[0]))
+    monkeypatch.setattr(backup, 'get_uploads_folder', lambda: str(roots[1]))
+    car = Vehicle(user_id=user.id, name='live database')
+    db.session.add(car); db.session.commit(); car_id = car.id
+    # The test schema comes from the models; a migrated installation also records its revision.
+    with db.engine.begin() as connection:
+        connection.execute(tx.text(f'CREATE TABLE {MIGRATION_TABLE} (version_num VARCHAR(32) NOT NULL PRIMARY KEY)'))
+        connection.execute(tx.text(f"INSERT INTO {MIGRATION_TABLE} VALUES ('this_release')"))
+    try:
+        dump = gzip.decompress(backup._run_pg_dump_bytes()) + b'\n' + statement + b'\n'
+        archive = legacy_system_archive(tmp_path / 'another-installation.tar.gz', dump)
+        with pytest.raises(ValueError, match=refusal):
+            backup.restore_system_backup_archive(archive)
+        db.session.remove()
+        assert db.session.get(Vehicle, car_id).name == 'live database'
+        assert all((root / 'receipt.txt').read_bytes() == b'live media' for root in roots)
+        with db.engine.connect() as connection:
+            assert not connection.execute(tx.text("SELECT datname FROM pg_database WHERE datname LIKE 'gc_restore_%'")).all()
+            assert connection.execute(tx.text(f'SELECT version_num FROM {MIGRATION_TABLE}')).scalars().all() == ['this_release']
+        assert not (tx.state_root() / 'active.json').exists()
+    finally:
+        db.session.remove()
+        with db.engine.begin() as connection:
+            connection.execute(tx.text(f'DROP TABLE IF EXISTS {MIGRATION_TABLE}'))
+
+
 @pytest.mark.skipif(os.environ.get('GC_RESTORE_POSTGRES_TESTS') != '1', reason='requires disposable PostgreSQL and CLI tools')
 def test_real_postgres_sql_error_rolls_back_earlier_statements(app, user, tmp_path):
     from app.routes import backup
@@ -461,7 +541,10 @@ with app.app_context(), tx.activity_guard(exclusive=True):
     tx.write_bytes(incoming, gzip.compress(b"UPDATE public.vehicles SET name='partial'; SELECT pg_sleep(60);"))
     backup._restore_pg_dump_file(incoming, marker=journal.marker, journal=journal)
 ''')
-    environment = {**os.environ, 'GC_TEST_BACKUP_FOLDER': app.config['BACKUP_FOLDER'],
+    # The child runs as `python <path>`: its import path starts at the script's folder, not at backend/.
+    import_path = os.pathsep.join(filter(None, (str(BACKEND), os.environ.get('PYTHONPATH'))))
+    environment = {**os.environ, 'PYTHONPATH': import_path,
+        'GC_TEST_BACKUP_FOLDER': app.config['BACKUP_FOLDER'],
         'GC_TEST_UPLOAD_FOLDER': app.config['UPLOAD_FOLDER'],
         'GC_TEST_VOLUMES_PATH': app.config['VOLUMES_PATH'],
         'GC_TEST_SESSION_FOLDER': str(tmp_path / 'child-session')}

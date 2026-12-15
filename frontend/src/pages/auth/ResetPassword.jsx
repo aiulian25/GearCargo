@@ -1,8 +1,10 @@
 import { useState, useEffect } from 'react'
-import { Link, useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { useForm } from 'react-hook-form'
 import { useLanguage } from '../../contexts/LanguageContext'
+import { useAuth } from '../../contexts/AuthContext'
 import { authApi } from '../../services/api'
+import { PASSWORD_RESET_DONE_STATE } from '../../config/session'
 import toast from 'react-hot-toast'
 
 // Password strength indicator component
@@ -96,14 +98,19 @@ function PasswordStrength({ password }) {
 
 export default function ResetPassword() {
   const { t } = useLanguage()
+  const { isAuthenticated, refreshUser } = useAuth()
+  const location = useLocation()
+  const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const [isLoading, setIsLoading] = useState(false)
   const [showPassword, setShowPassword] = useState(false)
   const [showConfirmPassword, setShowConfirmPassword] = useState(false)
-  const [isSuccess, setIsSuccess] = useState(false)
   const [isInvalidToken, setIsInvalidToken] = useState(false)
   
   const token = searchParams.get('token')
+  // The result is kept in the history entry, not in the page: a reset can end this browser's sign-in, and the
+  // application, this page with it, is mounted again when it does (AccountApp).
+  const isSuccess = Boolean(location.state?.[PASSWORD_RESET_DONE_STATE])
   
   const { register, handleSubmit, watch, formState: { errors } } = useForm()
   const watchPassword = watch('password')
@@ -123,7 +130,12 @@ export default function ResetPassword() {
     setIsLoading(true)
     try {
       await authApi.verifyPasswordReset(token, data.password)
-      setIsSuccess(true)
+      const { pathname, search, hash } = location
+      navigate({ pathname, search, hash }, { replace: true, state: { [PASSWORD_RESET_DONE_STATE]: true } })
+      // The reset ended every session of its account. Asking who is signed in ends this browser's sign-in when
+      // it was one of them and keeps another account's. The result shows once that is settled, so that
+      // "Continue to Login" never meets a sign-in the reset has ended.
+      if (isAuthenticated) await refreshUser()
       toast.success(t('auth.passwordResetSuccess') || 'Password reset successfully!')
     } catch (error) {
       const errorMsg = error.response?.data?.error
@@ -178,7 +190,7 @@ export default function ResetPassword() {
   }
   
   // Success state
-  if (isSuccess) {
+  if (isSuccess && !isLoading) {
     return (
       <div className="slide-up-enter">
         <div className="text-center">

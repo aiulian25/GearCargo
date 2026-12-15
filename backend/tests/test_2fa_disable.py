@@ -15,6 +15,7 @@ from app.routes.auth import _set_totp_secret
 
 PASSWORD = "StrongPass123!"
 DISABLE_URL = "/api/auth/2fa/disable"
+REFUSED = 403  # never 401: the web client signs out on any 401
 
 
 def _enable_2fa(uid, backup_plain="DEADBEEF"):
@@ -45,7 +46,7 @@ def test_password_only_is_rejected_when_enabled(app, client, user, auth_headers)
         uid = user.id
 
     resp = client.post(DISABLE_URL, json={"password": PASSWORD}, headers=auth_headers(uid))
-    assert resp.status_code == 401, resp.get_json()
+    assert resp.status_code == REFUSED, resp.get_json()
     assert _still_enabled(app, uid)  # untouched
 
 
@@ -97,7 +98,7 @@ def test_wrong_totp_is_rejected(app, client, user, auth_headers):
         json={"password": PASSWORD, "totp_code": wrong},
         headers=auth_headers(uid),
     )
-    assert resp.status_code == 401, resp.get_json()
+    assert resp.status_code == REFUSED, resp.get_json()
     assert _still_enabled(app, uid)
 
 
@@ -112,7 +113,7 @@ def test_wrong_password_still_rejected_first(app, client, user, auth_headers):
         json={"password": "NotMyPassword!", "totp_code": pyotp.TOTP(secret).now()},
         headers=auth_headers(uid),
     )
-    assert resp.status_code == 401
+    assert resp.status_code == REFUSED
     assert "Password" in (resp.get_json() or {}).get("error", "")
     assert _still_enabled(app, uid)
 

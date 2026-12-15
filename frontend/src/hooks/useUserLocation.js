@@ -5,6 +5,7 @@ import {
   FALLBACK_LOCATION, GEOLOCATION_OPTIONS, LOCATION_CACHE_MAX_AGE_MS, LOCATION_CACHE_STORAGE_KEY,
   LOCATION_CONSENT_DEFERRED, LOCATION_CONSENT_DEFERRED_AT_STORAGE_KEY, LOCATION_CONSENT_DEFER_MS,
   LOCATION_CONSENT_GRANTED, LOCATION_CONSENT_STORAGE_KEY,
+  POSITION_SOURCE_DEVICE, POSITION_SOURCE_NONE, POSITION_SOURCE_SAVED,
 } from '../config/location'
 
 function readConsent() {
@@ -32,8 +33,18 @@ function cachedLocation(identity) {
   }
 }
 
-/** Reads this device's position only after this device agreed; auto-detect off never reads it. */
-export function useUserLocation(user) {
+function positionSourceOf(autoDetect, readsDevicePosition) {
+  if (!autoDetect) return POSITION_SOURCE_SAVED
+  if (readsDevicePosition) return POSITION_SOURCE_DEVICE
+  return POSITION_SOURCE_NONE
+}
+
+/**
+ * Reads this device's position only after this device agreed; auto-detect off never reads it.
+ * While *enabled* is false there is no position and nothing is read, so a page that already
+ * has what it needs can leave the device alone.
+ */
+export function useUserLocation(user, enabled = true) {
   const [consent, setConsent] = useState(readConsent)
   const [userLocation, setUserLocation] = useState(null)
   const [positionFailed, setPositionFailed] = useState(false)
@@ -42,8 +53,13 @@ export function useUserLocation(user) {
   const wantsDevicePosition = autoDetect && deviceLocationAvailable
   // Also offered while the dialog is open, so focus can go back to the button that reopened it.
   const canAskAgain = wantsDevicePosition && consent !== LOCATION_CONSENT_GRANTED
+  const readsDevicePosition = wantsDevicePosition && consent === LOCATION_CONSENT_GRANTED
 
   useEffect(() => {
+    if (!enabled) {
+      setUserLocation(null)
+      return
+    }
     if (!autoDetect) {
       setUserLocation(savedLocation(user))
       return
@@ -80,7 +96,7 @@ export function useUserLocation(user) {
       GEOLOCATION_OPTIONS,
     )
     return () => { cancelled = true }
-  }, [autoDetect, consent, deviceLocationAvailable, user])
+  }, [autoDetect, consent, deviceLocationAvailable, enabled, user])
 
   // Each choice removes the other's key, so the latest one wins even when another tab made the earlier one.
   const allowLocation = useCallback(() => {
@@ -100,6 +116,7 @@ export function useUserLocation(user) {
 
   return {
     userLocation,
+    positionSource: positionSourceOf(autoDetect, readsDevicePosition),
     // This device agreed, but the browser refused or could not supply a position.
     locationUnavailable: wantsDevicePosition && positionFailed,
     consentPending: wantsDevicePosition && !consent,
