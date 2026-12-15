@@ -1,191 +1,236 @@
 {
-  "version": "1.12.1",
-  "date": "2026-12-05",
+  "version": "1.13.0",
+  "date": "2026-12-15",
   "notes": {
     "en": [
       {
         "type": "security",
-        "title": "Updated libraries",
-        "desc": "Libraries the app is built with are updated to address newly published security advisories."
+        "title": "Second factor for new passkeys and backup codes",
+        "desc": "Adding a passkey or making new backup codes now asks for a code from your authenticator app, or a backup code, as well as your password."
       },
       {
         "type": "security",
-        "title": "Safer sign-in",
-        "desc": "Someone else's failed sign-ins no longer lock a browser for everyone who uses it, the sign-in answer no longer reveals whether an account exists, and a two-factor code works only once."
+        "title": "Backup codes and sign-in limits hold",
+        "desc": "A backup code works only once, even when it is sent twice at the same moment, and every failed sign-in counts towards the lockout, also when many arrive together."
       },
       {
         "type": "security",
-        "title": "Security questions are removed",
-        "desc": "Recovering an account with security questions gave away too much, so they are gone, together with the answers you saved. A forgotten password is reset by e-mail."
+        "title": "Private links stay out of caches",
+        "desc": "Calendar feed links and the home-screen widget tell proxies and CDNs not to keep a copy, so a link or key you revoke stops working everywhere."
       },
       {
         "type": "security",
-        "title": "A new password signs out your other devices",
-        "desc": "Changing your password ends every other session. The device you change it on stays signed in."
-      },
-      {
-        "type": "new",
-        "title": "Storage limit per account",
-        "desc": "Each account other than administrators can keep up to 10 GB of documents and stored backups. Administration → Users shows how much each account uses."
-      },
-      {
-        "type": "new",
-        "title": "Deleting an expense can delete its documents",
-        "desc": "When an expense has documents, deleting it asks whether to delete them as well or keep them with the vehicle."
-      },
-      {
-        "type": "new",
-        "title": "Safer updates",
-        "desc": "Before an update changes the database, the server keeps a copy of it (the newest three), so an update can be undone."
+        "title": "Limits for large files",
+        "desc": "A CSV import takes up to 2 MB and 10,000 rows, and a backup fetched from your WebDAV server up to the upload limit (200 MB by default). A larger file, or a CSV line that cannot be read, is refused with a message instead of an error."
       },
       {
         "type": "fix",
-        "title": "Monthly payments keep their day",
-        "desc": "Monthly tax and parking payments due on the 29th, 30th or 31st no longer move to an earlier day after February."
+        "title": "Signed in until you sign out",
+        "desc": "A session whose access token has run out is renewed instead of ended: in background sync, on the sign-in page and in the password forms. A password-reset link opened in a browser that is still signed in now opens its form."
       },
       {
         "type": "fix",
-        "title": "Tabs no longer sign each other out",
-        "desc": "Several open tabs take turns renewing your session, so one no longer signs out the others."
+        "title": "Signing out reaches the server",
+        "desc": "A sign-out made after the access token ran out, or while the server could not be reached, is completed on the server, at the latest the next time you open the app."
       },
       {
         "type": "fix",
-        "title": "The backup status deletes nothing",
-        "desc": "Opening the backup status could delete stored backups it took for duplicates. It now only lists them."
+        "title": "Taxes paid in instalments, and renewals",
+        "desc": "A recurring tax paid in instalments is next due one period after the payment, a paid tax is due again on the day its validity ends, and a new recurring tax replaces the running one of the same type straight away."
       },
       {
         "type": "fix",
-        "title": "Faster statistics",
-        "desc": "Charts and statistics are added up by the database, so they stay quick with many entries."
+        "title": "Forecasts include every daily cost",
+        "desc": "Daily recurring taxes and parking are counted across the whole 24-month forecast instead of stopping part of the way."
       },
       {
-        "type": "security",
-        "title": "Unsubscribing asks first",
-        "desc": "The unsubscribe link in e-mails now asks you to confirm, so a mail scanner that opens it no longer turns your notifications off."
+        "type": "fix",
+        "title": "Fuel prices once a day",
+        "desc": "Your Garage asks for fuel prices once a day instead of on every visit and every 30 minutes, since the prices are published weekly."
+      },
+      {
+        "type": "fix",
+        "title": "Sign-in alert buttons open the right page",
+        "desc": "The buttons in sign-in alert e-mails open your password and sessions settings instead of Your Garage."
+      },
+      {
+        "type": "fix",
+        "title": "Push notifications can be turned off",
+        "desc": "Turning push notifications off works also on devices with notification history, and devices the push service reports gone are removed."
+      },
+      {
+        "type": "fix",
+        "title": "Safer vehicle photos",
+        "desc": "Replacing a vehicle photo keeps the old one until the new one is saved, and a photo that cannot be removed is reported instead of failing."
+      },
+      {
+        "type": "fix",
+        "title": "Text from more PDF receipts",
+        "desc": "A PDF whose font maps a character oddly keeps the rest of its text instead of losing all of it."
+      },
+      {
+        "type": "fix",
+        "title": "The storage limit holds",
+        "desc": "Several uploads at the same moment can no longer take an account past its storage limit."
+      },
+      {
+        "type": "fix",
+        "title": "LubeLogger import report",
+        "desc": "Reminders for vehicles missing from a LubeLogger backup are counted with the other skipped records instead of disappearing silently."
       }
     ],
     "ro": [
       {
         "type": "security",
-        "title": "Biblioteci actualizate",
-        "desc": "Bibliotecile cu care este construită aplicația sunt actualizate pentru a rezolva avertizări de securitate publicate recent."
+        "title": "Al doilea factor pentru chei de acces și coduri de backup noi",
+        "desc": "Adăugarea unei chei de acces sau generarea unor coduri de backup noi cere acum, pe lângă parolă, un cod din aplicația de autentificare sau un cod de backup."
       },
       {
         "type": "security",
-        "title": "Autentificare mai sigură",
-        "desc": "Încercările eșuate ale altcuiva nu mai blochează browserul pentru toți cei care îl folosesc, răspunsul la autentificare nu mai arată dacă un cont există, iar un cod de autentificare în doi pași merge o singură dată."
+        "title": "Codurile de backup și limitele de conectare rezistă",
+        "desc": "Un cod de backup funcționează o singură dată, chiar dacă este trimis de două ori în același moment, iar fiecare conectare eșuată se numără pentru blocare, chiar și când sosesc multe deodată."
       },
       {
         "type": "security",
-        "title": "Întrebările de securitate au fost eliminate",
-        "desc": "Recuperarea contului cu întrebări de securitate dezvăluia prea mult, așa că au dispărut, împreună cu răspunsurile salvate. O parolă uitată se resetează prin e-mail."
+        "title": "Linkurile private nu rămân în cache",
+        "desc": "Linkurile de calendar și widgetul de pe ecranul principal le cer proxy-urilor și CDN-urilor să nu păstreze copii, așa că un link sau o cheie pe care o revoci nu mai funcționează nicăieri."
       },
       {
         "type": "security",
-        "title": "O parolă nouă te deconectează de pe celelalte dispozitive",
-        "desc": "Schimbarea parolei încheie toate celelalte sesiuni. Dispozitivul pe care o schimbi rămâne conectat."
-      },
-      {
-        "type": "new",
-        "title": "Limită de spațiu pentru fiecare cont",
-        "desc": "Fiecare cont, în afară de administratori, poate păstra până la 10 GB de documente și copii de rezervă stocate. Administrare → Utilizatori arată cât folosește fiecare cont."
-      },
-      {
-        "type": "new",
-        "title": "Ștergerea unei cheltuieli îi poate șterge și documentele",
-        "desc": "Când o cheltuială are documente, la ștergere ești întrebat dacă le ștergi și pe ele sau le păstrezi la vehicul."
-      },
-      {
-        "type": "new",
-        "title": "Actualizări mai sigure",
-        "desc": "Înainte ca o actualizare să modifice baza de date, serverul păstrează o copie a ei (cele mai noi trei), așa că o actualizare poate fi anulată."
+        "title": "Limite pentru fișierele mari",
+        "desc": "Un import CSV acceptă până la 2 MB și 10.000 de rânduri, iar o copie de backup adusă de pe serverul WebDAV până la limita de încărcare (200 MB implicit). Un fișier mai mare sau un rând CSV care nu poate fi citit este refuzat cu un mesaj, nu cu o eroare."
       },
       {
         "type": "fix",
-        "title": "Plățile lunare își păstrează ziua",
-        "desc": "Plățile lunare de impozit și parcare scadente pe 29, 30 sau 31 nu se mai mută pe o zi mai devreme după februarie."
+        "title": "Conectat până te deconectezi",
+        "desc": "O sesiune al cărei token de acces a expirat este reînnoită în loc să se încheie: la sincronizarea în fundal, pe pagina de conectare și în formularele de parolă. Un link de resetare a parolei deschis într-un browser încă conectat deschide acum formularul."
       },
       {
         "type": "fix",
-        "title": "Filele nu se mai deconectează una pe alta",
-        "desc": "Mai multe file deschise își reînnoiesc sesiunea pe rând, așa că una nu le mai deconectează pe celelalte."
+        "title": "Deconectarea ajunge la server",
+        "desc": "O deconectare făcută după expirarea tokenului de acces sau când serverul nu putea fi contactat este finalizată pe server, cel târziu la următoarea deschidere a aplicației."
       },
       {
         "type": "fix",
-        "title": "Starea copiilor de rezervă nu mai șterge nimic",
-        "desc": "Deschiderea stării copiilor de rezervă putea șterge copii stocate pe care le credea duplicate. Acum doar le afișează."
+        "title": "Taxe plătite în rate și reînnoiri",
+        "desc": "O taxă recurentă plătită în rate este scadentă din nou la o perioadă după plată, o taxă plătită este scadentă din nou în ziua în care îi expiră valabilitatea, iar o taxă recurentă nouă o înlocuiește imediat pe cea în curs de același tip."
       },
       {
         "type": "fix",
-        "title": "Statistici mai rapide",
-        "desc": "Graficele și statisticile sunt calculate de baza de date, așa că rămân rapide și cu multe înregistrări."
+        "title": "Prognozele includ toate costurile zilnice",
+        "desc": "Taxele și parcările recurente zilnice sunt numărate pe toată prognoza de 24 de luni, nu doar pe o parte din ea."
       },
       {
-        "type": "security",
-        "title": "Dezabonarea cere confirmare",
-        "desc": "Linkul de dezabonare din e-mailuri îți cere acum confirmarea, așa că un scanner de e-mail care îl deschide nu îți mai oprește notificările."
+        "type": "fix",
+        "title": "Prețurile carburanților o dată pe zi",
+        "desc": "Garajul tău cere prețurile carburanților o dată pe zi, nu la fiecare vizită și la fiecare 30 de minute, deoarece prețurile sunt publicate săptămânal."
+      },
+      {
+        "type": "fix",
+        "title": "Butoanele din alertele de conectare deschid pagina potrivită",
+        "desc": "Butoanele din e-mailurile de alertă la conectare deschid setările pentru parolă și sesiuni, nu Garajul tău."
+      },
+      {
+        "type": "fix",
+        "title": "Notificările push pot fi oprite",
+        "desc": "Oprirea notificărilor push funcționează și pe dispozitivele cu istoric de notificări, iar dispozitivele raportate ca dispărute de serviciul push sunt eliminate."
+      },
+      {
+        "type": "fix",
+        "title": "Fotografii ale vehiculelor mai sigure",
+        "desc": "Înlocuirea fotografiei unui vehicul o păstrează pe cea veche până când cea nouă este salvată, iar o fotografie care nu poate fi ștearsă este semnalată în loc să producă o eroare."
+      },
+      {
+        "type": "fix",
+        "title": "Text din mai multe bonuri PDF",
+        "desc": "Un PDF al cărui font asociază ciudat un caracter își păstrează restul textului, în loc să-l piardă pe tot."
+      },
+      {
+        "type": "fix",
+        "title": "Limita de stocare se respectă",
+        "desc": "Mai multe încărcări în același moment nu mai pot duce un cont peste limita sa de stocare."
+      },
+      {
+        "type": "fix",
+        "title": "Raportul importului LubeLogger",
+        "desc": "Mementourile pentru vehicule care lipsesc dintr-o copie LubeLogger sunt numărate împreună cu celelalte înregistrări omise, în loc să dispară fără urmă."
       }
     ],
     "es": [
       {
         "type": "security",
-        "title": "Bibliotecas actualizadas",
-        "desc": "Las bibliotecas con las que se construye la aplicación se actualizan para resolver avisos de seguridad publicados recientemente."
+        "title": "Segundo factor para nuevas llaves de acceso y códigos de respaldo",
+        "desc": "Añadir una llave de acceso o generar nuevos códigos de respaldo ahora pide, además de tu contraseña, un código de tu aplicación de autenticación o un código de respaldo."
       },
       {
         "type": "security",
-        "title": "Inicio de sesión más seguro",
-        "desc": "Los intentos fallidos de otra persona ya no bloquean un navegador para todos los que lo usan, la respuesta al iniciar sesión ya no revela si una cuenta existe y un código de verificación en dos pasos solo sirve una vez."
+        "title": "Los códigos de respaldo y los límites de inicio de sesión se mantienen",
+        "desc": "Un código de respaldo funciona una sola vez, aunque se envíe dos veces en el mismo momento, y cada inicio de sesión fallido cuenta para el bloqueo, también cuando llegan muchos a la vez."
       },
       {
         "type": "security",
-        "title": "Se eliminan las preguntas de seguridad",
-        "desc": "Recuperar una cuenta con preguntas de seguridad revelaba demasiado, así que desaparecen, junto con las respuestas que guardaste. Una contraseña olvidada se restablece por correo electrónico."
+        "title": "Los enlaces privados no se quedan en cachés",
+        "desc": "Los enlaces del calendario y el widget de la pantalla de inicio piden a proxies y CDN que no guarden copia, así que un enlace o una clave que revocas deja de funcionar en todas partes."
       },
       {
         "type": "security",
-        "title": "Una contraseña nueva cierra tus otras sesiones",
-        "desc": "Cambiar la contraseña cierra todas las demás sesiones. El dispositivo en el que la cambias sigue conectado."
-      },
-      {
-        "type": "new",
-        "title": "Límite de almacenamiento por cuenta",
-        "desc": "Cada cuenta, salvo los administradores, puede guardar hasta 10 GB de documentos y copias de seguridad almacenadas. Administración → Usuarios muestra cuánto usa cada cuenta."
-      },
-      {
-        "type": "new",
-        "title": "Eliminar un gasto puede eliminar sus documentos",
-        "desc": "Cuando un gasto tiene documentos, al eliminarlo se te pregunta si eliminarlos también o conservarlos con el vehículo."
-      },
-      {
-        "type": "new",
-        "title": "Actualizaciones más seguras",
-        "desc": "Antes de que una actualización cambie la base de datos, el servidor guarda una copia (las tres más recientes), así que una actualización se puede deshacer."
+        "title": "Límites para archivos grandes",
+        "desc": "Una importación CSV admite hasta 2 MB y 10.000 filas, y una copia de seguridad traída de tu servidor WebDAV hasta el límite de subida (200 MB por defecto). Un archivo mayor, o una línea CSV que no se puede leer, se rechaza con un mensaje en lugar de un error."
       },
       {
         "type": "fix",
-        "title": "Los pagos mensuales conservan su día",
-        "desc": "Los pagos mensuales de impuestos y aparcamiento que vencen el 29, 30 o 31 ya no pasan a un día anterior después de febrero."
+        "title": "Sesión iniciada hasta que la cierras",
+        "desc": "Una sesión cuyo token de acceso ha caducado se renueva en lugar de terminar: en la sincronización en segundo plano, en la página de inicio de sesión y en los formularios de contraseña. Un enlace para restablecer la contraseña abierto en un navegador con la sesión iniciada ahora abre su formulario."
       },
       {
         "type": "fix",
-        "title": "Las pestañas ya no se cierran la sesión entre sí",
-        "desc": "Varias pestañas abiertas renuevan tu sesión por turnos, así que una ya no cierra la sesión de las demás."
+        "title": "El cierre de sesión llega al servidor",
+        "desc": "Un cierre de sesión hecho después de que caducara el token de acceso, o cuando no se podía contactar con el servidor, se completa en el servidor, como tarde la próxima vez que abras la aplicación."
       },
       {
         "type": "fix",
-        "title": "El estado de las copias de seguridad no borra nada",
-        "desc": "Abrir el estado de las copias de seguridad podía borrar copias almacenadas que tomaba por duplicadas. Ahora solo las muestra."
+        "title": "Impuestos pagados a plazos y renovaciones",
+        "desc": "Un impuesto recurrente pagado a plazos vence de nuevo un periodo después del pago, un impuesto pagado vence de nuevo el día en que termina su validez, y un nuevo impuesto recurrente sustituye de inmediato al vigente del mismo tipo."
       },
       {
         "type": "fix",
-        "title": "Estadísticas más rápidas",
-        "desc": "Los gráficos y las estadísticas los suma la base de datos, así que siguen siendo rápidos con muchos registros."
+        "title": "Las previsiones incluyen todos los costes diarios",
+        "desc": "Los impuestos y aparcamientos recurrentes diarios se cuentan en toda la previsión de 24 meses, en lugar de detenerse a mitad de camino."
       },
       {
-        "type": "security",
-        "title": "Darse de baja pide confirmación",
-        "desc": "El enlace para darse de baja de los correos ahora pide que lo confirmes, así que un escáner de correo que lo abra ya no desactiva tus notificaciones."
+        "type": "fix",
+        "title": "Precios del combustible una vez al día",
+        "desc": "Tu garaje pide los precios del combustible una vez al día en lugar de en cada visita y cada 30 minutos, ya que los precios se publican semanalmente."
+      },
+      {
+        "type": "fix",
+        "title": "Los botones de las alertas de inicio de sesión abren la página correcta",
+        "desc": "Los botones de los correos de alerta de inicio de sesión abren los ajustes de contraseña y de sesiones en lugar de Tu garaje."
+      },
+      {
+        "type": "fix",
+        "title": "Las notificaciones push se pueden desactivar",
+        "desc": "Desactivar las notificaciones push funciona también en dispositivos con historial de notificaciones, y se eliminan los dispositivos que el servicio push da por desaparecidos."
+      },
+      {
+        "type": "fix",
+        "title": "Fotos de vehículos más seguras",
+        "desc": "Sustituir la foto de un vehículo conserva la anterior hasta que se guarda la nueva, y una foto que no se puede eliminar se indica en lugar de fallar."
+      },
+      {
+        "type": "fix",
+        "title": "Texto de más recibos en PDF",
+        "desc": "Un PDF cuya fuente asigna un carácter de forma extraña conserva el resto de su texto en lugar de perderlo todo."
+      },
+      {
+        "type": "fix",
+        "title": "El límite de almacenamiento se respeta",
+        "desc": "Varias subidas en el mismo momento ya no pueden llevar una cuenta por encima de su límite de almacenamiento."
+      },
+      {
+        "type": "fix",
+        "title": "Informe de importación de LubeLogger",
+        "desc": "Los recordatorios de vehículos que faltan en una copia de LubeLogger se cuentan con los demás registros omitidos en lugar de desaparecer sin aviso."
       }
     ]
   }
