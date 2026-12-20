@@ -2,7 +2,9 @@
 
 API/CSV numbers accept decimal strings (dot separator), round HALF_UP to the
 column scale, and reject overflow before and after rounding. Recovery archives
-use exact=True: a value needing rounding or normalization must be reviewed.
+use exact=True: a value needing rounding or normalization must be reviewed. An
+empty optional choice is not a value to review: it reads as not set, in stored
+data too, because releases before 1.8.0 saved an unset choice as ''.
 Negative ledger amounts/costs are refunds or credits; quantities are not signed.
 """
 from datetime import date, datetime
@@ -11,11 +13,12 @@ import json
 import math
 
 from flask import g, has_request_context
-from sqlalchemy import Boolean, Date, DateTime, Float, Integer, JSON, Numeric, String, event, inspect
+from sqlalchemy import BigInteger, Boolean, Date, DateTime, Float, Integer, JSON, Numeric, String, event, inspect
 from sqlalchemy.orm import Session
 
 from app.utils.entryparse import (
     InvalidFieldError, INVALID_NUMBER_KEY, INVALID_DATE_KEY, REQUIRED_FIELD_KEY, check_plausible_date,
+    INT32_LIMITS, INT64_LIMITS,
     parse_amount, parse_optional_int, parse_currency_code, parse_iso_date, parse_recognized_currency_code,
 )
 
@@ -83,7 +86,7 @@ def validate_field(model, field, value, *, exact=False):
             if not isinstance(value, bool):
                 _fail(field)
         elif isinstance(typ, Integer):
-            value = parse_optional_int(value)
+            value = parse_optional_int(value, limits=INT64_LIMITS if isinstance(typ, BigInteger) else INT32_LIMITS)
             if value is None:
                 return validate_field(model, field, None, exact=exact)
             # Archive-local identifiers may be negative in legacy backups.
@@ -168,7 +171,7 @@ def validate_field(model, field, value, *, exact=False):
                 options = ({'requested', 'confirmed', 'completed', 'cancelled'} if model.__tablename__ == 'appointments'
                            else {'paid', 'pending', 'overdue'} if model.__tablename__ == 'tax_entries' else {'active', 'expired', 'cancelled'})
             if options is not None and value not in options:
-                if value == '' and column.nullable and not exact:
+                if value == '' and column.nullable:
                     return None
                 _fail(field, INVALID_VALUE_KEY, 'Value is not an allowed option')
     except InvalidFieldError as exc:

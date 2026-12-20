@@ -54,11 +54,12 @@ average MPG values or invent estimates from partial-only histories. API
 `fuel_efficiency`, `avg_efficiency` and `avg_consumption` are canonical L/100km;
 `efficiency_unit` / `fuel_economy_unit` identify that contract.
 
-Health `cost_per_km`, `total_distance_km` and CO₂/km use canonical kilometres, and
-the health page labels that distance as km. Cost analytics `total_distance` and
-`cost_per_distance_lifetime` use the returned vehicle `distance_unit`. Their
-existing coverage and expense-inclusion rules remain: health uses measured
-fuel windows; lifetime cost analytics uses its eligible odometer span. Due and
+Health CO₂/km uses canonical kilometres over measured fuel windows. Health
+`cost_efficiency` (`total_costs`, `total_distance`, `cost_per_distance`) and cost
+analytics `total_distance` and `cost_per_distance_lifetime` are one figure: every
+ledger expense through today over the highest minus the lowest odometer reading,
+in the returned vehicle `distance_unit`, so a reading that goes backwards adds no
+distance. The vehicle's stored `cost_per_km` is that figure per kilometre. Due and
 warranty comparisons use vehicle-unit readings and thresholds together.
 
 ## Fuel display and editing

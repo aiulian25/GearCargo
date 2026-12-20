@@ -108,11 +108,14 @@ def parse_amount(value, error='Amount must be a number'):
 # Python but fails at flush time with a DataError — i.e. a 500 for input we can
 # see is unstorable. Rejected here as a 400 instead. (SQLite, used by the test
 # suite, stores it happily, so only production would ever have noticed.)
+# A BIGINT column, such as a record's revision, holds the 64-bit range instead.
 _INT32_MIN = -2_147_483_648
 INT32_MAX = 2_147_483_647
+INT32_LIMITS = (_INT32_MIN, INT32_MAX)
+INT64_LIMITS = (-9_223_372_036_854_775_808, 9_223_372_036_854_775_807)
 
 
-def parse_optional_int(value, error='Value must be a number'):
+def parse_optional_int(value, error='Value must be a number', *, limits=INT32_LIMITS):
     """Nullable integer column -> int or None, or InvalidFieldError.
 
     Accepts what real clients send: an int, a float, or the string an HTML
@@ -125,12 +128,13 @@ def parse_optional_int(value, error='Value must be a number'):
       * booleans — ``int(True) == 1`` would silently invent a reading;
       * ``nan`` / ``inf`` / ``1e400``, which float() accepts and int() then
         raises ValueError **or OverflowError** on;
-      * values outside the column's 32-bit range.
+      * values outside the column's range: 32-bit, or ``INT64_LIMITS`` for a BIGINT column.
     """
     if value is None or value == '':
         return None
     parsed = parse_amount(value, error)
-    if parsed != parsed.to_integral_value() or not (_INT32_MIN <= parsed <= INT32_MAX):
+    lowest, highest = limits
+    if parsed != parsed.to_integral_value() or not (lowest <= parsed <= highest):
         raise InvalidFieldError(INVALID_NUMBER_KEY, error)
     return int(parsed)
 

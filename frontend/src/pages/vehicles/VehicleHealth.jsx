@@ -403,6 +403,8 @@ export default function VehicleHealth() {
   if (!health) return null
 
   const fuelEconomyUnit = health.vehicle_info?.distance_unit || user?.distance_unit || 'km'
+  const distanceUnitLabel = health.cost_efficiency?.distance_unit === 'miles' ? (t('common.miles') || 'mi') : (t('common.km') || 'km')
+  const costPerDistanceLabel = (t('charts.costPerDistance') || 'Cost per {unit}').replace('{unit}', distanceUnitLabel)
   // F16: correct MPG gallon system for the user's region.
   const fuelSystem = resolveFuelSystem({ country: user?.country_preference, currency: user?.currency, volumeUnit: user?.volume_unit })
   const mpgLabel = t(fuelSystem === 'us' ? 'units.mpgUs' : 'units.mpgUk') || 'MPG'
@@ -536,11 +538,11 @@ export default function VehicleHealth() {
           <div className="bg-(--color-bg-card) rounded-xl border border-(--color-border) p-4">
             <div className="flex items-center gap-2 text-(--color-text-secondary) mb-1">
               {Icons.wallet}
-              <span className="text-xs">{t('vehicleHealth.costPerKm') || 'Cost/km'}</span>
+              <span className="text-xs">{costPerDistanceLabel}</span>
             </div>
             <p className="text-xl font-bold">
-              {health.cost_efficiency?.cost_per_km 
-                ? formatCurrency(health.cost_efficiency.cost_per_km, { decimals: UNIT_PRICE_FRACTION_DIGITS })
+              {health.cost_efficiency?.cost_per_distance
+                ? formatCurrency(health.cost_efficiency.cost_per_distance, { decimals: UNIT_PRICE_FRACTION_DIGITS })
                 : '-'
               }
             </p>
@@ -935,18 +937,18 @@ export default function VehicleHealth() {
                   {t('vehicleHealth.totalDistance') || 'Total Distance'}
                 </p>
                 <p className="text-xl font-bold mt-1">
-                  {health.cost_efficiency?.total_distance_km?.toLocaleString() || 0} km
+                  {health.cost_efficiency?.total_distance?.toLocaleString() || 0} {distanceUnitLabel}
                 </p>
               </div>
             </div>
-            
-            {health.cost_efficiency?.cost_per_km && (
+
+            {health.cost_efficiency?.cost_per_distance && (
               <div className="bg-cyan-500/10 border border-cyan-500/20 rounded-xl p-4 text-center">
                 <p className="text-sm text-(--color-text-secondary)">
-                  {t('vehicleHealth.avgCostPerKm') || 'Average Cost Per Kilometer'}
+                  {costPerDistanceLabel}
                 </p>
                 <p className="text-3xl font-bold text-cyan-600 dark:text-cyan-400 mt-2">
-                  {formatCurrency(health.cost_efficiency.cost_per_km, { decimals: DETAILED_COST_PER_DISTANCE_FRACTION_DIGITS })}
+                  {formatCurrency(health.cost_efficiency.cost_per_distance, { decimals: DETAILED_COST_PER_DISTANCE_FRACTION_DIGITS })}
                 </p>
               </div>
             )}

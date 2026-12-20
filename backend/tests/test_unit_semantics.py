@@ -133,8 +133,9 @@ def test_costs_and_due_mileage_keep_explicit_units(app, client, user, auth_heade
     headers = auth_headers(user.id)
     health = client.get(f'/api/vehicles/{vehicle.id}/health', headers=headers)
     assert health.status_code == 200, health.json
-    assert health.json['cost_efficiency']['total_distance_km'] == pytest.approx(160.9344)
-    assert health.json['cost_efficiency']['cost_per_km'] == pytest.approx(40 / 160.9344, abs=.001)
+    assert health.json['cost_efficiency']['distance_unit'] == 'miles'
+    assert health.json['cost_efficiency']['total_distance'] == 100
+    assert health.json['cost_efficiency']['cost_per_distance'] == pytest.approx(40 / 100)
     analytics = client.get(f'/api/vehicles/{vehicle.id}/cost-analytics', headers=headers)
     assert analytics.status_code == 200, analytics.json
     assert analytics.json['distance_unit'] == 'miles'

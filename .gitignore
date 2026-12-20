@@ -136,6 +136,8 @@ Thumbs.db
 
 # Docker volumes (data should not be committed)
 volumes/
+# Vehicle photos of a run outside Docker (get_uploads_folder is next to the code)
+backend/uploads/
 
 # Logs
 *.log

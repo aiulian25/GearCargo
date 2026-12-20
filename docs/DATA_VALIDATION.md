@@ -67,6 +67,9 @@ number. Evidence:
   count no insurance instalment before 1900.
 - Existing nullable-field and date-default behavior remains. `null`/empty
   optional numeric fields can clear a value. Zero odometers remain zero.
+- An empty optional choice, such as a fill-up's fuel type, means none chosen and
+  is stored as `null`. Personal backups and the repair report accept it too:
+  releases before 1.8.0 saved it as an empty string.
 
 Clients relying on silent integer truncation, permissive boolean coercion,
 unknown enum values, oversized text or nonfinite numbers must correct their

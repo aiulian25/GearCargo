@@ -747,7 +747,6 @@ export const translations = {
       yearlyCO2: 'Yearly CO2',
       ecoScore: 'Eco Score',
       avgEfficiency: 'Avg Efficiency',
-      costPerKm: 'Cost/km',
       recommendedActions: 'Recommended Actions',
       carbonFootprint: 'Carbon Footprint',
       totalCO2: 'Total CO2',
@@ -773,7 +772,6 @@ export const translations = {
       costEfficiency: 'Cost Efficiency',
       totalCosts: 'Total Costs',
       totalDistance: 'Total Distance',
-      avgCostPerKm: 'Average Cost Per Kilometer',
       // Warranty tips
       warrantyLikelyCovered: 'Your vehicle may still be under manufacturer warranty.',
       warrantyExtendedPossible: 'Consider extended warranty options if not already purchased.',
@@ -3771,7 +3769,6 @@ export const translations = {
       yearlyCO2: 'CO2 Anual',
       ecoScore: 'Scor Eco',
       avgEfficiency: 'Consum Mediu',
-      costPerKm: 'Cost/km',
       recommendedActions: 'Acțiuni Recomandate',
       carbonFootprint: 'Amprentă de Carbon',
       totalCO2: 'CO2 Total',
@@ -3797,7 +3794,6 @@ export const translations = {
       costEfficiency: 'Eficiență Costuri',
       totalCosts: 'Costuri Totale',
       totalDistance: 'Distanță Totală',
-      avgCostPerKm: 'Cost Mediu Per Kilometru',
       // Warranty tips
       warrantyLikelyCovered: 'Vehiculul tău poate fi încă în garanția producătorului.',
       warrantyExtendedPossible: 'Ia în considerare opțiuni de garanție extinsă dacă nu ai deja una.',
@@ -6795,7 +6791,6 @@ export const translations = {
       yearlyCO2: 'CO2 Anual',
       ecoScore: 'Puntuación Eco',
       avgEfficiency: 'Eficiencia Media',
-      costPerKm: 'Costo/km',
       recommendedActions: 'Acciones Recomendadas',
       carbonFootprint: 'Huella de Carbono',
       totalCO2: 'CO2 Total',
@@ -6821,7 +6816,6 @@ export const translations = {
       costEfficiency: 'Eficiencia de Costos',
       totalCosts: 'Costos Totales',
       totalDistance: 'Distancia Total',
-      avgCostPerKm: 'Costo Promedio Por Kilómetro',
       // Warranty tips
       warrantyLikelyCovered: 'Tu vehículo puede estar aún bajo garantía del fabricante.',
       warrantyExtendedPossible: 'Considera opciones de garantía extendida si aún no la tienes.',

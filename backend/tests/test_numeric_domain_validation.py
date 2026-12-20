@@ -19,6 +19,7 @@ from app.utils.entryparse import (
 )
 
 UNSUPPORTED_PRECISION_KEY = 'validation.unsupportedCurrencyPrecision'
+FRESH_RECORD_REVISION = 2 ** 52
 
 
 @pytest.mark.parametrize('value', ['NaN', 'Infinity', '-Infinity', '1e400', True, False, '1,25'])
@@ -218,6 +219,22 @@ def test_read_only_scan_reports_existing_bad_data(app, garage, tmp_path):
     assert before == after
     assert db.session.execute(text('SELECT CAST(liters AS TEXT) FROM fuel_entries WHERE id=:id'), {'id': fuel_id}).scalar() == 'NaN'
     assert db.session.execute(text('SELECT currency FROM entries WHERE id=:id'), {'id': fuel_id}).scalar() is None
+
+
+def test_scan_accepts_a_revision_beyond_the_32_bit_range(garage):
+    from app.services.domain_scan import scan_records
+    user, vehicle_id, _ = garage
+    fuel = FuelEntry(user_id=user.id, vehicle_id=vehicle_id, date=date(2026, 1, 2), liters=10)
+    db.session.add(fuel)
+    db.session.commit()
+    # A new record's revision starts at a random 52-bit number (app.utils.revisions.next_revision).
+    db.session.execute(text('UPDATE entries SET revision=:revision WHERE id=:id'),
+                       {'revision': FRESH_RECORD_REVISION, 'id': fuel.id})
+    db.session.commit()
+
+    flagged = {(issue['table'], issue['field']) for issue in scan_records()['issues']}
+
+    assert ('fuel_entries', 'revision') not in flagged
 
 
 def test_numeric_strings_are_normalized_before_foreign_key_queries(client, garage):

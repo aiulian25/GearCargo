@@ -17,7 +17,7 @@ from app.models import Vehicle, Entry, FuelEntry, ServiceEntry, RepairEntry
 from app.services import currency_review, vehicle_photos
 from app.services.currency import get_rates_cached
 from app.services.deletion import DeletionConflict
-from app.services.expense_ledger import summarize_expenses, annualized_total, convert
+from app.services.expense_ledger import summarize_expenses, annualized_total, convert, lifetime_cost_per_distance
 from app.models.insurance import InsurancePolicy
 from app.services.warranty import build_vehicle_warranties, warranty_summary
 from app.routes.auth import token_required
@@ -681,7 +681,7 @@ def get_cost_analytics(current_user, vehicle_id):
 
     display_ccy = (current_user.currency or 'GBP').upper()
     rates = get_rates_cached(current_app._get_current_object())
-    ledger = summarize_expenses([vehicle_id], display_ccy, rates, end=today)
+    ledger, span, cost_per_distance_lifetime = lifetime_cost_per_distance(vehicle_id, display_ccy, rates, today)
     fx_converted, fx_applied = ledger['converted'], ledger['fx_applied']
     monthly_cost = {tuple(map(int, row['month'].split('-'))): row['total'] for row in ledger['monthly']}
 
@@ -734,15 +734,7 @@ def get_cost_analytics(current_user, vehicle_id):
         })
 
     total_cost = ledger['totals']['grand_total']
-    total_distance = None
-    cost_per_distance_lifetime = None
-    span = 0
-    if odo_points:
-        odo_values = [o for _, o in odo_points]
-        span = max(odo_values) - min(odo_values)
-        if span > 0:
-            total_distance = int(span)
-            cost_per_distance_lifetime = round(total_cost / span, 4) if fx_converted else None
+    total_distance = int(span) if span > 0 else None
 
     # A stored purchase currency is independent of the display preference; a price
     # stored without one (older vehicles) is in the owner's currency.
@@ -1574,21 +1566,6 @@ def get_vehicle_health(current_user, vehicle_id):
         .scalar()
     )
     total_distance = float(distance_to_km(total_distance, vehicle.distance_unit) or 0)
-    total_fuel_cost = float(
-        db.session.query(func.coalesce(func.sum(FuelEntry.total_price), 0))
-        .filter(FuelEntry.vehicle_id == vehicle_id)
-        .scalar()
-    )
-    total_service_cost = float(
-        db.session.query(func.coalesce(func.sum(ServiceEntry.amount), 0))
-        .filter(ServiceEntry.vehicle_id == vehicle_id, ServiceEntry.date <= today)
-        .scalar()
-    )
-    total_repair_cost = float(
-        db.session.query(func.coalesce(func.sum(RepairEntry.amount), 0))
-        .filter(RepairEntry.vehicle_id == vehicle_id)
-        .scalar()
-    )
 
     # ------------------------------------------------------------------
     # Per-entry data — bounded to relevant time windows or capped
@@ -1955,13 +1932,12 @@ def get_vehicle_health(current_user, vehicle_id):
     # COST EFFICIENCY
     # ============================================
     
-    # Calculate cost per km  (all-time totals from DB aggregates)
-    total_costs = total_fuel_cost + total_service_cost + total_repair_cost
-    
-    cost_per_km = None
-    if total_distance > 0:
-        cost_per_km = total_costs / total_distance
-    
+    # The Charts page's lifetime figure, in the vehicle's own unit, so the two pages agree.
+    ledger, distance_span, cost_per_distance = lifetime_cost_per_distance(
+        vehicle_id, (current_user.currency or 'GBP').upper(), get_rates_cached(current_app._get_current_object()), today)
+    km_per_unit = distance_to_km(1, vehicle.distance_unit)
+    cost_per_km = round(cost_per_distance / float(km_per_unit), 4) if cost_per_distance and km_per_unit else None
+
     # Monthly cost trend — bounded to last 12 months
     monthly_costs = {}
     for e in fuel_year_entries:
@@ -2083,7 +2059,7 @@ def get_vehicle_health(current_user, vehicle_id):
     # health read.
     try:
         vehicle.maintenance_score = maintenance_score
-        vehicle.cost_per_km = round(cost_per_km, 4) if cost_per_km else None
+        vehicle.cost_per_km = cost_per_km
         vehicle.avg_fuel_efficiency = avg_efficiency
         vehicle.health_score = overall_score
         vehicle.health_computed_at = datetime.now(timezone.utc)
@@ -2114,10 +2090,10 @@ def get_vehicle_health(current_user, vehicle_id):
         },
         'components': component_status,
         'cost_efficiency': {
-            'total_costs': round(total_costs, 2),
-            'total_distance_km': total_distance,
+            'total_costs': round(ledger['totals']['grand_total'], 2),
+            'total_distance': distance_span if distance_span > 0 else None,
             'distance_unit': vehicle.distance_unit or 'km',
-            'cost_per_km': round(cost_per_km, 3) if cost_per_km else None,
+            'cost_per_distance': cost_per_distance,
             'monthly_costs': monthly_costs,
         },
         'vehicle_info': {

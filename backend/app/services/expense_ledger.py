@@ -210,6 +210,22 @@ def summarize_expenses(vehicle_ids, currency, rates, start=None, end=None):
     return sums.result(start, end)
 
 
+def lifetime_cost_per_distance(vehicle_id, currency, rates, today):
+    """Every expense through today over the odometer span: the one lifetime figure Charts and Health both show.
+
+    The span is the highest minus the lowest positive reading through today, in the vehicle's own unit, so a reading
+    that goes backwards adds no distance. Returns (ledger, span, cost per distance); the cost per distance is None
+    without a span or while an amount is left unconverted.
+    """
+    ledger = summarize_expenses([vehicle_id], currency, rates, end=today)
+    lowest, highest = db.session.query(func.min(Entry.odometer), func.max(Entry.odometer)).filter(
+        Entry.vehicle_id == vehicle_id, Entry.odometer > 0, Entry.date <= today).one()
+    span = highest - lowest if highest is not None else 0
+    if span <= 0 or not ledger['converted']:
+        return ledger, span, None
+    return ledger, span, round(ledger['totals']['grand_total'] / span, 4)
+
+
 def annualized_total(policies, currency, rates, today=None):
     today = today or utc_today()
     rows = [Expense(today, 'insurance', money(p.annualized_premium), p.currency, p)
