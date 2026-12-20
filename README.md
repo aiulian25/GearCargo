@@ -207,6 +207,7 @@ for each area, including the [upgrade boundary](docs/SECURITY_AND_PRIVACY.md#upg
 - **Import deduplication** — prevents duplicate entries on re-import
 - **Backup deduplication** — eliminates duplicate attachment files in ZIP exports
 - **Configurable upload limit** — backup files up to 200 MB by default (adjustable via `MAX_UPLOAD_SIZE_MB`)
+- **Bounded imports** — one backup or LubeLogger import takes up to 20,000 records and 20,000 archive files, a 16 MB backup data file and a 32 MB LubeLogger database, checked before the file is parsed
 
 ### Integrations
 - **Gethomepage widget** — customapi widget with vehicle stats, service records, reminders
@@ -943,7 +944,7 @@ Base URL: `/api/`
 |----------|--------|------|-------------|
 | `/api/widget/v1/homepage` | GET | API Key | Summary stats (vehicles, services, reminders) |
 | `/api/widget/v1/vehicles` | GET | API Key | Per-vehicle detail stats |
-| `/api/widget/api-key` | POST | JWT | Generate/regenerate API key |
+| `/api/widget/api-key` | POST | JWT + password (and 2FA code) | Generate/regenerate API key; a new password revokes it |
 | `/api/widget/api-key` | GET | JWT | Get current API key |
 | `/api/widget/api-key` | DELETE | JWT | Revoke API key |
 

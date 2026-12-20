@@ -9,8 +9,10 @@ from typing import Optional, Dict, List, Any, Tuple
 import logging
 import ipaddress
 import socket
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 import caldav
+import requests
+from requests.adapters import HTTPAdapter
 from icalendar import Calendar, Event, Alarm
 import uuid
 
@@ -290,6 +292,93 @@ def local_network_refused(url: str) -> bool:
     return not local_network_allowed() and _targets_local_network(url)
 
 
+# Finding acf_a568fbed: the address check resolved the name and the CalDAV client resolved it again when it
+# connected, so a name could answer the check with a public address and the client with an internal one (DNS
+# rebinding), and the client followed redirects to any host.
+UNRESOLVABLE_MESSAGE = "The calendar server's name could not be resolved."
+ADDRESS_REFUSED_MESSAGE = "The calendar server's address is not one this instance connects to."
+OTHER_HOST_REFUSED_MESSAGE = 'The calendar server sent the connection on to another host, which is refused.'
+PINNED_SCHEMES = ('https://', 'http://')
+
+
+def _url_host(url: str) -> str:
+    return (urlparse(url or '').hostname or '').lower().rstrip('.')
+
+
+def _never_connected(address: str) -> bool:
+    """Link-local (cloud metadata lives at 169.254.169.254), multicast and unspecified addresses."""
+    ip = ipaddress.ip_address(address)
+    ip = getattr(ip, 'ipv4_mapped', None) or ip
+    return ip.is_link_local or ip.is_multicast or ip.is_unspecified
+
+
+def connection_address(url: str) -> Tuple[Optional[str], Optional[str]]:
+    """The one address a CalDAV connection to `url` goes to: (address, None), or (None, why not).
+
+    Every address the name resolves to is checked, so a name answering with a public and an internal address
+    cannot pass. The connection then goes to the address checked (pin_to_address), whatever the name answers
+    by the time the client connects.
+    """
+    from app.routes.backup import _ip_is_internal
+    parsed = urlparse(url or '')
+    host = _url_host(url)
+    local_network = local_network_allowed()
+    if not local_network and _host_is_private_or_local(host):
+        return None, LOCAL_NETWORK_DISABLED_MESSAGE
+    addresses = _resolved_addresses(host, _url_port(parsed))
+    if not addresses:
+        return None, UNRESOLVABLE_MESSAGE
+    if any(_never_connected(address) for address in addresses):
+        return None, ADDRESS_REFUSED_MESSAGE
+    if not local_network and any(_ip_is_internal(address) for address in addresses):
+        return None, LOCAL_NETWORK_DISABLED_MESSAGE
+    return addresses[0], None
+
+
+def _netloc(host: str, port: Optional[int]) -> str:
+    bracketed = f'[{host}]' if ':' in host else host
+    return f'{bracketed}:{port}' if port else bracketed
+
+
+class _PinnedAddressAdapter(HTTPAdapter):
+    """Sends a CalDAV client's requests to the address checked for its host, and only for that host.
+
+    The client keeps the host name in its URLs. Each request goes to the checked address, with the name kept in
+    the Host header and, over TLS, for SNI and the certificate check. A request for any other host, as a
+    redirect elsewhere would make, is refused.
+    """
+
+    def __init__(self, host: str, address: str):
+        self._host = host
+        self._address = address
+        super().__init__()
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        # urllib3 drops both for plain-http pools, which CalDAV allows on the local network.
+        pool_kwargs['server_hostname'] = self._host
+        pool_kwargs['assert_hostname'] = self._host
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+    def send(self, request, **kwargs):
+        target = urlparse(request.url)
+        if (target.hostname or '').lower().rstrip('.') != self._host:
+            raise requests.exceptions.ConnectionError(OTHER_HOST_REFUSED_MESSAGE)
+        pinned = request.copy()
+        pinned.url = urlunparse(target._replace(netloc=_netloc(self._address, target.port)))
+        pinned.headers['Host'] = _netloc(self._host, target.port)
+        response = super().send(pinned, **kwargs)
+        # Redirects, cookies and authentication retries go on from the request the client made.
+        response.url = request.url
+        response.request = request
+        return response
+
+
+def pin_to_address(session: requests.Session, host: str, address: str) -> None:
+    adapter = _PinnedAddressAdapter(host, address)
+    for scheme in PINNED_SCHEMES:
+        session.mount(scheme, adapter)
+
+
 def get_user_calendar_sources(user, include_secrets: bool = False) -> List[Dict[str, Any]]:
     """Return normalized calendar sources for the user with legacy fallback."""
     preferences = user.preferences or {}
@@ -444,10 +533,11 @@ class CalendarService:
         """Connect to the CalDAV server."""
         if not self.is_configured:
             return False, "Calendar not configured"
-        # Also for saved sources: the setting or the number of accounts may have changed since.
-        if local_network_refused(self.source.get('url', '')):
-            return False, LOCAL_NETWORK_DISABLED_MESSAGE
-        
+        # Also for saved sources: the setting, the number of accounts or the name's answer may have changed since.
+        address, refusal = connection_address(self.source.get('url', ''))
+        if refusal:
+            return False, refusal
+
         try:
             password = decrypt_password(self.source.get('password') or '')
 
@@ -480,7 +570,8 @@ class CalendarService:
                 password=password,
                 timeout=10,
             )
-            
+            pin_to_address(self.client.session, _url_host(url), address)
+
             # Try to get the principal (validates credentials)
             principal = self.client.principal()
             

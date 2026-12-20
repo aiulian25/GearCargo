@@ -122,6 +122,8 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
   const [qrCode, setQrCode] = useState('')
   const [secret, setSecret] = useState('')
   const [verificationCode, setVerificationCode] = useState('')
+  // Finding acf_af50475e: turning 2FA on takes the password, as adding a passkey does.
+  const [setupPassword, setSetupPassword] = useState('')
   const [backupCodes, setBackupCodes] = useState([])
   
   // Disable 2FA states
@@ -178,8 +180,9 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
     setLoading(true)
     setError('')
     try {
-      const response = await api.post('/auth/2fa/verify', { code: verificationCode })
+      const response = await api.post('/auth/2fa/verify', { code: verificationCode, password: setupPassword })
       setBackupCodes(response.data.backup_codes)
+      setSetupPassword('')
       setStep(3)
     } catch (err) {
       setError(err.response?.data?.error || t('twoFactor.invalidCode') || 'Invalid code')
@@ -388,6 +391,7 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
     setQrCode('')
     setSecret('')
     setVerificationCode('')
+    setSetupPassword('')
     setBackupCodes([])
     setError('')
     setShowDisable(false)
@@ -727,7 +731,23 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
                     autoComplete="one-time-code"
                   />
                 </div>
-                
+
+                <div>
+                  <label htmlFor="two-factor-setup-password" className="block text-sm font-medium mb-2">
+                    {t('common.password') || 'Password'}
+                  </label>
+                  <input
+                    id="two-factor-setup-password"
+                    type="password"
+                    value={setupPassword}
+                    onChange={(e) => setSetupPassword(e.target.value)}
+                    className="input w-full"
+                    placeholder={t('twoFactor.enterPassword') || 'Enter your password'}
+                    autoComplete="current-password"
+                    required
+                  />
+                </div>
+
                 <div className="flex gap-3">
                   <button
                     type="button"
@@ -739,7 +759,7 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
                   </button>
                   <button
                     type="submit"
-                    disabled={loading || verificationCode.length !== 6}
+                    disabled={loading || verificationCode.length !== 6 || !setupPassword}
                     className="btn btn-primary flex-1"
                   >
                     {loading ? (t('common.verifying') || 'Verifying...') : (t('common.verify') || 'Verify')}

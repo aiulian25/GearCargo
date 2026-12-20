@@ -21,6 +21,7 @@ CONTENT_ENCODING_HEADER = 'Content-Encoding'
 GZIP = 'gzip'
 TOO_LARGE = 413
 OK = 200
+DOCUMENTATION_ADDRESS = '192.0.2.10'  # RFC 5737: never a real host
 
 
 def _size_declared(content):
@@ -62,12 +63,16 @@ def archive(user):
 
 
 def _serve(monkeypatch, content, headers_for):
-    """Have the remote server answer with `content`; returns the body, which counts what is taken of it."""
+    """Have the remote server answer with `content`; returns the body, which counts what is taken of it.
+
+    Only name resolution and sending are faked, so _safe_webdav_request reads the answer with its own limits.
+    """
     body = CountedBody(content)
     # Built here and kept for the whole test: a response nobody holds any more is closed by Python
     # itself, which would hide a restore that left its connection open.
     response = streamed_response(body, headers_for(content))
-    monkeypatch.setattr(backup, '_safe_webdav_request', lambda *args, **kwargs: response)
+    monkeypatch.setattr(backup, '_resolve_public_ips', lambda host, port=443: [DOCUMENTATION_ADDRESS])
+    monkeypatch.setattr(backup.requests.Session, 'request', lambda session, method, url, **kwargs: response)
     return body
 
 

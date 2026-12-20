@@ -14,7 +14,7 @@ from app import db
 from app.models import User, Vehicle, Reminder, Entry
 from app.models.service import ServiceEntry
 from app.models.repair import RepairEntry
-from app.routes.auth import token_required
+from app.routes.auth import step_up_refusal, token_required
 from app.utils.timeutils import utc_today
 
 widget_bp = Blueprint('widget', __name__)
@@ -315,7 +315,15 @@ def homepage_vehicles(current_user):
 @widget_bp.route('/api-key', methods=['POST'])
 @token_required
 def generate_api_key(current_user):
-    """Generate or regenerate an API key. Returns the raw key ONCE — never stored in DB (S07)."""
+    """Generate or regenerate an API key. Returns the raw key ONCE — never stored in DB (S07).
+
+    Finding acf_67fc45e5: the key outlives every session, so issuing one needs the password and, with
+    two-factor sign-in on, a second factor. A session alone no longer turns into lasting access, and a new
+    password ends the key (User.set_password).
+    """
+    refusal = step_up_refusal(current_user, request.get_json(silent=True) or {})
+    if refusal:
+        return refusal
     raw_key = secrets.token_hex(32)  # 64-char hex
     current_user.api_key_hash = _hash_api_key(raw_key)
     current_user.api_key_prefix = raw_key[:8]
@@ -345,9 +353,7 @@ def get_api_key(current_user):
 @token_required
 def revoke_api_key(current_user):
     """Revoke the current API key."""
-    current_user.api_key_hash = None
-    current_user.api_key_prefix = None
-    current_user.api_key = None
+    current_user.revoke_api_key()
     db.session.commit()
 
     return jsonify({'message': 'API key revoked'})

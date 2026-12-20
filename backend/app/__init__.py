@@ -67,6 +67,8 @@ REDIS_URL_SCHEMES = ('redis://', 'rediss://', 'unix://')
 
 ACCOUNT_DELETION_ATTEMPTS_PER_HOUR = 5
 PASSKEY_ENROLMENT_ATTEMPTS_PER_HOUR = 10
+WIDGET_KEY_ATTEMPTS_PER_HOUR = 10
+TWO_FACTOR_ENABLE_ATTEMPTS_PER_HOUR = 10
 
 # SQLAlchemy 2.1 loads psycopg 3 for a bare postgresql:// URL, but this app ships
 # psycopg2 (the entrypoint and migrate scripts import it directly), so the driver is
@@ -459,7 +461,8 @@ def create_app(config_class=None, *, process_role=None):
 
     from app.services.restore_transaction import (
         init_restore_coordination, note_startup_recovery, recover_unfinished, RestoreLockHeld)
-    init_restore_coordination(app)
+    from app.routes.auth import presents_valid_access_token
+    init_restore_coordination(app, presents_valid_access_token)
     from app.services.deletion import init_deletion_cleanup
     init_deletion_cleanup(app)
 
@@ -616,6 +619,18 @@ def create_app(config_class=None, *, process_role=None):
         f'{PASSKEY_ENROLMENT_ATTEMPTS_PER_HOUR} per hour',
         key_func=_user_rate_key,
         error_message='Too many passkey attempts. Please try again later.')
+
+    # Finding acf_67fc45e5: issuing a widget API key checks the password and the 2FA code too.
+    _rate_limit('widget.generate_api_key',
+        f'{WIDGET_KEY_ATTEMPTS_PER_HOUR} per hour',
+        key_func=_user_rate_key,
+        error_message='Too many API key attempts. Please try again later.')
+
+    # Finding acf_af50475e: turning 2FA on checks the password too.
+    _rate_limit('auth.verify_2fa',
+        f'{TWO_FACTOR_ENABLE_ATTEMPTS_PER_HOUR} per hour',
+        key_func=_user_rate_key,
+        error_message='Too many attempts to turn on two-factor sign-in. Please try again later.')
 
     # F05: per-IP limits on the PUBLIC (unauthenticated) shared-report endpoints.
     # The 256-bit token makes enumeration infeasible; these limits bound DoS /

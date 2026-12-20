@@ -8,9 +8,9 @@ those targets; the two policies now agree.
 RFC-1918 / loopback stay allowed on purpose: this is self-hosted software and
 users really do run Nextcloud/Radicale/Baikal on their LAN over plain http.
 
-NOTE: unlike backup.py (SEC-01 resolve+validate+pin), CalDAV has no connect-time
-IP validation, so a *hostname* that resolves to an internal address is still
-reachable. That residual gap is recorded as a follow-up in the review report.
+A *hostname* is checked when the client connects, on every address it resolves to,
+and the connection is pinned to the address checked (finding acf_a568fbed; see
+test_caldav_address_pinning.py).
 """
 
 import pytest

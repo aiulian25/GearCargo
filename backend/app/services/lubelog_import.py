@@ -10,12 +10,11 @@ parser that extracts vehicles, fuel records, service records, tax records, and r
 
 import struct
 import json
-import hashlib
-import zipfile
 import os
 from collections import Counter
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from app.services import import_budget
 from app.utils.timeutils import utc_today
 
 
@@ -154,17 +153,20 @@ def scan_bson_documents(raw_data):
     seen = set()
     i = 0
     data_len = len(raw_data)
+    deadline = import_budget.lubelog_scan_deadline()
 
     while i < data_len - 5:
         doc_len = struct.unpack_from('<i', raw_data, i)[0]
         if 10 <= doc_len <= 8192 and i + doc_len <= data_len:
             if raw_data[i + doc_len - 1] == 0x00:
+                import_budget.check_lubelog_scan_time(deadline)
                 doc, consumed = _parse_bson_document(raw_data, i, doc_len + 4)
                 if doc and len(doc) >= 2 and '_id' in doc:
                     key = (doc.get('_id'), frozenset(doc.keys()))
                     if key not in seen:
                         seen.add(key)
                         docs.append(doc)
+                        import_budget.check_lubelog_documents(len(docs))
                         i += consumed
                         continue
         i += 1
@@ -239,66 +241,6 @@ def _safe_float(value, default=0, field=None):
     except InvalidFieldError as exc:
         exc.field = field
         raise
-
-
-def parse_lubelog_backup(zip_data):
-    """Parse a LubeLogger backup ZIP file.
-
-    Args:
-        zip_data: BytesIO or file-like object containing the ZIP
-
-    Returns:
-        dict with parsed data organized by type, plus file references
-    """
-    with zipfile.ZipFile(zip_data, 'r') as zf:
-        names = zf.namelist()
-
-        # Find the LiteDB database file
-        db_file = None
-        for name in names:
-            if name.endswith('.db') and 'cartracker' in name.lower():
-                db_file = name
-                break
-        # Fallback: any .db file in data/
-        if not db_file:
-            for name in names:
-                if name.startswith('data/') and name.endswith('.db'):
-                    db_file = name
-                    break
-
-        if not db_file:
-            raise ValueError('No LiteDB database found in backup ZIP')
-
-        # Read and parse the database
-        raw_data = zf.read(db_file)
-        docs = scan_bson_documents(raw_data)
-        classified = classify_documents(docs)
-
-        # Read user config if present
-        config = {}
-        for name in names:
-            if 'userConfig.json' in name:
-                try:
-                    config = json.loads(zf.read(name).decode('utf-8'))
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    pass
-                break
-
-        # Catalog document/image files in the ZIP
-        available_files = {}
-        for name in names:
-            if name.startswith(('documents/', 'images/')):
-                # Map LubeLogger path to ZIP entry name
-                available_files['/' + name] = name
-
-        return {
-            'classified': classified,
-            'config': config,
-            'available_files': available_files,
-            'zip_ref': zf if False else None,  # We'll re-open later for file extraction
-        }
-
-
 
 
 def map_to_gearcargo(classified, config=None, distance_unit=None, source_volume_unit=None, source_distance_unit=None):
@@ -717,6 +659,7 @@ def _guess_reminder_type(description):
 # ──────────────────────────────────────────
 
 UNMATCHED_REFERENCE_CODE = 'unmatched_reference'
+USER_CONFIG_NAME = 'userConfig.json'
 UNMATCHED_REMINDERS_MESSAGE = 'Reminders not imported because their vehicle is not in the LubeLogger backup: {count}.'
 
 
@@ -730,26 +673,25 @@ def import_lubelog_to_gearcargo(user, zip_data, merge_mode='merge', distance_uni
     from app.services import restore_transaction as restore_tx
     from app.services.backup_schema import prepare_backup, warning as backup_warning, ENTRY_COLLECTIONS
     from app.services.import_identity import digest, namespace_for, ImportPlan
-    from app.routes.backup import _check_zip_budget, _perform_personal_restore
+    from app.routes.backup import _perform_personal_restore
     from app.utils.units import distance_unit as normalize_distance
     from app.utils.entryparse import InvalidFieldError
 
-    zip_data.seek(0)
-    with restore_tx.activity_guard(exclusive=True), zipfile.ZipFile(zip_data, 'r') as zf:
-        _check_zip_budget(zf)
+    with restore_tx.activity_guard(exclusive=True), import_budget.open_archive(zip_data) as zf:
         names = zf.namelist()
         if len(names) != len(set(names)):
             raise ValueError('Duplicate archive member names.')
         db_file = next((name for name in names if name.endswith('.db')), None)
         if not db_file:
             return {'error': 'No database file found in backup ZIP'}
-        raw_data = zf.read(db_file)
-        classified = classify_documents(scan_bson_documents(raw_data))
+        classified = classify_documents(scan_bson_documents(import_budget.read_member(
+            zf, db_file, import_budget.MAX_LUBELOG_DATABASE_BYTES, import_budget.LUBELOG_DATABASE_PATH)))
         config = {}
         for name in names:
-            if 'userConfig.json' in name:
+            if USER_CONFIG_NAME in name:
                 try:
-                    config = json.loads(zf.read(name).decode('utf-8'))
+                    config = import_budget.load_json(import_budget.read_member(
+                        zf, name, import_budget.MAX_JSON_DOCUMENT_BYTES, USER_CONFIG_NAME), USER_CONFIG_NAME)
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     pass
                 break
@@ -759,13 +701,15 @@ def import_lubelog_to_gearcargo(user, zip_data, merge_mode='merge', distance_uni
         if source_distance_unit is not None:
             unit_options['source_distance_unit'] = source_distance_unit
         mapped = map_to_gearcargo(classified, config, distance_unit=distance_unit, **unit_options)
+        import_budget.check_record_count(mapped)
         # Keep GC-015's existing diagnostic before any provenance or file write.
         for vehicle in mapped['vehicles']:
             existing = Vehicle.query.filter_by(user_id=user.id, license_plate=vehicle['license_plate']).first() if vehicle.get('license_plate') else None
             if existing and normalize_distance(existing.distance_unit) != normalize_distance(vehicle.get('distance_unit', 'km')):
                 raise InvalidFieldError('backup.distanceUnitMismatch',
                                         'Imported distance unit must match the existing vehicle', 'distance_unit')
-        file_hash = digest([(name, hashlib.sha256(zf.read(name)).hexdigest()) for name in sorted(names) if not name.endswith('/')])
+        member_digests = {name: import_budget.member_digest(zf, name) for name in sorted(names)}
+        file_hash = digest([(name, checksum) for name, (checksum, _) in member_digests.items() if not name.endswith('/')])
         namespace = namespace_for('lubelog', source_label, file_hash)
         data = {'version': '2.0', 'vehicles': [], 'reminders': [], 'insurance_policies': [], 'attachments': []}
         source_keys, vehicles, file_refs, media, photos = {}, {}, {}, {}, {}
@@ -825,20 +769,19 @@ def import_lubelog_to_gearcargo(user, zip_data, merge_mode='merge', distance_uni
         for member in sorted(set(file_refs) | set(photos)):
             if member not in names or not member.startswith(('documents/', 'images/')):
                 raise ValueError('A referenced source file is missing from the LubeLogger archive.')
-            content = zf.read(member)
-            checksum = hashlib.sha256(content).hexdigest()
+            checksum, size = member_digests[member]
             references = file_refs.get(member) or [('vehicles', photos[member], photos[member], None, None)]
             for parent_kind, parent_id, vehicle_id, entry_id, display_name in references:
                 row = dict(filename=os.path.basename(member), original_filename=display_name or os.path.basename(member),
-                           vehicle_id=vehicle_id, entry_id=entry_id, file_size=len(content), category='receipt' if entry_id else 'document',
+                           vehicle_id=vehicle_id, entry_id=entry_id, file_size=size, category='receipt' if entry_id else 'document',
                            description='Imported from LubeLogger')
                 parent_key = source_keys[(parent_kind, parent_id)]
                 identify('attachments', row, digest([parent_key, parent_kind, member]))
                 row['_content_sha256'] = checksum
                 data['attachments'].append(row)
-                media[('attachments', row['id'])] = dict(collection='attachments', record_id=row['id'], member=member, sha256=checksum, size=len(content))
+                media[('attachments', row['id'])] = dict(collection='attachments', record_id=row['id'], member=member, sha256=checksum, size=size)
             if member in photos:
-                media[('vehicles', photos[member])] = dict(collection='vehicles', record_id=photos[member], member=member, sha256=checksum, size=len(content))
+                media[('vehicles', photos[member])] = dict(collection='vehicles', record_id=photos[member], member=member, sha256=checksum, size=size)
         prepared = prepare_backup(data)
         # Missing full-backup-only fields are expected in this external adapter.
         prepared.warnings = [warning for warning in prepared.warnings if warning['code'] not in ('legacy_incomplete', 'missing_fields')]

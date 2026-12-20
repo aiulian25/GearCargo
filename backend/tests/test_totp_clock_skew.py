@@ -132,7 +132,7 @@ def test_enabling_2fa_accepts_one_adjacent_step(app, client, auth_headers, pinne
     code = pyotp.TOTP(secret).at(pinned_now + timedelta(seconds=offset_seconds))
 
     response = client.post('/api/auth/2fa/verify', headers=auth_headers(user_id),
-                           json={'code': code})
+                           json={'code': code, 'password': PASSWORD})
 
     assert response.status_code == 200, f'{label}: {response.get_json()}'
     with app.app_context():
@@ -154,7 +154,7 @@ def test_enabling_2fa_still_rejects_two_steps_away(app, client, auth_headers, pi
     code = pyotp.TOTP(secret).at(pinned_now - timedelta(seconds=2 * TIME_STEP_SECONDS))
 
     response = client.post('/api/auth/2fa/verify', headers=auth_headers(user_id),
-                           json={'code': code})
+                           json={'code': code, 'password': PASSWORD})
 
     assert response.status_code == SETUP_CODE_REFUSED
     with app.app_context():

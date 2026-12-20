@@ -441,7 +441,8 @@ def calendar_feed(token):
             return jsonify({'error': 'Invalid token'}), 401
 
         user = db.session.get(User, payload['user_id'])
-        if not user:
+        # Finding acf_230a1e16: a disabled account's feed answers as a missing one, as its shared reports do.
+        if not user or not user.is_active:
             return jsonify({'error': 'User not found'}), 404
 
         # R8: the token must match the user's CURRENT feed secret. Fail closed —

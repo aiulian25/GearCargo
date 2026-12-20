@@ -113,7 +113,7 @@ def test_the_code_that_enables_2fa_cannot_sign_in(app, user, auth_headers, monke
         monkeypatch.setattr(auth, 'redis_client', StagedSecretCache(user.id, staged))
     used = code(staged)
 
-    enabled = app.test_client().post('/api/auth/2fa/verify', headers=auth_headers(user.id), json={'code': used})
+    enabled = app.test_client().post('/api/auth/2fa/verify', headers=auth_headers(user.id), json={'code': used, 'password': PASSWORD})
     monkeypatch.setattr(auth, 'redis_client', None)
 
     assert enabled.status_code == ENABLED, enabled.get_json()

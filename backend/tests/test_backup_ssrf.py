@@ -12,6 +12,7 @@ import pytest
 import requests
 
 import app.routes.backup as bk
+from tests.streamed_response import remote_file
 
 
 def _fake_getaddrinfo(mapping):
@@ -129,10 +130,8 @@ def test_safe_request_pins_ip_and_forbids_redirects(monkeypatch):
             captured['url'] = url
             captured['headers'] = kwargs.get('headers')
             captured['allow_redirects'] = kwargs.get('allow_redirects')
-
-            class _Resp:
-                status_code = 200
-            return _Resp()
+            captured['stream'] = kwargs.get('stream')
+            return remote_file(b'')
 
         def close(self):
             captured['closed'] = True
@@ -149,4 +148,5 @@ def test_safe_request_pins_ip_and_forbids_redirects(monkeypatch):
     assert captured['headers']['Host'] == 'good.example.com'
     assert captured['allow_redirects'] is False
     assert captured['adapter_host'] == 'good.example.com'
+    assert captured['stream'] is True  # the reply is read within its limits, not whole by requests
     assert captured['closed'] is True

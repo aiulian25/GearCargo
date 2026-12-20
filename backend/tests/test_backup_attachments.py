@@ -72,14 +72,6 @@ def test_shared_file_attachments_survive_restore(app):
     """Round-trip: restoring into a fresh user recreates BOTH attachment rows."""
     from app.routes.backup import create_backup_zip, restore_from_zip
 
-    class _Wrap:
-        def __init__(self, data):
-            self._d = data
-            self.filename = "backup.zip"
-
-        def read(self):
-            return self._d
-
     with app.app_context():
         src = _seed_shared_file_user("m4export@example.com")
         zip_buffer, _ = create_backup_zip(src, include_attachments=True)
@@ -89,7 +81,7 @@ def test_shared_file_attachments_survive_restore(app):
     with app.test_request_context():
         dst = _make_user("m4restore@example.com")
         did = dst.id
-        restore_from_zip(dst, _Wrap(zip_bytes), "merge")
+        restore_from_zip(dst, io.BytesIO(zip_bytes), "merge")
         db.session.commit()
 
     with app.app_context():

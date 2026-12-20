@@ -14,7 +14,7 @@ from app.utils.entryparse import (
     parse_optional_int,
 )
 from app.models import User, Vehicle, Entry, Backup, ActivityLog, BlockedIP, BlockedDevice
-from app.routes.auth import admin_required, MIN_PASSWORD_LENGTH, _identity_field_error
+from app.routes.auth import admin_required, invalidate_user_sessions, MIN_PASSWORD_LENGTH, _identity_field_error
 from app.routes.backup import format_file_size
 from app.services import account_storage, attachment_files
 from app.services.administrators import lock_administrators
@@ -262,6 +262,7 @@ def update_user(current_user, user_id):
         lock_administrators()
         db.session.refresh(user)
     admin_status_changed = False
+    active_status_changed = False
 
     # Handle is_admin field with security checks
     if 'is_admin' in data:
@@ -285,7 +286,8 @@ def update_user(current_user, user_id):
             admin_count = User.query.filter_by(is_admin=True, is_active=True).count()
             if admin_count <= 1:
                 return jsonify({'error': 'Cannot deactivate the last active admin'}), 400
-        
+
+        active_status_changed = user.is_active != new_is_active
         user.is_active = new_is_active
     
     # Handle vehicle_limit field. R4-32: coerced before use — the raw value
@@ -299,9 +301,17 @@ def update_user(current_user, user_id):
             return jsonify(payload), status
         # None/0 means unlimited; anything else is clamped to at least 1.
         user.vehicle_limit = None if not limit else max(1, limit)
-    
-    db.session.commit()
-    
+
+    if active_status_changed:
+        # Finding acf_230a1e16: the account's lasting links end with its sessions, so none comes back with it.
+        user.end_lasting_access()
+    if admin_status_changed or active_status_changed:
+        # Finding acf_74af4ed5: the sessions held at the old access level end with it, so restoring the account or
+        # the role later brings no stolen or forgotten session back. The revocation commits the change with it.
+        invalidate_user_sessions(user.id)
+    else:
+        db.session.commit()
+
     # Logged once committed: ActivityLog.log commits too, which would release the lock before the change.
     if admin_status_changed:
         ActivityLog.log(

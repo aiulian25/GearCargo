@@ -206,13 +206,20 @@ class User(UserMixin, db.Model):
         return f'<User {self.username}>'
     
     def set_password(self, password):
-        """Hash and set the password.
+        """Hash and set the password; the widget API key issued under the old one stops working.
 
         S02: the password is SHA-256 pre-hashed before bcrypt so bcrypt's 72-byte
         truncation can never silently weaken a long passphrase.
         """
         self.password_hash = bcrypt.generate_password_hash(_prehash_password(password)).decode('utf-8')
         self.last_password_change = datetime.now(timezone.utc)
+        self.revoke_api_key()
+
+    def revoke_api_key(self):
+        """The widget API key (Gethomepage) stops working: its hash is all the server kept of it."""
+        self.api_key_hash = None
+        self.api_key_prefix = None
+        self.api_key = None
 
     def check_password(self, password):
         """Check a password against the stored hash.
@@ -437,6 +444,14 @@ class User(UserMixin, db.Model):
         self.calendar_feed_secret = secrets.token_hex(16)
         db.session.commit()
         return self.calendar_feed_secret
+
+    def end_lasting_access(self):
+        """Every calendar feed link and the widget API key stop working; the caller commits.
+
+        The next feed link issued creates a new secret (get_or_create_calendar_feed_secret).
+        """
+        self.calendar_feed_secret = None
+        self.revoke_api_key()
 
     @staticmethod
     def calendar_feed_fingerprint(secret: str) -> str:

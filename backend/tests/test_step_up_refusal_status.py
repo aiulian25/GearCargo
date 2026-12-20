@@ -110,7 +110,7 @@ def test_a_mistyped_setup_code_answers_403_and_keeps_the_session(app, user, auth
     db.session.commit()
     headers = auth_headers(user.id)
 
-    response = app.test_client().post(SETUP_VERIFY_URL, headers=headers, json={'code': _wrong_code(staged)})
+    response = app.test_client().post(SETUP_VERIFY_URL, headers=headers, json={'code': _wrong_code(staged), 'password': PASSWORD})
 
     _assert_refused_with_the_session_intact(app, headers, response, SETUP_CODE_INVALID)
 
@@ -120,7 +120,7 @@ def test_a_mistyped_setup_code_for_a_secret_staged_in_the_cache_answers_403(app,
     monkeypatch.setattr(auth, 'redis_client', StagedSecretCache(user.id, staged))
     headers = auth_headers(user.id)
 
-    response = app.test_client().post(SETUP_VERIFY_URL, headers=headers, json={'code': _wrong_code(staged)})
+    response = app.test_client().post(SETUP_VERIFY_URL, headers=headers, json={'code': _wrong_code(staged), 'password': PASSWORD})
     monkeypatch.setattr(auth, 'redis_client', None)
 
     _assert_refused_with_the_session_intact(app, headers, response, SETUP_CODE_INVALID)

@@ -17,6 +17,7 @@ from app.models.repair import RepairEntry
 from app.models.service import ServiceEntry
 from app.utils.timeutils import utc_today
 import app.services.fuel_price_service as fps
+from tests.test_2fa_disable import PASSWORD
 
 
 @pytest.fixture(autouse=True)
@@ -30,7 +31,7 @@ def _fixed_prices(monkeypatch):
 
 
 def _api_key(client, user, auth_headers):
-    resp = client.post('/api/widget/api-key', headers=auth_headers(user.id))
+    resp = client.post('/api/widget/api-key', headers=auth_headers(user.id), json={'password': PASSWORD})
     assert resp.status_code in (200, 201), resp.get_data(as_text=True)
     key = resp.get_json()['raw_key']   # returned exactly once (S07)
     assert key

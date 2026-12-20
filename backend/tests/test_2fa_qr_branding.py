@@ -88,7 +88,7 @@ def test_the_secret_behind_the_branded_qr_still_enrols(app, client, user, auth_h
     secret = setup.get_json()['secret']
 
     verify = client.post('/api/auth/2fa/verify',
-                         json={'code': pyotp.TOTP(secret).now()},
+                         json={'code': pyotp.TOTP(secret).now(), 'password': PASSWORD},
                          headers=auth_headers(user.id))
 
     assert verify.status_code == 200, verify.get_json()

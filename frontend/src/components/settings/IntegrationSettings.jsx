@@ -1,14 +1,18 @@
 import { useState, useEffect } from 'react'
 import { widgetApi } from '../../services/api'
 import { useLanguage } from '../../contexts/LanguageContext'
+import { useAuth } from '../../contexts/AuthContext'
+import SecurityVerificationModal from './SecurityVerificationModal'
 import toast from 'react-hot-toast'
 
 export default function IntegrationSettings() {
   const { t } = useLanguage()
+  const { user } = useAuth()
   const [keyInfo, setKeyInfo] = useState({ hasKey: false, prefix: null })
   const [newKey, setNewKey] = useState(null)   // raw key shown ONCE after generation
   const [loading, setLoading] = useState(true)
   const [generating, setGenerating] = useState(false)
+  const [verifying, setVerifying] = useState(false)
   const [copied, setCopied] = useState(null)
 
   useEffect(() => {
@@ -25,16 +29,22 @@ export default function IntegrationSettings() {
     fetchKey()
   }, [])
 
-  const handleGenerate = async () => {
+  const handleGenerate = () => {
     if (keyInfo.hasKey && !window.confirm(t('integrations.regenerateConfirm') || 'Regenerate API key? The old key will stop working.')) return
+    setVerifying(true)
+  }
+
+  // The key outlives every session, so the server issues it only against the password (and the 2FA code).
+  const generateKey = async (password, totpCode) => {
     setGenerating(true)
     try {
-      const res = await widgetApi.generateApiKey()
+      const res = await widgetApi.generateApiKey({ password, totp_code: totpCode || undefined })
       setKeyInfo({ hasKey: true, prefix: res.data.prefix })
       setNewKey(res.data.raw_key)
+      setVerifying(false)
       toast.success(t('integrations.keyGenerated') || 'API key generated')
-    } catch {
-      toast.error(t('integrations.keyFailed') || 'Failed to generate API key')
+    } catch (err) {
+      toast.error(err.response?.data?.error || t('integrations.keyFailed') || 'Failed to generate API key')
     } finally {
       setGenerating(false)
     }
@@ -236,6 +246,14 @@ export default function IntegrationSettings() {
           </div>
         </div>
       )}
+
+      <SecurityVerificationModal
+        isOpen={verifying}
+        onClose={() => setVerifying(false)}
+        onVerify={generateKey}
+        requires2FA={Boolean(user?.two_factor_enabled)}
+        isVerifying={generating}
+      />
     </div>
   )
 }

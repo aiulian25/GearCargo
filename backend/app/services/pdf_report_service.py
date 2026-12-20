@@ -7,6 +7,7 @@ import io
 import os
 import threading
 from datetime import datetime, timedelta, timezone
+from xml.sax.saxutils import escape
 from dateutil.relativedelta import relativedelta
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -386,7 +387,8 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None, language=
         if vehicle.license_plate:
             vehicle_name += f" - {vehicle.license_plate}"
         
-        elements.append(Paragraph(f"{vehicle_name}", vehicle_title_style))
+        # Finding acf_6508c689: owner-typed text, never ReportLab markup; an <img> in it made the server fetch its src.
+        elements.append(Paragraph(escape(vehicle_name), vehicle_title_style))
         
         # Get entries for this vehicle
         entries = get_vehicle_entries(vehicle, start_date, end_date, currency, rates)
@@ -622,7 +624,6 @@ def generate_shared_pdf_report(report):
     entry accessor, private header, attachment or owner filename is available.
     """
     from pathlib import Path
-    from xml.sax.saxutils import escape
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
     from app.services.shared_report import SharedReport, SHARED_CATEGORIES

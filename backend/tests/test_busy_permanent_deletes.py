@@ -104,7 +104,7 @@ def request_exclusive_lease(app, outcomes):
 
 
 def test_only_one_request_waits_at_a_time(app):
-    # Exclusive requests wait before authentication: anonymous ones must not park every worker.
+    # Exclusive requests wait before their session is checked: a revoked token that verifies must not park every worker.
     # The two requests arrive together and neither is watched from outside: trying the waiter slot to see
     # whether a request holds it takes the slot for an instant, and a request that finds it taken does not wait.
     lease = hold_lease_elsewhere(app)

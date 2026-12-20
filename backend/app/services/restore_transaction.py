@@ -128,8 +128,8 @@ def _locked(fd, mode):
 
 
 def _waited_for_lease(fd, root, mode, wait):
-    """Retry for up to `wait` seconds. One waiter at a time across workers: exclusive requests
-    wait before authentication, so anonymous ones must not be able to park every worker."""
+    """Retry for up to `wait` seconds. One waiter at a time across workers: exclusive requests wait
+    before their session is checked, so a token that verifies but was revoked must not park every worker."""
     waiter = os.open(root / 'waiter', os.O_CREAT | os.O_RDWR, 0o600)
     try:
         if not _locked(waiter, fcntl.LOCK_EX):
@@ -158,7 +158,8 @@ def activity_guard(*, exclusive=False, pending=False, blocking=False, wait=0):
     """Reentrant within a thread; flock coordinates workers and background jobs.
 
     Never upgrade a shared lease: two upgraders can deadlock or lose exclusion.
-    Restore HTTP routes acquire their exclusive lease before authentication.
+    Restore HTTP routes acquire their exclusive lease before their session is checked, once the
+    request presents an access token that verifies and its body has arrived.
     A non-blocking caller may wait up to `wait` seconds for the lease.
     """
     root = state_root()
@@ -548,8 +549,12 @@ def _refusal(exc):
     return jsonify(error=SERVER_BUSY_MESSAGE, code=SERVER_BUSY_CODE), 503, retry
 
 
-def init_restore_coordination(app):
-    """Gate requests before auth writes; install explicit operator recovery."""
+def init_restore_coordination(app, presents_access_token):
+    """Gate requests before auth writes; install explicit operator recovery.
+
+    `presents_access_token()` tells whether the request carries an access token that verifies, without reading
+    the database.
+    """
     def enter():
         if request.path == '/api/backup/recovery-status' or not (
                 request.path.startswith('/api/') or request.path.startswith('/uploads/')):
@@ -560,6 +565,12 @@ def init_restore_coordination(app):
         exclusive = exclusive or (request.method == 'DELETE' and (
             request.endpoint in {'admin.delete_user', 'auth.delete_account', 'attachments.delete_attachment'} or (request.endpoint == 'vehicles.delete_vehicle'
             and request.args.get('hard', 'false').lower() == 'true')))
+        # Without a token that verifies, the route refuses the request: it takes the shared lease like any other
+        # and never waits for or holds the exclusive one. With one, the whole body arrives before the exclusive
+        # lease is taken, so a slow upload keeps no other request waiting or refused.
+        exclusive = exclusive and presents_access_token()
+        if exclusive:
+            request.get_data(parse_form_data=True)
         # Exclusive requests wait for running work instead of failing on any brief overlap.
         lease = activity_guard(exclusive=exclusive, wait=EXCLUSIVE_REQUEST_WAIT_SECONDS if exclusive else 0)
         try:

@@ -1281,27 +1281,44 @@ def _refuse_until_password_changed(user):
     return jsonify({'error': 'Change your temporary password first.', 'code': PASSWORD_CHANGE_REQUIRED_CODE}), 403
 
 
-def token_required(f):
-    """Decorator to require a valid JWT access token.
+def _presented_access_token():
+    """The access token a request presents, first match wins.
 
-    Token lookup order (first match wins):
       1. httpOnly cookie ``access_token`` (browser clients — S05).
       2. ``Authorization: Bearer <token>`` header (API / non-browser clients).
+
+    None or empty when there is neither; IndexError for an Authorization header without a token.
     """
+    token = request.cookies.get('access_token')
+    if token or 'Authorization' not in request.headers:
+        return token
+    return request.headers['Authorization'].split(' ')[1]
+
+
+def presents_valid_access_token():
+    """Whether the request presents an access token whose signature, type and expiry verify, without reading the
+    database. token_required still checks the account and the session behind it."""
+    try:
+        token = _presented_access_token()
+    except IndexError:
+        return False
+    if not token:
+        return False
+    try:
+        _decode_access_token(token)
+    except jwt.InvalidTokenError:
+        return False
+    return True
+
+
+def token_required(f):
+    """Decorator to require a valid JWT access token (see _presented_access_token for where it is looked up)."""
     @wraps(f)
     def decorated(*args, **kwargs):
-        token = None
-
-        # 1. httpOnly cookie (browser PWA clients)
-        token = request.cookies.get('access_token')
-
-        # 2. Authorization header fallback (API clients, widget integrations)
-        if not token and 'Authorization' in request.headers:
-            auth_header = request.headers['Authorization']
-            try:
-                token = auth_header.split(' ')[1]
-            except IndexError:
-                return jsonify({'error': 'Invalid token format'}), 401
+        try:
+            token = _presented_access_token()
+        except IndexError:
+            return jsonify({'error': 'Invalid token format'}), 401
 
         if not token:
             return jsonify({'error': 'Token is missing'}), 401
@@ -2765,6 +2782,9 @@ def _overlay_app_mark(qr_image):
     return composed.convert('RGB')
 
 
+TWO_FACTOR_ALREADY_ENABLED = '2FA is already enabled'
+
+
 @auth_bp.route('/2fa/setup', methods=['POST'])
 @token_required
 def setup_2fa(current_user):
@@ -2781,7 +2801,7 @@ def setup_2fa(current_user):
        code image.  The frontend only reads `qr_code` and `secret`.
     """
     if current_user.two_factor_enabled:
-        return jsonify({'error': '2FA is already enabled'}), 400
+        return jsonify({'error': TWO_FACTOR_ALREADY_ENABLED}), 400
 
     # Generate a fresh base32 TOTP secret.
     secret = pyotp.random_base32()
@@ -2860,6 +2880,14 @@ def verify_2fa(current_user):
 
     if not code:
         return jsonify({'error': 'Verification code required'}), 400
+    # Finding acf_af50475e: turning 2FA on hands out backup codes and locks the account to an authenticator, so it
+    # takes the password, as adding a passkey does; a session alone could install someone else's. Checked before
+    # the code, which a refusal must not spend.
+    if current_user.two_factor_enabled:
+        return jsonify({'error': TWO_FACTOR_ALREADY_ENABLED}), 400
+    refusal = step_up_refusal(current_user, data)
+    if refusal:
+        return refusal
 
     # S24: Try to consume the pending secret from Redis first.
     _pending_key = f'2fa_pending:{current_user.id}'
@@ -2939,6 +2967,20 @@ def _second_factor_valid(user, data):
         return False
     from werkzeug.security import check_password_hash
     return any(check_password_hash(hashed_code, backup_code) for hashed_code in user.two_factor_backup_codes)
+
+
+STEP_UP_PASSWORD_REFUSAL = 'Password verification failed'
+
+
+def step_up_refusal(user, data):
+    """None when `data` brings the account's password and, with two-factor sign-in on, a second factor (a live
+    TOTP code or an unused backup code); otherwise the answer that refuses the request."""
+    password = data.get('password')
+    if not password or not user.check_password(password):
+        return jsonify({'error': STEP_UP_PASSWORD_REFUSAL, 'requires_verification': True}), STEP_UP_REFUSED_STATUS
+    if user.two_factor_enabled and not _second_factor_valid(user, data):
+        return jsonify({'error': ERROR_SECOND_FACTOR_INVALID, 'requires_2fa': True}), STEP_UP_REFUSED_STATUS
+    return None
 
 
 @auth_bp.route('/2fa/disable', methods=['POST'])

@@ -10,6 +10,7 @@ import pytest
 import app.services.fuel_price_service as fuel_price_service
 from app import create_app, db
 from app.models import Vehicle
+from tests.test_2fa_disable import PASSWORD
 
 API_KEY_URL = '/api/widget/api-key'
 HOMEPAGE_URL = '/api/widget/v1/homepage'
@@ -48,7 +49,7 @@ def with_a_key_of_no_account(client, user, auth_headers):
 
 
 def with_a_revoked_key(client, user, auth_headers):
-    issued = client.post(API_KEY_URL, headers=auth_headers(user.id))
+    issued = client.post(API_KEY_URL, headers=auth_headers(user.id), json={'password': PASSWORD})
     client.delete(API_KEY_URL, headers=auth_headers(user.id))
     return {KEY_HEADER: issued.get_json()['raw_key']}
 
@@ -62,7 +63,7 @@ def offline_fuel_prices(monkeypatch):
 def widget_key(client, user, auth_headers):
     db.session.add(Vehicle(user_id=user.id, name=VEHICLE_NAME, make='VW', model='Golf'))
     db.session.commit()
-    issued = client.post(API_KEY_URL, headers=auth_headers(user.id))
+    issued = client.post(API_KEY_URL, headers=auth_headers(user.id), json={'password': PASSWORD})
     return {KEY_HEADER: issued.get_json()['raw_key']}
 
 

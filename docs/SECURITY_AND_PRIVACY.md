@@ -12,7 +12,7 @@ establish that every deployment or dependency is secure.
 | Password hashing and optional TOTP/backup codes | [User model](../backend/app/models/user.py), [auth routes](../backend/app/routes/auth.py); [password regression](../backend/tests/test_password_security.py), [2FA lockouts](../backend/tests/test_2fa_lockout.py), [2FA disable](../backend/tests/test_2fa_disable.py) | Protect recovery channels and administrative access. The password-breach check sends the first five SHA-1 hash characters to Have I Been Pwned; errors fail open. It is not proof that a password is uncompromised. |
 | Passkey (WebAuthn) sign-in | [Passkey service](../backend/app/services/passkey_service.py), [auth routes](../backend/app/routes/auth.py); [ceremony rules](../backend/tests/test_passkey_ceremony_rules.py), [enrolment step-up](../backend/tests/test_passkey_enrolment_step_up.py), [deployment and challenge store](../backend/tests/test_passkeys.py), [Chromium ceremony](../frontend/browser-tests/passkeyCeremony.mjs) | Passkeys need the app reached by name. Challenges are kept in Redis, and a ceremony is refused while Redis cannot be reached. The relying party is the hostname of the first `CSRF_TRUSTED_ORIGINS` entry, or of `APP_URL` when that list is empty, so a passkey made under one hostname does not work under another. The browser evidence is Chromium with a virtual authenticator; other browsers, phones and hardware keys are not covered. |
 | Failed-login locks, IP/device rules and optional single-device sessions | [Auth routes](../backend/app/routes/auth.py), [blocked entities](../backend/app/models/blocked_entity.py); [account lockouts](../backend/tests/test_account_lockout.py), [Redis outage/session tests](../backend/tests/test_redis_auth_outages.py), [blocks at passkey sign-in](../backend/tests/test_passkey_sign_in_blocks.py) | IP attribution depends on correct proxy trust. An address or device block is checked when someone signs in, by password or by passkey; it does not end a session that already exists. These checks are not a complete bot/abuse defense; notification mail and location detection also depend on configuration. |
-| JWT purpose, durable revocation and non-sliding session deadline | [Auth `create_session`](../backend/app/routes/auth.py), [configuration](../backend/app/config.py); [token purpose](../backend/tests/test_token_purpose.py), [session authority](../backend/tests/test_redis_auth_outages.py) | The hard deadline uses `JWT_REFRESH_TOKEN_EXPIRES` (default 30 days), with a 48-hour fallback only if the configured value is not a `timedelta`. Refresh preserves that deadline. See [session availability](SESSION_AVAILABILITY.md). |
+| JWT purpose, durable revocation and non-sliding session deadline | [Auth `create_session`](../backend/app/routes/auth.py), [configuration](../backend/app/config.py); [token purpose](../backend/tests/test_token_purpose.py), [session authority](../backend/tests/test_redis_auth_outages.py) | The hard deadline uses `JWT_REFRESH_TOKEN_EXPIRES` (default 30 days), with a 48-hour fallback only if the configured value is not a `timedelta`. Refresh preserves that deadline. Deactivating an account or changing its administrator role revokes every session it holds, so restoring either later brings no old session back. See [session availability](SESSION_AVAILABILITY.md). |
 | Request rate limits, CSRF and response headers | [Factory](../backend/app/__init__.py), [cookie CSRF](../backend/app/services/cookie_csrf.py); [CSRF tests](../backend/tests/test_cookie_csrf.py), [Redis boundary tests](../backend/tests/test_redis_session_boundary.py) | Bundled Compose uses Redis-backed rate limits. Set exact origins and the real proxy depth; see [CSRF deployment](COOKIE_CSRF.md). Talisman headers and Secure cookies do not encrypt a directly reachable HTTP port. Production proxy headers/TLS must be checked on the actual deployment. |
 | Startup secret checks | [Factory](../backend/app/__init__.py), [setup](../setup.sh), [Compose](../docker-compose.yml) | Production rejects missing/recognized placeholder application secrets. Short non-placeholder secrets and reused signing keys produce warnings, not universal rejection. Development/testing bypasses exist. Generate independent high-entropy values; do not treat the check as an entropy audit. |
 | Activity/access/security logs | [Activity model](../backend/app/models/activity_log.py), [security audit](../backend/app/utils/security_audit.py), [HTTP logger](../backend/gearcargo_gunicorn_logger.py); [access canaries](../backend/tests/test_capability_access_logs.py), [audit IP tests](../backend/tests/test_security_audit_ip.py) | Logging is not an immutable or exhaustive ledger. Dedicated security logs retain PII. Review all proxy/collector sinks and historical logs under the [logging policy](../README.md#capability-safe-http-logs). |
@@ -96,12 +96,17 @@ CalDAV permits LAN/loopback endpoints (HTTP too) while the instance has a single
 account, and requires HTTPS for public hosts. With several accounts, a connection
 test would let any of them look around this network, so local names, addresses that
 are not public and names resolving to one are refused unless
-`CALDAV_ALLOW_LOCAL_NETWORK=true` (`false` refuses them always). The check is repeated
-before every connection but does not pin the resolved address, so it does not stop
-DNS rebinding. Its validator rejects known metadata names and certain IP literals.
-It is not a complete DNS-resolution, redirect or network-egress boundary. Use trusted destinations, authenticated TLS
-where needed and an egress policy appropriate to your network. Do not describe
-this as blocking all private/internal destinations.
+`CALDAV_ALLOW_LOCAL_NETWORK=true` (`false` refuses them always). Before every
+connection the name is resolved once and every address it resolves to is checked;
+the connection then goes to the address checked, with the name kept in the Host
+header and, over TLS, for SNI and the certificate check. A name that answers
+differently afterwards (DNS rebinding) reaches nothing else, and a redirect to
+another host is refused. Link-local addresses, where cloud metadata lives, are
+refused always, also when a name resolves to one, as are known metadata names.
+This covers the CalDAV client's own connections; it is not a general network-egress
+boundary. Use trusted destinations, authenticated TLS where needed and an egress
+policy appropriate to your network. Do not describe this as blocking all
+private/internal destinations: a single-account instance reaches its local network.
 
 Evidence: [CalDAV policy](../backend/app/services/calendar_service.py) and
 [tests](../backend/tests/test_caldav_url_policy.py). External backup destinations
@@ -128,7 +133,9 @@ No CalDAV server or SMTP delivery was exercised for this documentation change.
 tokens with only the hash stored, plus expiry/revocation checks. They are not
 signed report documents. [Calendar feeds](../backend/app/routes/calendar_sync.py)
 use purpose-checked JWTs expiring after 90 days; rotating the feed secret revokes
-old links. Every answer to a feed link is sent `Cache-Control: private, no-store`, so a
+old links. A disabled account's feed answers as a missing one, as its report shares do,
+and deactivating or reactivating an account ends its feed links and widget API key with
+its sessions. Every answer to a feed link is sent `Cache-Control: private, no-store`, so a
 cache that follows the origin has no copy to serve after revocation; a cache told to ignore
 that header still has one (see [reverse proxy setup](../DEPLOY.md#9-reverse-proxy-setup)).
 [Media signatures](../backend/app/utils/__init__.py) constrain path or

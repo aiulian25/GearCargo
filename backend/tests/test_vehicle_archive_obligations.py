@@ -17,6 +17,7 @@ from app.services import (check_due_reminders, process_auto_renew_insurance,
 from app.services.due import build_due_items
 from app.services.email_service import get_all_alerts_for_user
 from app.services.vehicle_archive import scan_archive_history, create_archive_review_app
+from tests.test_2fa_disable import PASSWORD
 from app.utils.timeutils import utc_naive_now, utc_today
 
 
@@ -234,7 +235,7 @@ def test_widget_and_bulk_calendar_settings_pause_archived_records(client,user,au
                         parking_type='fine', fine_status='pending')
     db.session.add_all([standalone,fine]); db.session.commit()
     auth = auth_headers(user.id)
-    key = client.post('/api/widget/api-key',headers=auth).json['raw_key']
+    key = client.post('/api/widget/api-key',headers=auth,json={'password': PASSWORD}).json['raw_key']
     assert client.post(f'/api/vehicles/{vid}/archive',headers=auth).status_code == 200
     response = client.post('/api/calendar/sync-all',headers=auth)
     assert response.status_code == 200 and response.json['updated'] == 1

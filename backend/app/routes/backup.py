@@ -15,17 +15,22 @@ import ipaddress
 import socket
 import tempfile
 import subprocess
+import threading
 import uuid
 import re
+import fcntl
 import requests
+from contextlib import contextmanager
 from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPSConnection
+from urllib3.connectionpool import HTTPSConnectionPool
 from urllib3.poolmanager import PoolManager
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 from werkzeug.http import parse_options_header
-from flask import Blueprint, request, jsonify, current_app, send_file
+from flask import Blueprint, request, jsonify, current_app, send_file, has_request_context
 from sqlalchemy import create_engine, inspect as inspect_database, text
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.orm.attributes import flag_modified
@@ -43,7 +48,7 @@ from app.services.backup_schema import (
 
 from app.services import restore_transaction as restore_tx
 from app.services import backup_encryption as backup_crypto
-from app.services import backup_mirror, account_storage, limited_download
+from app.services import backup_mirror, account_storage, import_budget, limited_download
 from app.services.system_restore_budget import Budget, CHUNK
 
 backup_bp = Blueprint('backup', __name__)
@@ -76,6 +81,10 @@ SYSTEM_BACKUP_VERSION = '3.1'
 SYSTEM_BACKUP_PREFIX = 'gearcargo_system_backup'
 # Who the security audit names for a restore run from the server's own command line.
 OPERATOR_ACTOR = 'operator-cli'
+# The members of a personal ZIP backup that are parsed whole.
+BACKUP_DATA_MEMBER = 'backup_data.json'
+MANIFEST_MEMBER = 'manifest.json'
+MANIFEST_PATH = 'manifest'
 
 
 class BackupDestinationConfig:
@@ -493,32 +502,6 @@ def _safe_zip_filename(raw_filename, target_dir):
     return safe_name
 
 
-# M6: decompression-bomb ceilings. zf.read(name) materialises a member fully in
-# memory, so a 200 MB upload (MAX_UPLOAD_SIZE_MB) of highly-compressible data can
-# expand to hundreds of GB and OOM the single-container deployment (which also
-# hosts Postgres + Redis). The uncompressed sizes come straight from the ZIP's
-# central directory, so this is a cheap metadata-only pre-check run BEFORE any
-# member is decompressed.
-_MAX_MEMBER_BYTES = 100 * 1024 * 1024              # any single member: 100 MB
-_MAX_TOTAL_UNCOMPRESSED = 2 * 1024 * 1024 * 1024   # whole archive: 2 GB
-
-
-def _check_zip_budget(zf):
-    """Raise ValueError if the archive's declared uncompressed size is hostile.
-
-    Guards against zip bombs: checks each member's declared size and the running
-    total against fixed ceilings, using only central-directory metadata (no
-    decompression). Callers surface the message as an HTTP 400.
-    """
-    total = 0
-    for info in zf.infolist():
-        if info.file_size > _MAX_MEMBER_BYTES:
-            raise ValueError(f'Backup member too large: {info.filename!r}')
-        total += info.file_size
-        if total > _MAX_TOTAL_UNCOMPRESSED:
-            raise ValueError('Backup archive expands beyond the allowed size')
-
-
 def _extract_member_to_directory(archive, member, archive_prefix, target_root, budget):
     """Extract a tar member to a staging directory with traversal protection."""
     relative_path = member.name[len(archive_prefix):].lstrip('/')
@@ -825,6 +808,138 @@ def _is_allowed_webdav_url(url: str) -> bool:
         return True  # Hostname — authoritative resolve+validate+pin at request time.
 
 
+# Finding acf_a0a551ad: what one WebDAV exchange may cost. The read timeout a caller passes only bounds the gap
+# between two reads, so a server answering a byte at a time held a worker until gunicorn killed it, and a reply
+# was read whole whatever its size.
+WEBDAV_EXCHANGE_SECONDS = 30
+# Sending or fetching a backup file; within a web request, the worker's own 360 s limit ends it sooner.
+WEBDAV_TRANSFER_SECONDS = 15 * 60
+WEBDAV_REPLY_MAX_BYTES = 8 * 1024 * 1024
+# Exchanges made for web requests at once, across all workers: slow servers can never take every worker.
+WEBDAV_EXCHANGES_AT_ONCE = 2
+WEBDAV_SLOTS_FOLDER = '.webdav-exchanges'
+WEBDAV_TOO_SLOW = 'The WebDAV server did not finish answering within {seconds:,} seconds.'
+WEBDAV_BUSY = 'Other connections to WebDAV servers are in progress. Try again in a minute.'
+WEBDAV_BUSY_RETRY_SECONDS = 30
+
+
+class WebdavReplyTooLarge(limited_download.DownloadTooLarge, requests.exceptions.RequestException):
+    """A WebDAV reply over its limit: the restore reports it as too large, every other caller as a failed request."""
+
+
+class WebdavBusy(Exception):
+    """Every slot for the WebDAV exchanges of web requests is taken."""
+
+
+_exchange_deadlines = threading.local()
+
+
+class _ExchangeDeadline:
+    """Shuts down the connection of a WebDAV exchange still running after `seconds`.
+
+    Shutting the socket down ends any read or write in progress: in the TLS handshake, the headers or the body.
+    It holds a duplicate of each connection's socket: TLS wraps the original in a new object and detaches it,
+    and a duplicate it closes itself can never be a reused descriptor of something else.
+    """
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+        self.expired = False
+        self._finished = False
+        self._sockets = []
+        self._lock = threading.Lock()
+        self._timer = threading.Timer(seconds, self._expire)
+        self._timer.daemon = True
+
+    def __enter__(self):
+        _exchange_deadlines.current = self
+        self._timer.start()
+        return self
+
+    def __exit__(self, *_exception):
+        self._timer.cancel()
+        _exchange_deadlines.current = None
+        with self._lock:
+            self._finished = True
+            sockets, self._sockets = self._sockets, []
+        for duplicate in sockets:
+            duplicate.close()
+
+    def watch(self, connection_socket):
+        duplicate = connection_socket.dup()
+        with self._lock:
+            self._sockets.append(duplicate)
+            expired = self.expired
+        if expired:
+            _shut_down(duplicate)
+
+    def raise_if_expired(self):
+        if self.expired:
+            raise requests.exceptions.Timeout(WEBDAV_TOO_SLOW.format(seconds=self.seconds))
+
+    def _expire(self):
+        with self._lock:
+            if self._finished:
+                return
+            self.expired = True
+            sockets = list(self._sockets)
+        for duplicate in sockets:
+            _shut_down(duplicate)
+
+
+def _shut_down(connection_socket):
+    try:
+        connection_socket.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass  # already closed
+
+
+class _WatchedHTTPSConnection(HTTPSConnection):
+    """Hands each new socket to the deadline of the exchange opening it, before the TLS handshake starts."""
+
+    def _new_conn(self):
+        connection_socket = super()._new_conn()
+        deadline = getattr(_exchange_deadlines, 'current', None)
+        if deadline is not None:
+            deadline.watch(connection_socket)
+        return connection_socket
+
+
+class _WatchedHTTPSConnectionPool(HTTPSConnectionPool):
+    ConnectionCls = _WatchedHTTPSConnection
+
+
+@contextmanager
+def _web_exchange_slot():
+    """One of WEBDAV_EXCHANGES_AT_ONCE slots shared by all workers, for an exchange a web request makes.
+
+    Background jobs take none: they do not run in the workers that answer requests.
+    """
+    if not has_request_context():
+        yield
+        return
+    folder = Path(get_backup_folder()) / WEBDAV_SLOTS_FOLDER
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for slot in range(WEBDAV_EXCHANGES_AT_ONCE):
+        descriptor = os.open(folder / str(slot), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(descriptor)
+            continue
+        try:
+            yield
+        finally:
+            os.close(descriptor)
+        return
+    raise WebdavBusy(WEBDAV_BUSY)
+
+
+@backup_bp.errorhandler(WebdavBusy)
+def _webdav_busy(exc):
+    return jsonify({'error': str(exc)}), 503, {'Retry-After': str(WEBDAV_BUSY_RETRY_SECONDS)}
+
+
 class _PinnedHTTPSAdapter(HTTPAdapter):
     """requests adapter that pins the TLS connection to a pre-validated IP while
     preserving the original hostname for SNI + certificate verification.
@@ -846,9 +961,11 @@ class _PinnedHTTPSAdapter(HTTPAdapter):
         self.poolmanager = PoolManager(
             num_pools=connections, maxsize=maxsize, block=block, **pool_kwargs
         )
+        self.poolmanager.pool_classes_by_scheme = {**self.poolmanager.pool_classes_by_scheme,
+                                                   'https': _WatchedHTTPSConnectionPool}
 
 
-def _safe_webdav_request(method: str, url: str, **kwargs):
+def _safe_webdav_request(method: str, url: str, *, reply_limit=None, seconds=None, **kwargs):
     """SSRF-safe drop-in for ``requests.request`` used for ALL outbound WebDAV
     calls (SEC-01 / SEC-02).
 
@@ -857,6 +974,11 @@ def _safe_webdav_request(method: str, url: str, **kwargs):
       keeping SNI + certificate verification against the real hostname.
     - Forces ``allow_redirects=False`` so a 3xx to an internal URL is never
       followed (SEC-02).
+    - Reads at most ``reply_limit`` bytes of the reply (WebdavReplyTooLarge past
+      it; WEBDAV_REPLY_MAX_BYTES unless given) and ends the whole exchange after
+      ``seconds`` (WEBDAV_EXCHANGE_SECONDS unless given), however slowly the server
+      answers (requests Timeout). An exchange made for a web request takes one of
+      the shared slots (_web_exchange_slot), or raises WebdavBusy.
 
     Raises ``requests.exceptions.ConnectionError`` for an unsafe or unresolvable
     host — the existing WebDAV error handling already catches requests errors,
@@ -896,14 +1018,32 @@ def _safe_webdav_request(method: str, url: str, **kwargs):
 
     kwargs['headers'] = headers
     kwargs['allow_redirects'] = False   # SEC-02: never follow redirects
+    kwargs['stream'] = True             # the reply is read below, within its limits
     kwargs.setdefault('verify', True)
+    if reply_limit is None:
+        reply_limit = WEBDAV_REPLY_MAX_BYTES
+    if seconds is None:
+        seconds = WEBDAV_EXCHANGE_SECONDS
 
     session = requests.Session()
     session.mount('https://', _PinnedHTTPSAdapter(host))
+    deadline = _ExchangeDeadline(seconds)
     try:
-        return session.request(method, pinned_url, **kwargs)
+        with _web_exchange_slot(), deadline:
+            response = session.request(method, pinned_url, **kwargs)
+            reply = limited_download.read_body(response, reply_limit)
+    except limited_download.DownloadTooLarge:
+        raise WebdavReplyTooLarge(reply_limit) from None
+    except OSError:
+        deadline.raise_if_expired()
+        raise
     finally:
         session.close()
+    # A connection shut down at the deadline can look like a reply that simply ended.
+    deadline.raise_if_expired()
+    # requests serves .content and .text from _content once a reply has been read.
+    response._content = reply
+    return response
 
 
 def _webdav_base_url(server_url):
@@ -1065,6 +1205,7 @@ def _chunked_webdav_upload(backup_data, schedule, filename, auth):
             },
             timeout=300,
             verify=True,
+            seconds=WEBDAV_TRANSFER_SECONDS,
         )
         if resp.status_code not in [200, 201, 204]:
             # Cleanup: try to delete the upload directory
@@ -1092,6 +1233,7 @@ def _chunked_webdav_upload(backup_data, schedule, filename, auth):
         },
         timeout=300,
         verify=True,
+        seconds=WEBDAV_TRANSFER_SECONDS,
     )
 
     if resp.status_code in [200, 201, 204]:
@@ -1142,7 +1284,8 @@ def send_to_external_server(backup_data, schedule, filename=None):
             auth=auth,
             headers=headers,
             timeout=300,
-            verify=True
+            verify=True,
+            seconds=WEBDAV_TRANSFER_SECONDS,
         )
 
         # Handle 423 Locked — delete the locked file and retry once
@@ -1156,7 +1299,8 @@ def send_to_external_server(backup_data, schedule, filename=None):
                 auth=auth,
                 headers=headers,
                 timeout=300,
-                verify=True
+                verify=True,
+                seconds=WEBDAV_TRANSFER_SECONDS,
             )
 
         if response.status_code in [200, 201, 204]:
@@ -1647,9 +1791,8 @@ def import_lubelog(current_user):
     try:
         from app.services.lubelog_import import import_lubelog_to_gearcargo
 
-        zip_data = BytesIO(file.read())
         result = import_lubelog_to_gearcargo(
-            current_user, zip_data, merge_mode, distance_unit=distance_unit,
+            current_user, file.stream, merge_mode, distance_unit=distance_unit,
             source_volume_unit=request.form.get('source_volume_unit') or None,
             source_distance_unit=request.form.get('source_distance_unit') or None,
             source_label=request.form.get('source_label'), preview=request.form.get('preview') == 'true',
@@ -1741,9 +1884,9 @@ def _backup_media(zf, data, prepared):
                 pass
             if collection and record_id in known_ids[collection]:
                 _safe_zip_filename(parts[-1], get_attachment_folder())
-                content = zf.read(member)
+                checksum, size = import_budget.member_digest(zf, member)
                 descriptors.append(dict(collection=collection, record_id=record_id, member=member,
-                                        sha256=calculate_checksum(content), size=len(content)))
+                                        sha256=checksum, size=size))
             else:
                 prepared.warnings.append(warning('unsupported_media', 'media',
                     'An archive file has no supported record reference and was not restored.'))
@@ -1768,8 +1911,8 @@ def _backup_media(zf, data, prepared):
         _safe_zip_filename(parts[-1], get_attachment_folder())
         if member not in names:
             raise BackupSchemaError('A file declared in the backup is missing.', path)
-        content = zf.read(member)
-        if item['size'] != len(content) or item['sha256'] != calculate_checksum(content):
+        checksum, size = import_budget.member_digest(zf, member)
+        if item['size'] != size or item['sha256'] != checksum:
             raise BackupSchemaError('A backup file failed its integrity check.', path)
         key = (collection, record_id)
         if key in media:
@@ -1953,7 +2096,9 @@ def restore_from_json(user, file, merge_mode='merge'):
     """Validate all metadata, then commit under the same recovery protocol as ZIP."""
     try:
         with restore_tx.activity_guard(exclusive=True):
-            backup_data = json.loads(file.read().decode('utf-8'))
+            backup_data = import_budget.load_json(file.read(import_budget.MAX_JSON_DOCUMENT_BYTES + 1),
+                                                  import_budget.RECORDS_PATH)
+            import_budget.check_record_count(backup_data)
             prepared = prepare_backup(backup_data)
             prepared.media_included = False
             prepared.warnings.append(warning('media_omitted', 'media',
@@ -1969,20 +2114,21 @@ def restore_from_json(user, file, merge_mode='merge'):
 
 
 def _read_backup_archive(zf):
-    """Validate a personal ZIP backup completely, before it is stored or restored."""
-    _check_zip_budget(zf)
-    if 'backup_data.json' not in zf.namelist():
+    """Validate a personal ZIP backup, opened with import_budget.open_archive, before it is stored or restored."""
+    if BACKUP_DATA_MEMBER not in zf.namelist():
         raise BackupSchemaError('Invalid backup file: missing backup_data.json')
-    raw = zf.read('backup_data.json')
-    data = json.loads(raw.decode('utf-8'))
+    raw = import_budget.read_member(zf, BACKUP_DATA_MEMBER, import_budget.MAX_JSON_DOCUMENT_BYTES, BACKUP_DATA_MEMBER)
+    data = import_budget.load_json(raw, BACKUP_DATA_MEMBER)
+    import_budget.check_record_count(data)
     prepared = prepare_backup(data)
-    if prepared.version not in LEGACY_VERSIONS and 'manifest.json' not in zf.namelist():
-        raise BackupSchemaError('Version-4 ZIP is missing its manifest.', 'manifest')
-    if 'manifest.json' in zf.namelist():
-        manifest = json.loads(zf.read('manifest.json').decode('utf-8'))
+    if prepared.version not in LEGACY_VERSIONS and MANIFEST_MEMBER not in zf.namelist():
+        raise BackupSchemaError('Version-4 ZIP is missing its manifest.', MANIFEST_PATH)
+    if MANIFEST_MEMBER in zf.namelist():
+        manifest = import_budget.load_json(import_budget.read_member(
+            zf, MANIFEST_MEMBER, import_budget.MAX_JSON_DOCUMENT_BYTES, MANIFEST_PATH), MANIFEST_PATH)
         if prepared.version not in LEGACY_VERSIONS:
             if not isinstance(manifest, dict) or manifest.get('version') != prepared.version:
-                raise BackupSchemaError('Manifest and data versions disagree.', 'manifest')
+                raise BackupSchemaError('Manifest and data versions disagree.', MANIFEST_PATH)
             if manifest.get('checksum') != calculate_checksum(raw):
                 raise BackupSchemaError('Backup data failed its integrity check.', 'manifest.checksum')
     return data, prepared, _backup_media(zf, data, prepared)
@@ -1991,7 +2137,7 @@ def _read_backup_archive(zf):
 def restore_from_zip(user, file, merge_mode='merge'):
     """Validate the complete archive, stage files, then publish and commit once."""
     try:
-        with restore_tx.activity_guard(exclusive=True), zipfile.ZipFile(BytesIO(file.read()), 'r') as zf:
+        with restore_tx.activity_guard(exclusive=True), import_budget.open_archive(file) as zf:
             data, prepared, media = _read_backup_archive(zf)
             _fingerprint_media(prepared, media)
             preview = _personal_import_review(user, prepared)
@@ -2721,12 +2867,14 @@ def restore_from_external(current_user):
 
         current_app.logger.info(f'Downloading from external: {download_url}')
 
+        # Audit N-07: read in pieces, and no more than the largest backup this server takes as an upload.
         response = _safe_webdav_request('GET',
             download_url,
             auth=auth,
             timeout=300,
             verify=True,
-            stream=True
+            reply_limit=current_app.config['MAX_UPLOAD_SIZE'],
+            seconds=WEBDAV_TRANSFER_SECONDS,
         )
 
         if response.status_code == 404:
@@ -2736,8 +2884,7 @@ def restore_from_external(current_user):
         elif response.status_code not in [200]:
             return jsonify({'error': f'Server returned {response.status_code}'}), 400
 
-        # Audit N-07: read in pieces, and no more than the largest backup this server takes as an upload.
-        file_content = limited_download.read_body(response, current_app.config['MAX_UPLOAD_SIZE'])
+        file_content = response.content
         merge_mode = data.get('merge_mode', 'merge')
 
         # Authenticate before storing, parsing or applying anything. Keep the
@@ -2786,12 +2933,13 @@ def upload_backup(current_user):
         return jsonify({'error': 'Use a .zip or .zip.gcb backup file'}), 400
 
     try:
-        content = file.read()
+        upload = file.stream
+        size = upload.seek(0, os.SEEK_END)
 
-        with backup_crypto.open_backup(BytesIO(content), file.filename, request.form.get('passphrase')) as (plaintext, inner_format):
+        with backup_crypto.open_backup(upload, file.filename, request.form.get('passphrase')) as (plaintext, inner_format):
             if inner_format != 'zip':
                 raise backup_crypto.BackupEncryptionError('Use a ZIP backup for stored uploads.')
-            with zipfile.ZipFile(plaintext, 'r') as zf:
+            with import_budget.open_archive(plaintext) as zf:
                 _read_backup_archive(zf)
 
         # Save to backup storage
@@ -2801,7 +2949,7 @@ def upload_backup(current_user):
 
         # Sanitise the original filename — keep it as-is (no forced prefix)
         safe_name = re.sub(r'[^A-Za-z0-9._-]', '_', file.filename)
-        if backup_crypto.is_encrypted(BytesIO(content)) and not safe_name.lower().endswith('.gcb'):
+        if backup_crypto.is_encrypted(upload) and not safe_name.lower().endswith('.gcb'):
             safe_name += '.gcb'
         filepath = os.path.join(user_folder, safe_name)
 
@@ -2812,14 +2960,15 @@ def upload_backup(current_user):
             safe_name = f'{base}_{uuid.uuid4().hex[:12]}{ext}'
             filepath = os.path.join(user_folder, safe_name)
 
-        with account_storage.reserved_room(current_user, len(content)):
-            backup_crypto.atomic_write(BytesIO(content), filepath)
+        with account_storage.reserved_room(current_user, size):
+            upload.seek(0)
+            backup_crypto.atomic_write(upload, filepath)
 
         return jsonify({
             'message': 'Backup uploaded successfully',
             'filename': safe_name,
-            'size': len(content),
-            'size_human': format_file_size(len(content)),
+            'size': size,
+            'size_human': format_file_size(size),
             **backup_crypto.file_protection(filepath),
         })
 

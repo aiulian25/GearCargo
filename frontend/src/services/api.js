@@ -473,7 +473,7 @@ export const authApi = {
 
 export const widgetApi = {
   getApiKey: () => api.get('/widget/api-key'),
-  generateApiKey: () => api.post('/widget/api-key'),
+  generateApiKey: (verification) => api.post('/widget/api-key', verification),
   revokeApiKey: () => api.delete('/widget/api-key'),
 }
 
