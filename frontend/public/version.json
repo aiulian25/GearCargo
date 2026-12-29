@@ -1,116 +1,206 @@
 {
-  "version": "1.14.0",
-  "date": "2026-12-20",
+  "version": "1.15.0",
+  "date": "2026-12-29",
   "notes": {
     "en": [
       {
-        "type": "security",
-        "title": "Password for a widget key",
-        "desc": "Creating or regenerating the home-screen widget's API key asks for your password, and your second factor when two-factor sign-in is on. Changing your password ends the old key."
+        "type": "new",
+        "title": "Electric and plug-in hybrid charging",
+        "desc": "Record home and public charging sessions with energy, tariff and fees. Charging appears in expenses, the timeline, reports and exports, with energy efficiency for the vehicle."
       },
       {
-        "type": "security",
-        "title": "Password to turn on two-factor sign-in",
-        "desc": "Turning on two-factor sign-in asks for your password as well as the code from your authenticator app."
+        "type": "new",
+        "title": "Receipts fill in the form",
+        "desc": "A scanned or shared receipt suggests the amount, date and other details for fuel, service, repair, parking, tax, insurance and consumables. You review and correct them before anything is saved."
       },
       {
-        "type": "security",
-        "title": "Deactivating an account ends its access",
-        "desc": "Deactivating an account, or changing its administrator role, signs it out everywhere and ends its calendar feed links and widget key. Restoring it brings none of them back."
+        "type": "new",
+        "title": "Your own dashboard",
+        "desc": "Choose which dashboard panels to show and in what order, pin a favourite vehicle and quick actions, and see a forecast of recurring costs."
       },
       {
-        "type": "security",
-        "title": "Safer imports and connections",
-        "desc": "Backups and LubeLogger files are checked against size limits before they are read, replies from your WebDAV server are limited in size and time, and a CalDAV server is only reached at the address that was checked."
+        "type": "new",
+        "title": "Maintenance schedules and inspections",
+        "desc": "Start from a maintenance schedule for your kind of engine, preview the reminders it creates, record inspection results and turn a failed point into a task with an estimate or a workshop visit."
       },
       {
-        "type": "security",
-        "title": "Vehicle names in PDF reports",
-        "desc": "Vehicle names, makes, models and plates are printed in your PDF report exactly as you wrote them."
+        "type": "new",
+        "title": "Faster screens",
+        "desc": "The dashboard, vehicle pages, checklists and search load less data and show the parts you can use sooner. Photos are served in the size each screen needs."
+      },
+      {
+        "type": "new",
+        "title": "Reminders and to-dos in the timeline and calendar",
+        "desc": "The vehicle timeline lists reminders and to-dos with your expenses, and the calendar also shows charging sessions and consumable purchases. A link from search or the calendar opens the exact record."
+      },
+      {
+        "type": "new",
+        "title": "Fleet history pages",
+        "desc": "Fuel, services and repairs across all vehicles are reachable from the Vehicles page, a page at a time, with the right amounts and currencies."
+      },
+      {
+        "type": "new",
+        "title": "Pause all alerts",
+        "desc": "One switch in Settings pauses every alert without changing your e-mail and push choices."
       },
       {
         "type": "fix",
-        "title": "One cost per mile",
-        "desc": "Vehicle Health shows the same cost per mile or kilometre as Charts, in your vehicle's own unit: every expense over the distance driven."
+        "title": "Documents stay with their reminder or to-do",
+        "desc": "A document attached to a reminder or to-do is linked to that record, not to an expense that happens to have the same number."
       },
       {
         "type": "fix",
-        "title": "Older backups restore",
-        "desc": "A backup with fill-ups saved without a fuel type, as versions before 1.8.0 did, now restores instead of being refused."
+        "title": "Backups you can rely on",
+        "desc": "Backup retention follows your settings, a monthly or weekly schedule runs on its day, and a backup with no remote destination is no longer reported as failed."
+      },
+      {
+        "type": "fix",
+        "title": "LubeLogger import is clearer",
+        "desc": "Repeating taxes keep only schedules GearCargo has, insurance documents are all kept, a file with no vehicle is refused, and the preview says how many repeating reminders become single ones."
+      },
+      {
+        "type": "fix",
+        "title": "Sign-in and recovery screens",
+        "desc": "Closing the backup-code screen no longer hides that two-factor sign-in is on, Forgot Password says when a request could not be confirmed, and passkey settings no longer mistake a lost connection for a missing passkey."
+      },
+      {
+        "type": "fix",
+        "title": "Right units and currencies",
+        "desc": "Range per tank is correct for vehicles in miles, the timeline shows odometer readings, and station prices are only compared within one currency."
       }
     ],
     "ro": [
       {
-        "type": "security",
-        "title": "Parola pentru cheia widgetului",
-        "desc": "Crearea sau regenerarea cheii API a widgetului de pe ecranul principal cere parola și, când autentificarea în doi pași este activă, al doilea factor. Schimbarea parolei anulează cheia veche."
+        "type": "new",
+        "title": "Încărcare pentru vehicule electrice și plug-in hybrid",
+        "desc": "Înregistrează sesiuni de încărcare acasă și publice, cu energie, tarif și taxe. Încărcarea apare în cheltuieli, cronologie, rapoarte și exporturi, cu eficiența energetică a vehiculului."
       },
       {
-        "type": "security",
-        "title": "Parola pentru activarea autentificării în doi pași",
-        "desc": "Activarea autentificării în doi pași cere parola, pe lângă codul din aplicația de autentificare."
+        "type": "new",
+        "title": "Bonurile completează formularul",
+        "desc": "Un bon scanat sau partajat propune suma, data și alte detalii pentru combustibil, service, reparații, parcare, taxe, asigurări și consumabile. Le verifici și le corectezi înainte de salvare."
       },
       {
-        "type": "security",
-        "title": "Dezactivarea unui cont îi încheie accesul",
-        "desc": "Dezactivarea unui cont sau schimbarea rolului său de administrator îl deconectează peste tot și îi anulează linkurile de calendar și cheia widgetului. Reactivarea contului nu le readuce."
+        "type": "new",
+        "title": "Panoul tău de bord",
+        "desc": "Alege ce panouri să apară și în ce ordine, fixează un vehicul favorit și acțiuni rapide și vezi o prognoză a costurilor recurente."
       },
       {
-        "type": "security",
-        "title": "Importuri și conexiuni mai sigure",
-        "desc": "Copiile de siguranță și fișierele LubeLogger sunt verificate după limite de mărime înainte de a fi citite, răspunsurile serverului WebDAV sunt limitate ca mărime și durată, iar un server CalDAV este contactat doar la adresa verificată."
+        "type": "new",
+        "title": "Planuri de întreținere și inspecții",
+        "desc": "Pornește de la un plan de întreținere pentru tipul tău de motor, previzualizează mementourile create, înregistrează rezultatele inspecțiilor și transformă un punct respins într-o sarcină cu deviz sau vizită la service."
       },
       {
-        "type": "security",
-        "title": "Numele vehiculelor în rapoartele PDF",
-        "desc": "Numele, marca, modelul și numărul de înmatriculare apar în raportul PDF exact cum le-ai scris."
+        "type": "new",
+        "title": "Ecrane mai rapide",
+        "desc": "Panoul de bord, paginile vehiculelor, listele de verificare și căutarea încarcă mai puține date și afișează mai repede ce poți folosi. Fotografiile vin în dimensiunea potrivită fiecărui ecran."
+      },
+      {
+        "type": "new",
+        "title": "Mementouri și sarcini în cronologie și calendar",
+        "desc": "Cronologia vehiculului arată mementourile și sarcinile alături de cheltuieli, iar calendarul arată și sesiunile de încărcare și consumabilele. Un link din căutare sau calendar deschide exact înregistrarea."
+      },
+      {
+        "type": "new",
+        "title": "Pagini de istoric pentru toată flota",
+        "desc": "Combustibilul, service-urile și reparațiile tuturor vehiculelor sunt accesibile din pagina Vehicule, pagină cu pagină, cu sumele și monedele corecte."
+      },
+      {
+        "type": "new",
+        "title": "Pauză pentru toate alertele",
+        "desc": "Un singur comutator din Setări oprește temporar toate alertele, fără să schimbe opțiunile de e-mail și notificări."
       },
       {
         "type": "fix",
-        "title": "Un singur cost pe milă",
-        "desc": "Sănătate Vehicul arată același cost pe milă sau pe kilometru ca Grafice, în unitatea vehiculului tău: toate cheltuielile raportate la distanța parcursă."
+        "title": "Documentele rămân la mementoul sau sarcina lor",
+        "desc": "Un document atașat unui memento sau unei sarcini este legat de acea înregistrare, nu de o cheltuială care are întâmplător același număr."
       },
       {
         "type": "fix",
-        "title": "Copiile mai vechi se restaurează",
-        "desc": "O copie de siguranță cu alimentări salvate fără tip de combustibil, ca în versiunile dinainte de 1.8.0, se restaurează acum în loc să fie refuzată."
+        "title": "Copii de rezervă pe care te poți baza",
+        "desc": "Păstrarea copiilor respectă setările tale, programarea lunară sau săptămânală rulează în ziua ei, iar o copie fără destinație externă nu mai este raportată ca eșuată."
+      },
+      {
+        "type": "fix",
+        "title": "Import LubeLogger mai clar",
+        "desc": "Taxele recurente păstrează doar programările pe care GearCargo le are, toate documentele de asigurare sunt păstrate, un fișier fără vehicul este refuzat, iar previzualizarea spune câte mementouri recurente devin unice."
+      },
+      {
+        "type": "fix",
+        "title": "Ecrane de autentificare și recuperare",
+        "desc": "Închiderea ecranului cu coduri de rezervă nu mai ascunde că autentificarea în doi pași este activă, Am uitat parola spune când cererea nu a putut fi confirmată, iar setările cheilor de acces nu mai confundă o conexiune pierdută cu o cheie lipsă."
+      },
+      {
+        "type": "fix",
+        "title": "Unități și monede corecte",
+        "desc": "Autonomia per rezervor este corectă pentru vehiculele în mile, cronologia arată kilometrajul, iar prețurile stațiilor sunt comparate doar în aceeași monedă."
       }
     ],
     "es": [
       {
-        "type": "security",
-        "title": "Contraseña para la clave del widget",
-        "desc": "Crear o regenerar la clave API del widget de la pantalla de inicio pide tu contraseña y, si la autenticación de dos factores está activada, tu segundo factor. Cambiar la contraseña anula la clave anterior."
+        "type": "new",
+        "title": "Carga de vehículos eléctricos e híbridos enchufables",
+        "desc": "Registra sesiones de carga en casa y públicas con energía, tarifa y cargos. La carga aparece en gastos, cronología, informes y exportaciones, con la eficiencia energética del vehículo."
       },
       {
-        "type": "security",
-        "title": "Contraseña para activar la autenticación de dos factores",
-        "desc": "Activar la autenticación de dos factores pide tu contraseña además del código de tu aplicación de autenticación."
+        "type": "new",
+        "title": "Los recibos rellenan el formulario",
+        "desc": "Un recibo escaneado o compartido sugiere el importe, la fecha y otros datos para combustible, servicio, reparación, aparcamiento, impuestos, seguros y consumibles. Los revisas y corriges antes de guardar."
       },
       {
-        "type": "security",
-        "title": "Desactivar una cuenta pone fin a su acceso",
-        "desc": "Desactivar una cuenta, o cambiar su rol de administrador, cierra su sesión en todas partes y anula sus enlaces de calendario y su clave del widget. Reactivarla no los recupera."
+        "type": "new",
+        "title": "Tu propio panel",
+        "desc": "Elige qué paneles mostrar y en qué orden, fija un vehículo favorito y acciones rápidas, y consulta una previsión de costes recurrentes."
       },
       {
-        "type": "security",
-        "title": "Importaciones y conexiones más seguras",
-        "desc": "Las copias de seguridad y los archivos de LubeLogger se comprueban contra límites de tamaño antes de leerlos, las respuestas de tu servidor WebDAV tienen límites de tamaño y de tiempo, y a un servidor CalDAV solo se accede en la dirección comprobada."
+        "type": "new",
+        "title": "Planes de mantenimiento e inspecciones",
+        "desc": "Parte de un plan de mantenimiento para tu tipo de motor, previsualiza los recordatorios que crea, registra resultados de inspección y convierte un punto fallido en una tarea con presupuesto o visita al taller."
       },
       {
-        "type": "security",
-        "title": "Nombres de vehículos en los informes PDF",
-        "desc": "El nombre, la marca, el modelo y la matrícula de cada vehículo aparecen en tu informe PDF tal como los escribiste."
+        "type": "new",
+        "title": "Pantallas más rápidas",
+        "desc": "El panel, las páginas de vehículos, las listas de comprobación y la búsqueda cargan menos datos y muestran antes lo que puedes usar. Las fotos llegan en el tamaño que necesita cada pantalla."
+      },
+      {
+        "type": "new",
+        "title": "Recordatorios y tareas en la cronología y el calendario",
+        "desc": "La cronología del vehículo muestra recordatorios y tareas junto a tus gastos, y el calendario también muestra sesiones de carga y compras de consumibles. Un enlace desde la búsqueda o el calendario abre el registro exacto."
+      },
+      {
+        "type": "new",
+        "title": "Páginas de historial de la flota",
+        "desc": "El combustible, los servicios y las reparaciones de todos los vehículos están disponibles desde la página Vehículos, página a página, con importes y monedas correctos."
+      },
+      {
+        "type": "new",
+        "title": "Pausar todas las alertas",
+        "desc": "Un interruptor en Ajustes pausa todas las alertas sin cambiar tus opciones de correo y notificaciones."
       },
       {
         "type": "fix",
-        "title": "Un solo coste por milla",
-        "desc": "Salud del Vehículo muestra el mismo coste por milla o kilómetro que Gráficos, en la unidad de tu vehículo: todos los gastos sobre la distancia recorrida."
+        "title": "Los documentos siguen con su recordatorio o tarea",
+        "desc": "Un documento adjunto a un recordatorio o tarea queda vinculado a ese registro, no a un gasto que casualmente tiene el mismo número."
       },
       {
         "type": "fix",
-        "title": "Las copias antiguas se restauran",
-        "desc": "Una copia de seguridad con repostajes guardados sin tipo de combustible, como hacían las versiones anteriores a la 1.8.0, ahora se restaura en lugar de rechazarse."
+        "title": "Copias de seguridad fiables",
+        "desc": "La retención de copias sigue tus ajustes, una programación mensual o semanal se ejecuta en su día y una copia sin destino remoto ya no se marca como fallida."
+      },
+      {
+        "type": "fix",
+        "title": "Importación de LubeLogger más clara",
+        "desc": "Los impuestos periódicos conservan solo las programaciones que GearCargo tiene, se conservan todos los documentos de seguro, un archivo sin vehículo se rechaza y la vista previa indica cuántos recordatorios periódicos pasan a ser únicos."
+      },
+      {
+        "type": "fix",
+        "title": "Pantallas de inicio de sesión y recuperación",
+        "desc": "Cerrar la pantalla de códigos de respaldo ya no oculta que el inicio de sesión en dos pasos está activado, Olvidé mi contraseña avisa cuando la solicitud no se pudo confirmar y los ajustes de llaves de acceso ya no confunden una conexión perdida con una llave inexistente."
+      },
+      {
+        "type": "fix",
+        "title": "Unidades y monedas correctas",
+        "desc": "La autonomía por depósito es correcta para vehículos en millas, la cronología muestra el odómetro y los precios de estaciones solo se comparan dentro de una misma moneda."
       }
     ]
   }
