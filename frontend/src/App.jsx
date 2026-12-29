@@ -47,12 +47,15 @@ const AddVehicleParking = lazy(() => import('./pages/vehicles/AddVehicleParking'
 const AddVehicleReminder = lazy(() => import('./pages/vehicles/AddVehicleReminder'))
 const AddVehicleTodo = lazy(() => import('./pages/vehicles/AddVehicleTodo'))
 const AddVehicleInsurance = lazy(() => import('./pages/vehicles/AddVehicleInsurance'))
+const ElectricReview = lazy(() => import('./pages/vehicles/ElectricReview'))
+const EditCharge = lazy(() => import('./pages/vehicles/EditCharge'))
 const VehicleExpenses = lazy(() => import('./pages/vehicles/VehicleExpenses'))
 const VehicleTimeline = lazy(() => import('./pages/vehicles/VehicleTimeline'))
 const VehicleCharts = lazy(() => import('./pages/vehicles/VehicleCharts'))
 const VehicleAlerts = lazy(() => import('./pages/vehicles/VehicleAlerts'))
 const VehicleHealth = lazy(() => import('./pages/vehicles/VehicleHealth'))
 const VehicleDocuments = lazy(() => import('./pages/vehicles/VehicleDocuments'))
+const ReceiptReview = lazy(() => import('./pages/vehicles/ReceiptReview'))
 const Reconciliation = lazy(() => import('./pages/Reconciliation'))
 const VehicleAppointments = lazy(() => import('./pages/vehicles/VehicleAppointments'))
 const VehicleTires = lazy(() => import('./pages/vehicles/VehicleTires'))
@@ -209,6 +212,8 @@ function App() {
           <Route path="vehicles/add" element={<AddVehicle />} />
           <Route path="vehicles/:id" element={<VehicleDetail />} />
           <Route path="vehicles/:id/edit" element={<EditVehicle />} />
+          <Route path="vehicles/:id/fuel/review" element={<ElectricReview />} />
+          <Route path="vehicles/:id/charging/:entryId/edit" element={<EditCharge />} />
           <Route path="vehicles/:id/fuel/add" element={<AddVehicleFuel />} />
           <Route path="vehicles/:id/service/add" element={<AddVehicleService />} />
           <Route path="vehicles/:id/repair/add" element={<AddVehicleRepair />} />
@@ -227,6 +232,7 @@ function App() {
           <Route path="vehicles/:id/alerts" element={<VehicleAlerts />} />
           <Route path="vehicles/:id/health" element={<VehicleHealth />} />
           <Route path="vehicles/:id/search" element={<VehicleDocuments />} />
+          <Route path="vehicles/:id/receipts/:attachmentId/review" element={<ReceiptReview />} />
           
           {/* Calendar */}
           <Route path="calendar" element={<Calendar />} />

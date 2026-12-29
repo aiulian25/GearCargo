@@ -1,11 +1,12 @@
 """
 GearCargo - Global Search Route
 
-GET /api/search?q=<query>
+GET /api/search?q=<query>[&scope=quick|full]
 ILIKE search across vehicles, entries (all types, including service garage name,
 parking location, fuel station, consumable brand, tax reference number, and
 repair diagnosis/symptoms), reminders, insurance policies, todos, and attachment
 OCR text. All results are strictly scoped to the authenticated user's data only.
+Quick searches skip the entire attachment group. The default is full search.
 
 Security notes:
   - Input sanitised: control characters stripped, length capped at 100 chars.
@@ -47,6 +48,13 @@ def global_search(current_user):
     """Full-text ILIKE search across the current user's data."""
     raw_q = request.args.get('q', '')
     q = _sanitize_q(raw_q)
+    scope = request.args.get('scope', 'full')
+    if scope not in ('quick', 'full'):
+        return jsonify({'error': 'Search scope must be quick or full.'}), 400
+
+    # Preserve the original full response. A quick client can also recognise
+    # older servers that ignore the scope parameter and always search documents.
+    metadata = {'scope': 'quick'} if scope == 'quick' else {}
 
     if len(q) > _MAX_Q_LEN:
         return jsonify({'error': 'Search query too long (max 100 characters)'}), 400
@@ -55,6 +63,7 @@ def global_search(current_user):
     if len(q) < _MIN_Q_LEN:
         return jsonify({
             'query': q,
+            **metadata,
             'results': {
                 'vehicles': [], 'entries': [], 'attachments': [],
                 'reminders': [], 'insurance': [], 'todos': [],
@@ -174,14 +183,16 @@ def global_search(current_user):
     ).order_by(Todo.due_date.desc().nullslast()).limit(_MAX_PER_GROUP).all()
 
     # ── Attachments (OCR text + filename + description) ──────────────────────
-    attachments = Attachment.query.filter(
-        Attachment.user_id == uid,
-        db.or_(
-            Attachment.ocr_text.ilike(pattern),
-            Attachment.original_filename.ilike(pattern),
-            Attachment.description.ilike(pattern),
-        )
-    ).order_by(Attachment.created_at.desc()).limit(_MAX_PER_GROUP).all()
+    attachments = []
+    if scope == 'full':
+        attachments = Attachment.query.filter(
+            Attachment.user_id == uid,
+            db.or_(
+                Attachment.ocr_text.ilike(pattern),
+                Attachment.original_filename.ilike(pattern),
+                Attachment.description.ilike(pattern),
+            )
+        ).order_by(Attachment.created_at.desc()).limit(_MAX_PER_GROUP).all()
 
     # Build vehicle_map for entry / attachment / reminder / insurance labels
     all_vehicle_ids = (
@@ -288,6 +299,7 @@ def global_search(current_user):
 
     return jsonify({
         'query': q,
+        **metadata,
         'results': results,
         'total': (len(vehicles) + len(entries) + len(reminders)
                   + len(policies) + len(todos) + len(attachments)),

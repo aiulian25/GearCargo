@@ -21,7 +21,6 @@ vi.mock('../contexts/LanguageContext', () => {
 vi.mock('../hooks/useDateFormat', () => ({
   useDateFormat: () => ({ formatDate: String, formatDateTime: String }),
 }))
-vi.mock('jspdf', () => ({ jsPDF: vi.fn() }))
 
 const en = translations.en
 const SETUP_ENDPOINT = '/auth/2fa/setup'

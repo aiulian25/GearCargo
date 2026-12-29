@@ -1,14 +1,14 @@
-import { localDate, addCalendarYears } from '../../utils/dateFormat'
+import { localDate, addCalendarYears, parseCalendarDate } from '../../utils/dateFormat'
 import useExpenseNavigation from '../../hooks/useExpenseNavigation'
-import toast from 'react-hot-toast'
+import useInvoiceReview from '../../hooks/useInvoiceReview'
+import { InvoiceSource, InvoiceConfirmation } from '../../components/vehicles/InvoiceReview'
 import { saveExpenseWithReceipt } from '../../utils/receiptExpense'
-import { useMutationIntent } from '../../hooks/useMutationIntent'
-import { useState, useEffect } from 'react'
-import { useParams, useSearchParams } from 'react-router-dom'
+import VehicleRecordForm from '../../components/vehicles/VehicleRecordForm'
+import { useState } from 'react'
 import { isOfflineWriteError, announceOfflineSaved } from '../../utils/offlineWrite'
 import { useForm } from 'react-hook-form'
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges'
-import { insuranceApi, vehicleApi } from '../../services/api'
+import { insuranceApi } from '../../services/api'
 import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import ReceiptUpload from '../../components/ReceiptUpload'
 
@@ -48,109 +48,90 @@ const PREMIUM_BREAKDOWN_KEYS = {
 }
 
 export default function AddVehicleInsurance() {
-  const mutation = useMutationIntent()
-  const { id: vehicleId } = useParams()
-  const [searchParams] = useSearchParams()
-  const editId = searchParams.get('edit')
+  return <VehicleRecordForm acceptReceipt="insurance" form={InsuranceForm} getRecord={insuranceApi.get} />
+}
+
+function validCoverageDate(value) {
+  // Match the server's UTC calendar bounds before storing a durable draft.
+  const latest = addCalendarYears(new Date().toISOString().slice(0, 10), 50)
+  return parseCalendarDate(value) && value >= '1900-01-01' && value <= latest
+}
+
+function InsuranceForm({ vehicleId, editId, vehicle, entry: policy, mutation, prefill, owner }) {
   const isEditMode = !!editId
   const navigate = useExpenseNavigation(vehicleId)
   const { t } = useTranslation()
   const { symbolFor, formatCurrency } = useCurrency()
 
-  const [vehicle, setVehicle] = useState(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState('')
-  const [isLoading, setIsLoading] = useState(true)
   const [receiptFile, setReceiptFile] = useState(null)
+  const receipt = prefill?.receipt
+  const review = useInvoiceReview(receipt, owner, navigate)
   
   // Calculate default dates
   const today = localDate()
   const oneYearLater = addCalendarYears(today, 1)
   
-  const { register, handleSubmit, formState: { errors, isDirty }, reset, watch } = useForm({
+  const { register, handleSubmit, formState: { errors, isDirty }, watch } = useForm({
     defaultValues: {
-      provider: '',
-      policy_number: '',
-      policy_type: 'comprehensive',
-      premium: '',
-      payment_frequency: 'annual',
-      start_date: today,
-      end_date: oneYearLater,
-      coverage_amount: '',
-      deductible: '',
-      agent_name: '',
-      agent_phone: '',
-      agent_email: '',
-      claims_phone: '',
-      auto_renew: false,
-      notes: '',
+      provider: policy?.provider || (receipt && prefill.provider) || '',
+      policy_number: policy?.policy_number || '',
+      policy_type: policy?.policy_type || (receipt ? '' : 'comprehensive'),
+      premium: policy?.premium ?? (receipt ? prefill.premium : ''),
+      payment_frequency: policy?.payment_frequency || (receipt ? '' : 'annual'),
+      start_date: policy?.start_date?.split('T')[0] || (receipt ? '' : today),
+      end_date: policy?.end_date?.split('T')[0] || (receipt ? '' : oneYearLater),
+      coverage_amount: policy?.coverage_amount ?? '',
+      deductible: policy?.deductible ?? '',
+      agent_name: policy?.agent_name || '',
+      agent_phone: policy?.agent_phone || '',
+      agent_email: policy?.agent_email || '',
+      claims_phone: policy?.claims_phone || '',
+      auto_renew: policy?.auto_renew || false,
+      notes: policy?.notes || '',
     }
   })
-  const entryCurrencySymbol = symbolFor(watch('currency'))
+  const currency = receipt ? prefill.currency : policy?.currency
+  const entryCurrencySymbol = symbolFor(currency)
+  const formatPremium = amount => formatCurrency(amount, currency ? { currency } : undefined)
+  const fieldError = name => receipt && errors[name] && (
+    <p role="alert" className="text-xs text-red-500 mt-1">{errors[name].message}</p>
+  )
+  function validateProvider(value) {
+    const provider = value.trim()
+    if (!provider) return t('addInsurance.providerRequired')
+    return provider.length <= 255 || t('validation.maxLength', { max: 255 })
+  }
+  const optionalAmount = limit => receipt ? {
+    validate: value => value === '' || (/^\d{0,10}(?:\.\d{1,2})?$/.test(value) && +value < limit)
+      || t('addInsurance.invalidAmount'),
+  } : undefined
   
   const paymentFrequency = watch('payment_frequency')
   const premiumBreakdownKey = PREMIUM_BREAKDOWN_KEYS[paymentFrequency]
 
-  useEffect(() => {
-    const fetchData = async () => {
-      try {
-        const response = await vehicleApi.getById(vehicleId)
-        setVehicle(response.data)
-        
-        // If edit mode, fetch the policy
-        if (isEditMode) {
-          const policyRes = await insuranceApi.get(editId)
-          const policy = policyRes.data
-          mutation.capture(policy)
-          
-          reset({
-            provider: policy.provider || '',
-            policy_number: policy.policy_number || '',
-            policy_type: policy.policy_type || 'comprehensive',
-            premium: policy.premium || '',
-            payment_frequency: policy.payment_frequency || 'annual',
-            start_date: policy.start_date ? policy.start_date.split('T')[0] : today,
-            end_date: policy.end_date ? policy.end_date.split('T')[0] : oneYearLater,
-            coverage_amount: policy.coverage_amount || '',
-            deductible: policy.deductible || '',
-            agent_name: policy.agent_name || '',
-            agent_phone: policy.agent_phone || '',
-            agent_email: policy.agent_email || '',
-            claims_phone: policy.claims_phone || '',
-            auto_renew: policy.auto_renew || false,
-            notes: policy.notes || '',
-          })
-        }
-      } catch (error) {
-        console.error('Failed to fetch data:', error)
-        navigate('/vehicles')
-      } finally {
-        setIsLoading(false)
-      }
-    }
-    
-    fetchData()
-  }, [vehicleId, editId, isEditMode, navigate, reset, today, oneYearLater, mutation])
-  
-  const markSaved = useUnsavedChanges(isDirty || receiptFile)
+  const markSaved = useUnsavedChanges(isDirty || receiptFile || receipt)
 
   const onSubmit = async (data) => {
+    if (!review.beginSave()) return
     setIsSubmitting(true)
     setError('')
     
     try {
       const payload = {
         ...data,
+        ...review.link,
+        ...(receipt && { provider: data.provider.trim(), currency }),
         vehicle_id: parseInt(vehicleId),
         premium: parseFloat(data.premium),
         coverage_amount: data.coverage_amount ? parseFloat(data.coverage_amount) : null,
         deductible: data.deductible ? parseFloat(data.deductible) : null,
       }
       
-      if (receiptFile) {
-        const result = await saveExpenseWithReceipt({ resource: 'insurance', editId,
-          payload, config: mutation.options(), file: receiptFile, attachmentId: null })
-        if (result.receiptPending) toast(t('pwa.sync.receipts.savedPending'), { duration: 8000 })
+      if (receiptFile || receipt) {
+        await saveExpenseWithReceipt({ resource: 'insurance', editId,
+          payload, config: mutation.options(), file: receiptFile, attachmentId: receipt?.attachmentId ?? null })
       } else if (isEditMode) {
         await insuranceApi.update(editId, payload, mutation.options())
       } else {
@@ -169,7 +150,9 @@ export default function AddVehicleInsurance() {
       // Prefer the server's message_key so the reason (bad date, bad premium,
       // bad currency code) is shown in the user's own language.
       const data = err.response?.data
-      setError((data?.message_key && t(data.message_key))
+      review.unlock()
+      setError((err.message === 'RECEIPT_ALREADY_QUEUED' && t('receiptReview.pending'))
+        || (data?.message_key && t(data.message_key))
         || data?.error
         || err.message
         || t('addInsurance.error')
@@ -197,10 +180,10 @@ export default function AddVehicleInsurance() {
     { value: 'one_time', label: t('addInsurance.oneTime') || 'One-Time Payment' },
   ]
   
-  // Calculate total annual cost for display
+  // Only the original premium per payment is stored.
   const getAnnualCost = () => {
     const premium = watch('premium')
-    if (!premium) return null
+    if (!premium || (receipt && (!paymentFrequency || paymentFrequency === 'one_time'))) return null
     const amount = parseFloat(premium)
     switch (paymentFrequency) {
       case 'monthly': return amount * 12
@@ -211,22 +194,15 @@ export default function AddVehicleInsurance() {
       default: return amount
     }
   }
-  
-  if (isLoading) {
-    return (
-      <div className="p-4">
-        <div className="skeleton h-12 rounded-xl mb-4" />
-        <div className="skeleton h-40 rounded-xl mb-4" />
-        <div className="skeleton h-40 rounded-xl" />
-      </div>
-    )
-  }
-  
+
+  const annualCost = getAnnualCost()
+  // Give long translated choices room on phones.
+  const choiceRow = receipt ? 'grid sm:grid-cols-2 gap-3' : 'grid grid-cols-2 gap-3'
   return (
     <div className="pb-4">
       {/* Header */}
       <div className="bg-(--color-bg-card) border-b border-(--color-border) px-4 py-3 flex items-center gap-3">
-        <button aria-label={t('common.close')} onClick={() => navigate(-1)} className="btn-icon">
+        <button aria-label={t('common.close')} onClick={review.close} disabled={!!receipt && isSubmitting} className="btn-icon">
           {Icons.close}
         </button>
         <div className="flex-1">
@@ -235,18 +211,18 @@ export default function AddVehicleInsurance() {
           </h1>
           <p className="text-xs text-(--color-text-secondary)">{vehicle?.name}</p>
         </div>
-        <button 
+        {!receipt && <button
           onClick={handleSubmit(onSubmit)}
           disabled={isSubmitting}
           className="btn btn-primary btn-sm"
         >
           {isSubmitting ? Icons.spinner : (t('common.save') || 'Save')}
-        </button>
+        </button>}
       </div>
       
-      <form onSubmit={handleSubmit(onSubmit)} className="p-4 space-y-4">
-        {error && (
-          <div className="bg-red-500/10 border border-red-500/20 text-red-500 px-4 py-3 rounded-xl text-sm">
+      <form onSubmit={handleSubmit(onSubmit)} onChange={review.onChange} className="p-4 space-y-4">
+        {error && !receipt && (
+          <div role="alert" className="bg-red-500/10 border border-red-500/20 text-red-500 px-4 py-3 rounded-xl text-sm">
             {error}
           </div>
         )}
@@ -264,6 +240,8 @@ export default function AddVehicleInsurance() {
           </div>
         </div>
         
+        {receipt && <InvoiceSource prefill={prefill} />}
+        <fieldset className="min-w-0 space-y-4" disabled={!!receipt && isSubmitting}>
         {/* Provider & Policy Details */}
         <div className="card space-y-4">
           <h3 className="text-sm font-medium text-(--color-text-secondary)">
@@ -277,22 +255,27 @@ export default function AddVehicleInsurance() {
             <input
               id="provider"
               type="text"
-              {...register('provider', { required: t('addInsurance.providerRequired') || 'Provider is required' })}
+              maxLength={receipt ? 255 : undefined}
+              {...register('provider', {
+                required: t('addInsurance.providerRequired') || 'Provider is required',
+                validate: receipt ? validateProvider : undefined,
+              })}
               className="input"
               placeholder={t('addInsurance.providerPlaceholder') || 'e.g., Allianz, GEICO, State Farm'}
             />
             {errors.provider && (
-              <p className="text-xs text-red-500 mt-1">{errors.provider.message}</p>
+              <p role="alert" className="text-xs text-red-500 mt-1">{errors.provider.message}</p>
             )}
           </div>
           
-          <div className="grid grid-cols-2 gap-3">
+          <div className={choiceRow}>
             <div>
               <label htmlFor="policy_number" className="block text-xs text-(--color-text-muted) mb-1">
                 {t('addInsurance.policyNumber') || 'Policy Number'}
               </label>
               <input
                 id="policy_number"
+                maxLength={receipt ? 100 : undefined}
                 type="text"
                 {...register('policy_number')}
                 className="input"
@@ -306,13 +289,15 @@ export default function AddVehicleInsurance() {
               </label>
               <select 
                 id="policy_type"
-                {...register('policy_type', { required: true })}
+                {...register('policy_type', { required: receipt ? t('receiptReview.policyTypeRequired') : true })}
                 className="input"
               >
+                {receipt && <option value="">{t('receiptReview.choosePolicyType')}</option>}
                 {policyTypes.map(type => (
                   <option key={type.value} value={type.value}>{type.label}</option>
                 ))}
               </select>
+              {fieldError('policy_type')}
             </div>
           </div>
         </div>
@@ -323,16 +308,17 @@ export default function AddVehicleInsurance() {
             {t('addInsurance.costDetails') || 'Cost & Payment'}
           </h3>
           
-          <div className="grid grid-cols-2 gap-3">
+          <div className={choiceRow}>
             <div>
               <label htmlFor="premium" className="block text-xs text-(--color-text-muted) mb-1">
-                {t('addInsurance.premium') || 'Premium'} ({entryCurrencySymbol}) *
+                {receipt ? t('receiptReview.insurancePremium') : (t('addInsurance.premium') || 'Premium')} ({entryCurrencySymbol}) *
               </label>
               <input
                 id="premium"
                 type="number" inputMode="decimal"
                 step="0.01"
-                {...register('premium', { 
+                {...register('premium', {
+                  ...review.rules.total_cost,
                   required: t('addInsurance.premiumRequired') || 'Premium is required',
                   min: { value: 0.01, message: t('addInsurance.invalidAmount') || 'Invalid amount' }
                 })}
@@ -340,32 +326,34 @@ export default function AddVehicleInsurance() {
                 placeholder="0.00"
               />
               {errors.premium && (
-                <p className="text-xs text-red-500 mt-1">{errors.premium.message}</p>
+                <p role="alert" className="text-xs text-red-500 mt-1">{errors.premium.message}</p>
               )}
             </div>
             
             <div>
               <label htmlFor="payment_frequency" className="block text-xs text-(--color-text-muted) mb-1">
-                {t('addInsurance.paymentFrequency') || 'Payment Frequency'}
+                {t('addInsurance.paymentFrequency') || 'Payment Frequency'}{receipt && ' *'}
               </label>
               <select
                 id="payment_frequency"
-                {...register('payment_frequency')}
+                {...register('payment_frequency', receipt ? { required: t('receiptReview.frequencyRequired') } : undefined)}
                 className="input"
               >
+                {receipt && <option value="">{t('receiptReview.chooseFrequency')}</option>}
                 {paymentFrequencies.map(freq => (
                   <option key={freq.value} value={freq.value}>{freq.label}</option>
                 ))}
               </select>
+              {fieldError('payment_frequency')}
             </div>
           </div>
           
           {/* Annual cost summary */}
-          {getAnnualCost() && (
+          {annualCost > 0 && (
             <div className="bg-emerald-500/5 border border-emerald-500/20 rounded-xl p-3">
               <p className="text-xs text-emerald-600 dark:text-emerald-400">
-                <strong>{t('addInsurance.annualCost') || 'Annual Cost'}:</strong> {formatCurrency(getAnnualCost())}
-                {premiumBreakdownKey && ` (${t(premiumBreakdownKey, { amount: formatCurrency(watch('premium')) })})`}
+                <strong>{t('addInsurance.annualCost') || 'Annual Cost'}:</strong> {formatPremium(annualCost)}
+                {premiumBreakdownKey && ` (${t(premiumBreakdownKey, { amount: formatPremium(watch('premium')) })})`}
               </p>
             </div>
           )}
@@ -379,10 +367,11 @@ export default function AddVehicleInsurance() {
                 id="coverage_amount"
                 type="number" inputMode="decimal"
                 step="0.01"
-                {...register('coverage_amount')}
+                {...register('coverage_amount', optionalAmount(1e10))}
                 className="input"
                 placeholder={t('addInsurance.optional') || 'Optional'}
               />
+              {fieldError('coverage_amount')}
             </div>
             
             <div>
@@ -393,10 +382,11 @@ export default function AddVehicleInsurance() {
                 id="deductible"
                 type="number" inputMode="decimal"
                 step="0.01"
-                {...register('deductible')}
+                {...register('deductible', optionalAmount(1e8))}
                 className="input"
                 placeholder={t('addInsurance.optional') || 'Optional'}
               />
+              {fieldError('deductible')}
             </div>
           </div>
         </div>
@@ -423,9 +413,13 @@ export default function AddVehicleInsurance() {
               <input
                 id="start_date"
                 type="date"
-                {...register('start_date', { required: true })}
+                {...register('start_date', {
+                  required: receipt ? t('receiptReview.coverageDateRequired') : true,
+                  validate: receipt ? value => validCoverageDate(value) || t('receiptReview.invalidCoverage') : undefined,
+                })}
                 className="input"
               />
+              {fieldError('start_date')}
             </div>
             
             <div>
@@ -435,9 +429,14 @@ export default function AddVehicleInsurance() {
               <input
                 id="end_date"
                 type="date"
-                {...register('end_date', { required: true })}
+                {...register('end_date', {
+                  required: receipt ? t('receiptReview.coverageDateRequired') : true,
+                  validate: receipt ? (value, data) => (validCoverageDate(value) && value >= data.start_date)
+                    || t('receiptReview.invalidCoverage') : undefined,
+                })}
                 className="input"
               />
+              {fieldError('end_date')}
             </div>
           </div>
           
@@ -450,12 +449,13 @@ export default function AddVehicleInsurance() {
             </div>
             <label className="relative inline-flex items-center cursor-pointer">
               <input
+                id="auto_renew"
                 aria-label={t('addInsurance.autoRenew')}
                 type="checkbox"
                 {...register('auto_renew')}
                 className="sr-only peer"
               />
-              <div className="w-11 h-6 bg-gray-200 dark:bg-gray-700 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:rtl:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:inset-s-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-500"></div>
+              <div className="w-11 h-6 bg-gray-200 dark:bg-gray-700 peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 rounded-full peer peer-checked:after:translate-x-full peer-checked:rtl:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:inset-s-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-500"></div>
             </label>
           </div>
         </div>
@@ -481,6 +481,7 @@ export default function AddVehicleInsurance() {
               </label>
               <input
                 id="agent_name"
+                maxLength={receipt ? 255 : undefined}
                 type="text"
                 {...register('agent_name')}
                 className="input"
@@ -494,6 +495,7 @@ export default function AddVehicleInsurance() {
               </label>
               <input
                 id="agent_phone"
+                maxLength={receipt ? 50 : undefined}
                 type="tel"
                 {...register('agent_phone')}
                 className="input"
@@ -509,6 +511,7 @@ export default function AddVehicleInsurance() {
               </label>
               <input
                 id="agent_email"
+                maxLength={receipt ? 255 : undefined}
                 type="email"
                 {...register('agent_email')}
                 className="input"
@@ -522,6 +525,7 @@ export default function AddVehicleInsurance() {
               </label>
               <input
                 id="claims_phone"
+                maxLength={receipt ? 50 : undefined}
                 type="tel"
                 {...register('claims_phone')}
                 className="input"
@@ -547,8 +551,12 @@ export default function AddVehicleInsurance() {
           </div>
         </div>
         
+        {receipt && <InvoiceConfirmation kind={receipt.kind} review={review} error={error}
+          busy={isSubmitting} spinner={Icons.spinner} />}
+        </fieldset>
+
         {/* Document Upload */}
-        <div className="card">
+        {!receipt && <div className="card">
           <ReceiptUpload
             durableDraft
             selectedFile={receiptFile}
@@ -557,7 +565,7 @@ export default function AddVehicleInsurance() {
             label={t('addInsurance.document') || 'Policy Document'}
             disabled={isSubmitting}
           />
-        </div>
+        </div>}
       </form>
     </div>
   )

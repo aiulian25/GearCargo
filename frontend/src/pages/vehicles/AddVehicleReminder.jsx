@@ -1,12 +1,12 @@
 import ReminderDeliveryFields from '../../components/ReminderDeliveryFields'
 import useExpenseNavigation from '../../hooks/useExpenseNavigation'
-import { useMutationIntent } from '../../hooks/useMutationIntent'
-import { useState, useEffect, useRef } from 'react'
-import { useParams, useSearchParams } from 'react-router-dom'
+import VehicleRecordForm from '../../components/vehicles/VehicleRecordForm'
+import { useState, useRef } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { isOfflineWriteError, announceOfflineSaved } from '../../utils/offlineWrite'
 import { useForm } from 'react-hook-form'
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges'
-import { reminderApi, vehicleApi, attachmentApi } from '../../services/api'
+import { reminderApi, attachmentApi } from '../../services/api'
 import { useTranslation } from '../../contexts/LanguageContext'
 import { normalizeDistanceUnit } from '../../utils/fuelEconomy'
 import ReceiptUpload from '../../components/ReceiptUpload'
@@ -31,84 +31,41 @@ const Icons = {
 }
 
 export default function AddVehicleReminder() {
-  const mutation = useMutationIntent()
+  return <VehicleRecordForm form={ReminderForm} getRecord={reminderApi.get} />
+}
+
+function ReminderForm({ vehicleId, editId, vehicle, entry, mutation }) {
   const savedEntry = useRef(null)
-  const { id: vehicleId } = useParams()
   const [searchParams] = useSearchParams()
-  const editId = searchParams.get('edit')
   const isEditMode = !!editId
   const navigate = useExpenseNavigation(vehicleId)
   const { t } = useTranslation()
   
-  const [vehicle, setVehicle] = useState(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState('')
-  const [isLoading, setIsLoading] = useState(true)
   const [receiptFile, setReceiptFile] = useState(null)
-  const [existingAttachments, setExistingAttachments] = useState([])
   
-  const { register, handleSubmit, watch, formState: { errors, isDirty }, reset, setValue } = useForm({
+  const rotation = !isEditMode && searchParams.get('type') === 'tire_rotation'
+  const threshold = searchParams.get('due_mileage')
+  const { register, handleSubmit, watch, formState: { errors, isDirty }, setValue } = useForm({
     defaultValues: {
-      title: '',
-      reminder_type: '',
-      due_date: '',
-      due_mileage: '',
-      repeat_interval: '',
-      repeat_mileage: '',
-      notify_days_before: 7,
-      notify_push: true,
-      notify_email: true,
-      notes: '',
+      title: entry?.title ?? (rotation ? t('reminderTypes.tireRotation') : ''),
+      reminder_type: entry?.reminder_type ?? (rotation ? 'tire_rotation' : ''),
+      due_date: entry?.due_date?.split('T')[0] || '',
+      due_mileage: entry?.due_mileage ?? (rotation && /^\d+$/.test(threshold) ? threshold : ''),
+      repeat_interval: entry?.repeat_interval || '',
+      repeat_mileage: entry?.repeat_mileage ?? '',
+      notify_days_before: entry?.notify_days_before ?? 7,
+      notify_push: entry?.notify_push ?? true,
+      notify_email: entry?.notify_email ?? true,
+      calendar_sync: entry?.calendar_sync ?? false,
+      notes: entry?.notes || entry?.description || '',
     }
   })
   
   const reminderType = watch('reminder_type')
-  const presetType = searchParams.get('type')
-  const presetMileage = searchParams.get('due_mileage')
-  const rotationTitle = t('reminderTypes.tireRotation')
-  
-  useEffect(() => {
-    const fetchData = async () => {
-      try {
-        const response = await vehicleApi.getById(vehicleId)
-        setVehicle(response.data)
-        
-        // If edit mode, fetch the entry
-        if (isEditMode) {
-          const entryRes = await reminderApi.get(editId)
-          const entry = entryRes.data
-          mutation.capture(entry)
-          
-          reset({
-            title: entry.title || '',
-            reminder_type: entry.reminder_type || '',
-            due_date: entry.due_date ? entry.due_date.split('T')[0] : '',
-            due_mileage: entry.due_mileage ?? '',
-            repeat_interval: entry.repeat_interval || '',
-            repeat_mileage: entry.repeat_mileage ?? '',
-            notify_days_before: entry.notify_days_before ?? 7,
-            notify_push: entry.notify_push ?? true,
-            notify_email: entry.notify_email ?? true,
-            notes: entry.notes || entry.description || '',
-          })
-          
-        } else if (presetType === 'tire_rotation') {
-          setValue('reminder_type', 'tire_rotation')
-          setValue('title', rotationTitle)
-          const threshold = presetMileage
-          if (threshold && /^\d+$/.test(threshold)) setValue('due_mileage', threshold)
-        }
-      } catch (error) {
-        console.error('Failed to fetch data:', error)
-        navigate('/vehicles')
-      } finally {
-        setIsLoading(false)
-      }
-    }
-    
-    fetchData()
-  }, [vehicleId, editId, isEditMode, navigate, reset, mutation, presetType, presetMileage, rotationTitle, setValue])
-  
+  const customTitle = reminderType === 'custom' || reminderType === 'maintenance'
+
   const markSaved = useUnsavedChanges(isDirty || receiptFile)
 
   const onSubmit = async (data) => {
@@ -117,7 +74,7 @@ export default function AddVehicleReminder() {
     
     // Generate title from reminder type if not custom
     let title = data.title
-    if (!title || data.reminder_type !== 'custom') {
+    if (!title || !customTitle) {
       const typeLabels = {
         'oil_change': t('reminderTypes.oilChange') || 'Oil Change',
         'tire_rotation': t('reminderTypes.tireRotation') || 'Tire Rotation',
@@ -137,6 +94,7 @@ export default function AddVehicleReminder() {
         ...data,
         title,
         vehicle_id: parseInt(vehicleId),
+        ...(entry?.maintenance_component && !data.due_date ? { due_date: null } : {}),
         due_mileage: data.due_mileage === '' || data.due_mileage == null ? null : Number(data.due_mileage),
         repeat_mileage: data.repeat_mileage ? parseInt(data.repeat_mileage) : null,
       }
@@ -156,11 +114,11 @@ export default function AddVehicleReminder() {
       }
 
       // Upload document if selected (only for new entries or if new file selected)
-      const entryId = targetId || savedEntry.current?.id
-      if (receiptFile && entryId) {
+      const taskId = targetId || savedEntry.current?.id
+      if (receiptFile && taskId) {
         await attachmentApi.upload(receiptFile, {
           vehicleId: parseInt(vehicleId),
-          entryId: entryId,
+          reminderId: taskId,
           category: 'document',
         })
       }
@@ -191,6 +149,9 @@ export default function AddVehicleReminder() {
   }
   
   const reminderTypes = [
+    ...(entry?.reminder_type === 'maintenance' ? [{ value: 'maintenance', label: t('vehicleHealth.maintenance') }] : []),
+    // Chosen in the main Add Reminder form; offered here only for a reminder that already has it.
+    ...(entry?.reminder_type === 'inspection' ? [{ value: 'inspection', label: t('reminders.inspection') }] : []),
     { value: 'oil_change', label: t('reminderTypes.oilChange') || 'Oil Change' },
     { value: 'tire_rotation', label: t('reminderTypes.tireRotation') || 'Tire Rotation' },
     { value: 'brake_inspection', label: t('reminderTypes.brakeInspection') || 'Brake Inspection' },
@@ -215,16 +176,6 @@ export default function AddVehicleReminder() {
 
   const distUnit = normalizeDistanceUnit(vehicle?.distance_unit) === 'miles' ? 'mi' : 'km'
 
-  if (isLoading) {
-    return (
-      <div className="p-4">
-        <div className="skeleton h-12 rounded-xl mb-4" />
-        <div className="skeleton h-40 rounded-xl mb-4" />
-        <div className="skeleton h-40 rounded-xl" />
-      </div>
-    )
-  }
-  
   return (
     <div className="pb-4">
       {/* Header */}
@@ -288,7 +239,7 @@ export default function AddVehicleReminder() {
             )}
           </div>
           
-          {reminderType === 'custom' && (
+          {customTitle && (
             <div>
               <label htmlFor="title" className="block text-xs text-(--color-text-muted) mb-1">
                 {t('addReminder.customTitle') || 'Custom Title'} *
@@ -297,7 +248,7 @@ export default function AddVehicleReminder() {
                 id="title"
                 type="text"
                 {...register('title', { 
-                  required: reminderType === 'custom' ? (t('addReminder.titleRequired') || 'Title is required') : false
+                  required: customTitle ? (t('addReminder.titleRequired') || 'Title is required') : false
                 })}
                 className="input"
                 placeholder={t('addReminder.titlePlaceholder') || 'Enter reminder title'}
@@ -403,6 +354,8 @@ export default function AddVehicleReminder() {
         
         {/* Document Upload */}
         <div className="card">
+          {entry?.attachments?.map(item => <a key={item.id} className="flex items-center min-h-11 break-all underline"
+            href={attachmentApi.getViewUrl(item.id)} target="_blank" rel="noreferrer">{item.original_filename || t('common.attachment')}</a>)}
           <ReceiptUpload
             selectedFile={receiptFile}
             onFileSelect={setReceiptFile}

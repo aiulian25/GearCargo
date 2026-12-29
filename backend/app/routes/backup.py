@@ -43,7 +43,7 @@ from app.utils.security_audit import security_audit
 
 from app.services.backup_schema import (
     USER_BACKUP_VERSION, LEGACY_VERSIONS, BackupSchemaError, warning,
-    export_user_data, prepare_backup, import_records,
+    entry_count, export_user_data, prepare_backup, import_records,
 )
 
 from app.services import restore_transaction as restore_tx
@@ -379,6 +379,11 @@ def _add_directory_to_tar(archive, source_dir, archive_root):
         archive.addfile(dir_info)
 
         dirnames[:] = [name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))]
+        if archive_dir == 'media/uploads':
+            # Exclude regenerable files and private work in progress, as in docker-backup.sh.
+            from app.services.vehicle_photos import THUMBNAIL_FOLDER_NAME
+            if THUMBNAIL_FOLDER_NAME in dirnames:
+                dirnames.remove(THUMBNAIL_FOLDER_NAME)
 
         for filename in filenames:
             filepath = os.path.join(dirpath, filename)
@@ -1332,9 +1337,42 @@ def send_to_external_server(backup_data, schedule, filename=None):
         return None, 'Failed to connect to external server. Check the URL and credentials.'
 
 
+UNSUPPORTED_SCHEDULE_OPTION_ERROR = ('Cloud providers and incremental backups are not available. '
+                                     'A scheduled backup is a full archive, saved on the server and sent to the external destinations.')
+
+
+# Stored and returned for older clients, but nothing acts on them: a schedule
+# cannot be moved to any value other than these.
+RETIRED_SCHEDULE_OPTIONS = {'backup_type': 'full', 'cloud_enabled': False, 'cloud_provider': None}
+
+
+def _retired_option_value(field, value):
+    return None if field == 'cloud_provider' and value == '' else value
+
+
+def _unsupported_schedule_option(schedule, data):
+    """The first retired option this request would set to something the scheduler cannot do, or None.
+
+    Sending back the stored value, or the supported one, is not a change of that kind.
+    """
+    for field, supported in RETIRED_SCHEDULE_OPTIONS.items():
+        if field not in data:
+            continue
+        stored = getattr(schedule, field, None) if schedule else None
+        acceptable = (supported, supported if stored is None else stored)
+        if _retired_option_value(field, data[field]) not in acceptable:
+            return field
+    return None
+
+
+def enabled_external_destinations(schedule):
+    """The destinations a backup of this schedule is sent to. None means it only saves locally."""
+    return [destination for destination in get_schedule_external_destinations(schedule) if destination.external_enabled]
+
+
 def send_to_all_external_destinations(backup_data, schedule, filename=None):
     """Send a backup archive to all enabled external destinations."""
-    destinations = [d for d in get_schedule_external_destinations(schedule) if d.external_enabled]
+    destinations = enabled_external_destinations(schedule)
     if not destinations:
         return [], ['External backup not configured']
 
@@ -1354,65 +1392,6 @@ def send_to_all_external_destinations(backup_data, schedule, filename=None):
             })
 
     return successes, errors
-
-
-def cleanup_old_backups(user_id, max_backups=10, retention_days=90):
-    """Clean up old backups based on retention policy."""
-    backup_folder = get_backup_folder()
-    user_folder = os.path.join(backup_folder, str(user_id))
-    
-    if not os.path.exists(user_folder):
-        return 0
-    
-    # Get all backup files. H2: match ANY .zip — save_backup_to_disk() names
-    # files "{App}_{User}_{timestamp}.zip", so the old startswith('backup_')
-    # filter matched nothing and retention silently pruned NOTHING (disk filled).
-    # This mirrors get_backup_status() and the scheduler's cleanup_user_backups().
-    files = []
-    for f in os.listdir(user_folder):
-        if f.lower().endswith(('.zip', '.gcb')):
-            filepath = os.path.join(user_folder, f)
-            mtime = os.path.getmtime(filepath)
-            files.append((filepath, mtime))
-    
-    # Sort by modification time (newest first)
-    files.sort(key=lambda x: x[1], reverse=True)
-    
-    deleted = 0
-    cutoff_time = datetime.now(timezone.utc) - timedelta(days=retention_days)
-    cutoff_timestamp = cutoff_time.timestamp()
-    
-    for i, (filepath, mtime) in enumerate(files):
-        should_delete = False
-        
-        # Delete if exceeds max_backups
-        if i >= max_backups:
-            should_delete = True
-        
-        # Delete if older than retention_days
-        if mtime < cutoff_timestamp:
-            should_delete = True
-        
-        if should_delete:
-            try:
-                os.remove(filepath)
-                deleted += 1
-            except Exception:
-                pass
-    
-    # Also clean up database records
-    old_backups = Backup.query.filter(
-        Backup.user_id == user_id,
-        Backup.created_at < cutoff_time,
-        Backup.cloud_file_id.is_(None)
-    ).all()
-    
-    for backup in old_backups:
-        db.session.delete(backup)
-    
-    db.session.commit()
-    
-    return deleted
 
 
 @backup_bp.route('/status', methods=['GET'])
@@ -1465,6 +1444,7 @@ def get_backup_status(current_user):
         'last_backup_details': last_backup.to_dict() if last_backup else None,
         'available_backups': available_backups[:10],  # Limit to 10 most recent
         'total_backup_count': len(available_backups),
+        'charging_writes_enabled': current_app.config['CHARGING_WRITES_ENABLED'],
         'mirror': backup_mirror.mirror_status(),
     })
 
@@ -1535,15 +1515,7 @@ def export_data(current_user):
             backup.status = 'completed'
             backup.completed_at = datetime.now(timezone.utc)
             backup.vehicles_count = len(export_data['vehicles'])
-            backup.entries_count = sum(
-                len(v.get('fuel_entries', [])) +
-                len(v.get('service_entries', [])) +
-                len(v.get('repair_entries', [])) +
-                len(v.get('tax_entries', [])) +
-                len(v.get('parking_entries', [])) +
-                len(v.get('consumable_entries', []))
-                for v in export_data['vehicles']
-            )
+            backup.entries_count = entry_count(export_data)
             backup.reminders_count = len(export_data['reminders'])
             
             json_data = json.dumps(export_data, indent=2, allow_nan=False)
@@ -1577,15 +1549,7 @@ def export_data(current_user):
             backup.status = 'completed'
             backup.completed_at = datetime.now(timezone.utc)
             backup.vehicles_count = len(export_data['vehicles'])
-            backup.entries_count = sum(
-                len(v.get('fuel_entries', [])) +
-                len(v.get('service_entries', [])) +
-                len(v.get('repair_entries', [])) +
-                len(v.get('tax_entries', [])) +
-                len(v.get('parking_entries', [])) +
-                len(v.get('consumable_entries', []))
-                for v in export_data['vehicles']
-            )
+            backup.entries_count = entry_count(export_data)
             backup.reminders_count = len(export_data['reminders'])
             backup.attachments_count = attachments_count
             
@@ -1672,7 +1636,7 @@ def import_data(current_user):
 @backup_bp.route('/export/csv', methods=['GET'])
 @token_required
 def export_csv(current_user):
-    """Export one entry type (fuel/service/repair/tax/parking) as a CSV file.
+    """Export one entry type, including charging, as a CSV file.
 
     F01 — GDPR-friendly, spreadsheet-openable data export. Always scoped to the
     authenticated user's own data; optionally filtered to one vehicle via
@@ -1685,6 +1649,8 @@ def export_csv(current_user):
         return jsonify({'error': f'Invalid type. Use one of: {", ".join(sorted(TYPE_MODELS))}'}), 400
 
     vehicle_id = request.args.get('vehicle_id', type=int)
+    if 'vehicle_id' in request.args and (vehicle_id is None or not 1 <= vehicle_id <= 2147483647):
+        return jsonify({'error': 'Invalid vehicle ID.'}), 400
 
     try:
         csv_text = export_entries_csv(current_user, entry_type, vehicle_id=vehicle_id)
@@ -1712,7 +1678,7 @@ def import_csv(current_user):
 
     F01 — generic CSV importer. multipart form fields:
       file        — the CSV file (required)
-      type        — fuel/service/repair/tax/parking (required)
+      type        — fuel/charging/service/repair/tax/parking/consumable (required)
       merge_mode  — 'merge' (default; skip duplicates) or 'replace'
     Returns a per-row summary so a few bad rows don't abort the whole import.
     Rows are validated individually and vehicle_id ownership is enforced.
@@ -1732,12 +1698,15 @@ def import_csv(current_user):
         return jsonify({'error': f'Invalid type. Use one of: {", ".join(sorted(TYPE_MODELS))}'}), 400
 
     merge_mode = request.form.get('merge_mode', 'merge')
+    preview = request.form.get('preview') == 'true'
+    if entry_type == 'charging' and not preview and not current_app.config['CHARGING_WRITES_ENABLED']:
+        return jsonify(error='Charging writes are not enabled.', code='CHARGING_DISABLED'), 403
 
     try:
         # utf-8-sig strips an Excel BOM if present.
         csv_text = file.read().decode('utf-8-sig', errors='replace')
         summary = import_entries_csv(current_user, entry_type, csv_text, merge_mode,
-            source_label=request.form.get('source_label'), preview=request.form.get('preview') == 'true',
+            source_label=request.form.get('source_label'), preview=preview,
             conflict_policy=request.form.get('conflict_policy', 'reject'), preview_token=request.form.get('preview_token'))
         if 'preview' in summary:
             return jsonify(summary)
@@ -1796,13 +1765,15 @@ def import_lubelog(current_user):
             source_volume_unit=request.form.get('source_volume_unit') or None,
             source_distance_unit=request.form.get('source_distance_unit') or None,
             source_label=request.form.get('source_label'), preview=request.form.get('preview') == 'true',
-            conflict_policy=request.form.get('conflict_policy', 'reject'), preview_token=request.form.get('preview_token'))
+            conflict_policy=request.form.get('conflict_policy', 'reject'), preview_token=request.form.get('preview_token'),
+            unsupported_recurrence=request.form.get('unsupported_recurrence'))
         if 'preview' in result:
             return jsonify(result)
 
         if result.get('error'):
             security_audit.data_import(current_user.id, current_user.email, 'lubelog', success=False)
-            return jsonify({'error': result['error']}), 400
+            return jsonify({key: result[key] for key in ('error', 'message_key', 'unsupported_recurrence', 'skipped_unmatched_records')
+                            if key in result}), 400
 
         security_audit.data_import(current_user.id, current_user.email, 'lubelog', success=True)
 
@@ -1964,6 +1935,7 @@ def _perform_personal_restore(user, data, prepared, merge_mode, media=None, arch
     if merge_mode not in ('merge', 'replace'):
         raise BackupSchemaError('Unsupported merge mode.', 'merge_mode')
     media = media or {}
+    from app.services.deletion import queue_vehicle_photo
     from app.services.import_identity import ImportPlan, lock_imports
     lock_imports(user.id)
     plan = ImportPlan(user, prepared)
@@ -2027,10 +1999,14 @@ def _perform_personal_restore(user, data, prepared, merge_mode, media=None, arch
         journal.data['files'] = [item for item in journal.data['files'] if item['path'] in valid_paths]
         journal.save()
         imported['vehicle_photos'] = 0
+        queued_media = set()
         for source_id, filename in photos.items():
             if source_id not in vehicle_map:
                 continue
             vehicle = db.session.get(Vehicle, vehicle_map[source_id])
+            if vehicle.photo:
+                # A replay can restore a missing original whose thumbnails still exist.
+                queue_vehicle_photo(journal.data['id'], vehicle.photo, queued_media)
             vehicle.photo = f'/uploads/vehicles/{filename}'
             original = next(r for r in prepared.records['vehicles'] if r['id'] == source_id)
             if 'updated_at' in original:
@@ -2299,6 +2275,10 @@ def update_backup_schedule(current_user):
         return jsonify({'error': 'No data provided'}), 400
     
     schedule = BackupSchedule.query.filter_by(user_id=current_user.id).first()
+
+    unsupported_option = _unsupported_schedule_option(schedule, data)
+    if unsupported_option:
+        return jsonify({'error': UNSUPPORTED_SCHEDULE_OPTION_ERROR, 'field': unsupported_option}), 400
     
     if not schedule:
         schedule = BackupSchedule(user_id=current_user.id)
@@ -2407,9 +2387,8 @@ def update_backup_schedule(current_user):
     # Update allowed fields
     allowed = [
         'enabled', 'frequency', 'day_of_week', 'day_of_month', 'hour',
-        'backup_type', 'include_attachments',
+        'include_attachments',
         'external_enabled', 'external_url', 'external_api_key', 'external_path',
-        'cloud_enabled', 'cloud_provider',
         'retention_days', 'max_backups',
         'notify_on_success', 'notify_on_failure'
     ]
@@ -2420,6 +2399,11 @@ def update_backup_schedule(current_user):
             if field == 'external_api_key' and not data[field]:
                 continue
             setattr(schedule, field, data[field])
+
+    # Checked above: each is the stored value or the supported one.
+    for field in RETIRED_SCHEDULE_OPTIONS:
+        if field in data:
+            setattr(schedule, field, _retired_option_value(field, data[field]))
 
     if destinations_payload is not None:
         schedule.set_external_destinations(destinations_payload)
@@ -2472,15 +2456,7 @@ def run_backup_now(current_user):
         backup.filepath = filepath
         backup.file_size = file_size
         backup.vehicles_count = len(export_data['vehicles'])
-        backup.entries_count = sum(
-            len(v.get('fuel_entries', [])) +
-            len(v.get('service_entries', [])) +
-            len(v.get('repair_entries', [])) +
-            len(v.get('tax_entries', [])) +
-            len(v.get('parking_entries', [])) +
-            len(v.get('consumable_entries', []))
-            for v in export_data['vehicles']
-        )
+        backup.entries_count = entry_count(export_data)
         backup.reminders_count = len(export_data['reminders'])
         backup.attachments_count = len(export_data.get('attachments', []))
         
@@ -2507,11 +2483,8 @@ def run_backup_now(current_user):
         # Cleanup old backups
         schedule = BackupSchedule.query.filter_by(user_id=current_user.id).first()
         if schedule:
-            cleanup_old_backups(
-                current_user.id,
-                max_backups=schedule.max_backups,
-                retention_days=schedule.retention_days
-            )
+            from app.services.backup_retention import apply_retention
+            apply_retention(current_user.id, schedule.max_backups, schedule.retention_days, os.path.dirname(filepath))
         
         db.session.commit()
         

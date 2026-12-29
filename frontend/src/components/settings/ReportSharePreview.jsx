@@ -1,7 +1,8 @@
+import { formatReportTotal } from '../../utils/currencyFormat'
 import FinancialTotalsStatus from '../ui/FinancialTotalsStatus'
 import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 
-const CATEGORIES = ['fuel', 'service', 'repair', 'tax', 'parking', 'consumable', 'insurance']
+const CATEGORIES = ['fuel', 'charging', 'service', 'repair', 'tax', 'parking', 'consumable', 'insurance']
 
 export function ReportSharePrivacyNotice() {
   const { t } = useTranslation()
@@ -15,14 +16,17 @@ export function ReportSharePrivacyNotice() {
   )
 }
 
-export default function ReportSharePreview({ preview }) {
+export default function ReportSharePreview({ preview, showStatus = true }) {
   const { t } = useTranslation()
   const { formatCurrency } = useCurrency()
+  const hasCharging = preview?.entry_counts?.charging > 0
+  const formatTotal = key => formatReportTotal(preview, key, t, formatCurrency)
   return (
     <section aria-label={t('reportShare.previewTitle')} className="rounded-lg bg-(--color-bg-tertiary) p-3 space-y-3">
       <h3 className="text-sm font-medium">{t('reportShare.previewTitle')}</h3>
       <ReportSharePrivacyNotice />
-      {preview && <FinancialTotalsStatus data={preview} />}
+      {hasCharging && <p className="text-xs text-(--color-text-secondary)">{t('chargingReport.sharing')}</p>}
+      {showStatus && preview && <FinancialTotalsStatus data={preview} />}
       {!preview ? <p className="text-xs text-(--color-text-muted)">{t('reportShare.previewRequired')}</p> : (
         <div className="space-y-2 text-sm">
           <p>{preview.period_label} · {preview.start_date} - {preview.end_date}</p>
@@ -32,15 +36,15 @@ export default function ReportSharePreview({ preview }) {
             ))}
           </ul>
           <dl className="space-y-1">
-            {CATEGORIES.map(category => (
+            {CATEGORIES.filter(category => category !== 'charging' || hasCharging).map(category => (
               <div key={category} className="flex justify-between gap-3">
-                <dt>{t(['insurance', 'consumable'].includes(category) ? `financial.${category}` : `charts.${category}`)} ({preview.entry_counts?.[category] || 0})</dt>
-                <dd>{formatCurrency(preview.totals?.[category], { currency: preview.currency })}</dd>
+                <dt>{t(['insurance', 'consumable', 'charging'].includes(category) ? `financial.${category}` : `charts.${category}`)} ({preview.entry_counts?.[category] || 0})</dt>
+                <dd>{formatTotal(category)}</dd>
               </div>
             ))}
             <div className="flex justify-between gap-3 font-medium">
               <dt>{t('sharedReport.total')}</dt>
-              <dd>{formatCurrency(preview.totals?.grand_total, { currency: preview.currency })}</dd>
+              <dd>{formatTotal('grand_total')}</dd>
             </div>
           </dl>
         </div>

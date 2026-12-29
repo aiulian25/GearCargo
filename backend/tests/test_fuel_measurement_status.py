@@ -8,6 +8,8 @@ from sqlalchemy import event
 
 from app import db
 from app.models import FuelEntry, Vehicle
+from app.routes import fuel, vehicles
+from app.services import expense_views, fuel_efficiency
 from app.services.fuel_efficiency import (
     ODOMETER_REGRESSION_MESSAGE,
     FuelMeasurement,
@@ -16,6 +18,9 @@ from app.services.fuel_efficiency import (
     measurement_statuses,
     recalculate_efficiencies,
 )
+from tests.benchmark_api import sql_meter
+from tests.fuel_status_reference import assert_statuses, full_statuses
+from tests.performance_garages import TODAY, performance_garage
 
 # ((odometer, liters, full_tank), status, previous full-tank reading)
 OBSERVATIONS = [
@@ -141,7 +146,7 @@ def test_window_walks_and_reads_agree_with_the_full_walk(app, user):
     assert [full_walk[entry.id].status for entry in entries] == [
         'first_full_fill', 'partial', 'measured', 'volume_invalid', 'first_full_fill',
         'odometer_invalid', 'first_full_fill', 'partial', 'odometer_regression', 'measured']
-    statuses = measurement_statuses(user.id, [vehicle.id])
+    statuses = measurement_statuses(user.id, entries)
     for entry in entries:
         window = recalculate_efficiencies(vehicle.id, user.id, positions=[(entry.date, entry.id)])
         assert window == {entry.id: full_walk[entry.id]}, entry.odometer
@@ -199,6 +204,169 @@ def test_reads_measure_each_vehicle_against_its_own_history(client, user, auth_h
     filtered = client.get(f'/api/fuel?vehicle_id={vehicle_id}', headers=headers).json['entries']
     assert statuses_by_id(filtered) == {first_fill: 'first_full_fill', second_fill: 'measured'}
     assert client.get(f'/api/fuel/{second_fill}', headers=headers).json['measurement_status'] == 'measured'
+
+
+def test_status_reads_match_full_histories_across_year_and_date_ties(client, user, auth_headers, monkeypatch):
+    monkeypatch.setattr(vehicles, 'get_rates_cached', lambda app: {})
+    car = km_vehicle(user)
+    other = km_vehicle(user, 'Legacy')
+    other.distance_unit = 'unknown'
+    rows = add_fills(user, car, [
+        (0, 10, True), (None, 2, False), (None, 3, True), (300, 12, True),
+        (200, 6, True), (250, 0, True), (None, None, False), (280, 1, True),
+        (290, -1, True), (300, 1, True), (-1, 3, False), (320, 5, True),
+    ], first_day=date(2023, 12, 30))
+    # The 300 reading is measured from December's zero. The higher ID on
+    # that same January day then moves the odometer backwards to 200.
+    rows[4].date = rows[3].date
+    legacy = add_fills(user, other, [(100, 5, True), (150, 5, True)])
+    car_id, other_id = car.id, other.id
+    ids, legacy_ids = [row.id for row in rows], [row.id for row in legacy]
+    db.session.commit()
+
+    expected = full_statuses(user.id, car_id, other_id)
+    assert [expected[key] for key in ids] == [
+        'first_full_fill', 'partial', 'odometer_missing', 'measured',
+        'odometer_regression', 'measured', 'volume_invalid', 'first_full_fill',
+        'volume_invalid', 'first_full_fill', 'odometer_invalid', 'first_full_fill',
+    ]
+    assert [expected[key] for key in legacy_ids] == ['first_full_fill', 'distance_unit_unknown']
+
+    headers = auth_headers(user.id)
+    listed = client.get('/api/fuel', headers=headers)
+    assert listed.status_code == 200
+    assert_statuses(listed.json['entries'], expected, ids + legacy_ids)
+    for key in ids + legacy_ids:
+        single = client.get(f'/api/fuel/{key}', headers=headers)
+        assert single.status_code == 200
+        assert_statuses([single.json], expected, [key])
+
+    # Expense pages order by descending date and ID. Split the tied fills
+    # across pages, excluding the previous year's anchor from both.
+    for vehicle_id, page, page_ids in [(car_id, 1, ids[4:]), (car_id, 2, ids[2:4]),
+                                       (other_id, 1, legacy_ids)]:
+        response = client.get(f'/api/vehicles/{vehicle_id}/expense-records',
+                              query_string=dict(category='fuel', year=2024, page=page, per_page=8),
+                              headers=headers)
+        assert response.status_code == 200
+        assert_statuses(response.json['records'], expected, page_ids)
+
+
+@pytest.fixture
+def status_get(app, client, monkeypatch):
+    """Count only status SQL and fills consumed, excluding page reads and test setup."""
+    with app.app_context():
+        engine = db.engine
+
+    def get(url, headers, *, history_rows, status_code=200):
+        calls = []
+        walked = 0
+
+        def counted_rows(history):
+            nonlocal walked
+            for entry in history:
+                walked += 1
+                yield entry
+
+        def counted_walk(history, unit):
+            return measure_fills(counted_rows(history), unit)
+
+        def counted_statuses(*args, **kwargs):
+            with measure() as counts:
+                calls.append(counts)
+                return measurement_statuses(*args, **kwargs)
+
+        with sql_meter(engine) as measure, monkeypatch.context() as patch:
+            patch.setattr(fuel_efficiency, 'measure_fills', counted_walk)
+            patch.setattr(fuel, 'measurement_statuses', counted_statuses)
+            patch.setattr(expense_views, 'measurement_statuses', counted_statuses)
+            response = client.get(url, headers=headers)
+
+        assert response.status_code == status_code, url
+        assert sum(call.sql for call in calls) == (1 if history_rows else 0), url
+        assert walked == history_rows, url
+        # SQLite does not report SELECT row counts. PostgreSQL independently
+        # checks how many rows reached the driver, even if some were skipped.
+        if engine.dialect.name == 'postgresql':
+            assert sum(call.rows for call in calls) == history_rows, url
+        return response.json
+
+    return get
+
+
+@pytest.mark.parametrize('performance_garage', ['fuel_frequent', 'fuel_distant'], indirect=True)
+def test_status_work_and_parity_on_long_histories(app, auth_headers, performance_garage, status_get):
+    garage = performance_garage
+    vehicle_id, = garage.vehicle_ids
+    with app.app_context():
+        expected = full_statuses(garage.owner_id, vehicle_id)
+    ids = list(expected)  # One fill per day, oldest first.
+    assert len(ids) == 10_000
+    assert expected[ids[-1]] == 'measured'
+    headers = auth_headers(garage.owner_id)
+    listing = f'/api/fuel?vehicle_id={vehicle_id}&per_page=20'
+    expenses = f'/api/vehicles/{vehicle_id}/expense-records?category=fuel&year={TODAY.year}&per_page=20'
+
+    # Frequent fills need one preceding anchor for these pages. A distant
+    # anchor needs the entire prefix, but never the rows after this page.
+    distant = garage.profile == 'fuel_distant'
+    for url, field, end in [
+        (f'{listing}&page=1', 'entries', 10_000),
+        (f'{listing}&page=251', 'entries', 5_000),
+        (f'{expenses}&page=1', 'records', 10_000),
+        (f'{expenses}&page=3', 'records', 9_960),
+    ]:
+        page = status_get(url, headers, history_rows=end if distant else 21)
+        assert_statuses(page[field], expected, ids[end - 20:end])
+    for end in (10_000, 5_000):
+        key = ids[end - 1]
+        entry = status_get(f'/api/fuel/{key}', headers, history_rows=end if distant else 3)
+        assert_statuses([entry], expected, [key])
+
+
+def test_status_work_only_includes_represented_vehicles(user, auth_headers, status_get, monkeypatch):
+    monkeypatch.setattr(vehicles, 'get_rates_cached', lambda app: {})
+    vehicle_id, first, second, other = two_vehicle_history(user)
+    headers = auth_headers(user.id)
+    latest = status_get('/api/fuel?per_page=1', headers, history_rows=1)
+    assert [row['id'] for row in latest['entries']] == [other]
+    filtered = status_get(f'/api/fuel?vehicle_id={vehicle_id}', headers, history_rows=2)
+    assert [row['id'] for row in filtered['entries']] == [second, first]
+    both = status_get('/api/fuel', headers, history_rows=3)
+    assert [row['id'] for row in both['entries']] == [other, second, first]
+    assert status_get('/api/fuel?page=2', headers, history_rows=0)['entries'] == []
+    empty = f'/api/vehicles/{vehicle_id}/expense-records?category=fuel&year=2023'
+    assert status_get(empty, headers, history_rows=0)['records'] == []
+    status_get(f'/api/fuel/{other + 1}', headers, history_rows=0, status_code=404)
+
+
+def test_maximum_page_batches_one_window_per_vehicle(user, auth_headers, status_get):
+    vehicles_on_page, latest_ids = [], []
+    for index in range(100):
+        vehicle = km_vehicle(user, f'Car {index}')
+        rows = add_fills(user, vehicle, [
+            (10, 5, True), (100, 5, True), (None, 5, False), (200, 5, True),
+        ])
+        vehicles_on_page.append(vehicle.id)
+        latest_ids.append(rows[-1].id)
+    db.session.commit()
+    expected = full_statuses(user.id, *vehicles_on_page)
+    # Every vehicle contributes one fill to the page. Only the preceding
+    # full tank and the intervening partial are needed from each history.
+    page = status_get('/api/fuel?per_page=100', auth_headers(user.id), history_rows=300)
+    assert_statuses(page['entries'], expected, latest_ids)
+
+
+def test_no_usable_anchor_walks_from_start_and_stops_at_requested_fill(user, auth_headers, status_get):
+    vehicle = km_vehicle(user)
+    rows = add_fills(user, vehicle, [
+        (50, 2, False), (None, 5, True), (-1, 5, True), (100, None, True),
+        (200, -1, True), (300, 5, True), (400, 5, True),
+    ])
+    target = rows[-2].id
+    db.session.commit()
+    entry = status_get(f'/api/fuel/{target}', auth_headers(user.id), history_rows=6)
+    assert entry['measurement_status'] == 'first_full_fill'
 
 
 def test_status_read_is_one_query_however_many_vehicles_are_listed(app, client, user, auth_headers):

@@ -309,3 +309,108 @@ describe('passkey settings panel', () => {
     expect(api.delete).toHaveBeenCalledWith('/auth/passkeys/7')
   })
 })
+
+// FIX-003 (authentication review): a request with no answer says nothing about the address or the passkey.
+describe('passkey settings when a request gets no answer', () => {
+  const OFFLINE = Object.assign(new Error('Network Error'), { code: 'ERR_NETWORK' })
+  const LISTED = { data: { available: true, passkeys: [PASSKEY] } }
+  const EMPTY = { data: { available: true, passkeys: [] } }
+  const NOT_FOUND = { response: { status: 404, data: { message_key: 'passkeys.errorNotFound' } } }
+  const text = en.passkeys
+  const retry = () => screen.getByRole('button', { name: en.common.retry })
+  const remove = () => screen.getByRole('button', { name: text.remove })
+  const shown = message => screen.queryByText(message) !== null
+
+  it('a failed list is not reported as an unsupported address, and a retry loads it', async () => {
+    api.get.mockRejectedValueOnce(OFFLINE).mockResolvedValueOnce(LISTED)
+    render(<PasskeySettings />)
+    await waitFor(() => expect(shown(text.listNotLoaded)).toBe(true))
+    expect(shown(text.unavailableHere)).toBe(false)
+    expect(shown(text.unavailableBrowser)).toBe(false)
+    expect(shown(text.empty)).toBe(false)
+    expect(addButton().disabled).toBe(true)
+
+    await clickAndSettle(retry())
+    expect(screen.getByText('Phone')).toBeTruthy()
+    expect(shown(text.listNotLoaded)).toBe(false)
+    expect(addButton().disabled).toBe(false)
+  })
+
+  it('a retry that fails again stays visibly unconfirmed and can be tried once more', async () => {
+    api.get.mockRejectedValue(OFFLINE)
+    render(<PasskeySettings />)
+    await waitFor(() => expect(shown(text.listNotLoaded)).toBe(true))
+    await clickAndSettle(retry())
+    expect(shown(text.listNotLoaded)).toBe(true)
+    expect(shown(text.unavailableHere)).toBe(false)
+    expect(retry()).toBeTruthy()
+    expect(api.get).toHaveBeenCalledTimes(2)
+  })
+
+  it('only an explicit answer from the server shows the address guidance', async () => {
+    api.get.mockResolvedValue({ data: { available: false, passkeys: [] } })
+    render(<PasskeySettings />)
+    await waitFor(() => expect(shown(text.unavailableHere)).toBe(true))
+    expect(screen.queryByRole('button', { name: en.common.retry })).toBeNull()
+  })
+
+  it.each([
+    ['still there', LISTED, true],
+    ['gone', EMPTY, false],
+  ])('a removal with no answer is reported as unknown and the list is read again (%s)', async (_, afterwards, stillListed) => {
+    api.get.mockResolvedValueOnce(LISTED).mockResolvedValueOnce(afterwards)
+    api.delete.mockRejectedValue(OFFLINE)
+    render(<PasskeySettings />)
+    await waitFor(() => expect(screen.getByText('Phone')).toBeTruthy())
+    await clickAndSettle(remove())
+
+    expect(screen.getByText(text.removalUnknown)).toBeTruthy()
+    expect(shown(text.errorNotFound)).toBe(false)
+    expect(shown(text.removed)).toBe(false)
+    expect(api.get).toHaveBeenCalledTimes(2)
+    expect(screen.queryByText('Phone') !== null).toBe(stillListed)
+  })
+
+  it('a removal with no answer, then no list either, keeps the last list marked as possibly out of date', async () => {
+    api.get.mockResolvedValueOnce(LISTED).mockRejectedValue(OFFLINE)
+    api.delete.mockRejectedValue(OFFLINE)
+    render(<PasskeySettings />)
+    await waitFor(() => expect(screen.getByText('Phone')).toBeTruthy())
+    await clickAndSettle(remove())
+
+    expect(screen.getByText(text.removalUnknown)).toBeTruthy()
+    expect(screen.getByText(text.listMayBeOutdated)).toBeTruthy()
+    expect(screen.getByText('Phone')).toBeTruthy()
+    expect(shown(text.unavailableHere)).toBe(false)
+  })
+
+  it('says the passkey no longer exists only when the server says so, and drops the row', async () => {
+    api.get.mockResolvedValueOnce(LISTED).mockResolvedValueOnce(EMPTY)
+    api.delete.mockRejectedValue(NOT_FOUND)
+    render(<PasskeySettings />)
+    await waitFor(() => expect(screen.getByText('Phone')).toBeTruthy())
+    await clickAndSettle(remove())
+
+    expect(screen.getByText(text.errorNotFound)).toBeTruthy()
+    expect(shown(text.removalUnknown)).toBe(false)
+    expect(screen.queryByText('Phone')).toBeNull()
+  })
+
+  it('a refusal without detail is a failed removal, not a missing passkey', async () => {
+    api.get.mockResolvedValue(LISTED)
+    api.delete.mockRejectedValue({ response: { status: 500, data: {} } })
+    render(<PasskeySettings />)
+    await waitFor(() => expect(screen.getByText('Phone')).toBeTruthy())
+    await clickAndSettle(remove())
+    expect(screen.getByText(text.errorNotRemoved)).toBeTruthy()
+    expect(screen.getByText('Phone')).toBeTruthy()
+  })
+
+  it('has the wording in every language', () => {
+    for (const language of ['en', 'ro', 'es']) {
+      for (const key of ['errorNotRemoved', 'removalUnknown', 'listNotLoaded', 'listMayBeOutdated']) {
+        expect(translations[language].passkeys[key]).toBeTruthy()
+      }
+    }
+  })
+})

@@ -1,5 +1,8 @@
 """
-GearCargo - External API Routes (Fuel Prices, Currency)
+GearCargo - External API Routes (Fuel Prices)
+
+Exchange rates have a separate last-good snapshot in services.exchange_rates.
+This generic synchronous cache cannot distinguish estimates from provider data.
 """
 
 import json

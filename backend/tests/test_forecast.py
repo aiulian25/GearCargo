@@ -7,7 +7,7 @@ import pytest
 from dateutil.relativedelta import relativedelta
 
 from app import db
-from app.models import User, Vehicle, TaxEntry, ParkingEntry
+from app.models import FuelEntry, ParkingEntry, RepairEntry, TaxEntry, User, Vehicle
 from app.models.insurance import InsurancePolicy
 from app.routes.vehicles import _build_forecast
 from app.utils.timeutils import utc_today
@@ -131,6 +131,101 @@ AUDITED_LAST_MONTH = '2028-11'
 DAYS_IN_NOVEMBER = 30
 QUARTERLY_TAX = 90
 MONTHS_OVERDUE = 14
+
+
+def _fleet_buckets(client, user, auth_headers):
+    response = client.get(FLEET_FORECAST_URL.format(months=12), headers=auth_headers(user.id))
+    assert response.status_code == 200
+    body = response.get_json()
+    first = _first_of_this_month()
+    assert body['months'] == 12
+    assert body['display_currency'] == user.currency
+    assert [b['month'] for b in body['buckets']] == [
+        (first + relativedelta(months=i)).strftime('%Y-%m') for i in range(12)
+    ]
+    return body
+
+
+@pytest.mark.parametrize('with_vehicle', [False, True], ids=['empty garage', 'no recurring charges'])
+def test_fleet_has_twelve_zero_months_without_recurring_costs(client, user, auth_headers, with_vehicle):
+    if with_vehicle:
+        vehicle = _mk_vehicle(user.id)
+        entry = dict(user_id=user.id, vehicle_id=vehicle.id, date=_first_of_this_month(), amount=55)
+        db.session.add_all([
+            FuelEntry(**entry, total_price=55, fuel_type='petrol'),
+            RepairEntry(**entry, title='Puncture'),
+            ParkingEntry(**entry, recurring=False, next_due_date=entry['date']),
+            TaxEntry(**entry, recurring=False, next_due_date=entry['date']),
+        ])
+        db.session.commit()
+    body = _fleet_buckets(client, user, auth_headers)
+    assert body['monthly_budget'] is None
+    assert body['converted'] is True and body['unconverted'] == {}
+    for bucket in body['buckets']:
+        assert bucket['projected'] == 0 and bucket['over_budget'] is False
+        assert bucket['breakdown'] == {'tax': 0, 'parking': 0, 'insurance': 0}
+
+
+def test_fleet_uses_active_owned_vehicles_and_compares_each_month_with_their_budget(
+        client, user, auth_headers, monkeypatch):
+    monkeypatch.setattr('app.routes.vehicles.get_rates_cached', lambda app: {'GBP': .8})
+    user.currency = 'GBP'
+    first = _first_of_this_month()
+    car = _mk_vehicle(user.id, 'Car', budget=30)
+    van = _mk_vehicle(user.id, 'Van', budget=20)
+    old = _mk_vehicle(user.id, 'Archived', budget=1000)
+    old.archived = True
+    other = User(email='other@example.invalid', username='other', is_active=True)
+    other.set_password('Str0ng!Passw0rd')
+    db.session.add(other)
+    db.session.flush()
+    foreign = _mk_vehicle(other.id, 'Another owner', budget=700)
+    _mk_recurring_tax(user.id, old.id, 1000)
+    _mk_recurring_tax(other.id, foreign.id, 700)
+    _mk_recurring_tax(user.id, car.id, 50, currency='EUR')  # GBP 40 each month
+    db.session.add_all([
+        ParkingEntry(user_id=user.id, vehicle_id=van.id, date=first, currency='GBP', amount=12,
+                     recurring=True, recurrence_type='quarterly', next_due_date=first),
+        InsurancePolicy(user_id=user.id, vehicle_id=car.id, provider='Example', premium=120,
+                        payment_frequency='annual', currency='GBP', status='active',
+                        start_date=first, end_date=first + relativedelta(months=6, days=-1)),
+    ])
+    db.session.commit()
+    body = _fleet_buckets(client, user, auth_headers)
+    assert body['monthly_budget'] == 50
+    assert body['converted'] is True and body['fx_applied'] is True
+    for i, bucket in enumerate(body['buckets']):
+        assert bucket['breakdown'] == {
+            'tax': 40, 'parking': 12 if i % 3 == 0 else 0, 'insurance': 10 if i < 6 else 0,
+        }
+    assert [b['projected'] for b in body['buckets']] == [62, 50, 50] * 2 + [52, 40, 40] * 2
+    assert [b['over_budget'] for b in body['buckets']] == [True, False, False] * 4
+
+
+def test_fleet_without_budget_never_marks_positive_months_over_budget(client, user, auth_headers):
+    vehicle = _mk_vehicle(user.id)
+    _mk_recurring_tax(user.id, vehicle.id, 30, currency=user.currency)
+    body = _fleet_buckets(client, user, auth_headers)
+    assert body['monthly_budget'] is None
+    assert all(b['projected'] == 30 and b['over_budget'] is False for b in body['buckets'])
+
+
+def test_incomplete_fleet_forecast_reports_missing_month_and_remaining_known_months(
+        client, user, auth_headers, monkeypatch):
+    monkeypatch.setattr('app.routes.vehicles.get_rates_cached', lambda app: {})
+    user.currency = 'GBP'
+    car = _mk_vehicle(user.id, budget=10)
+    van = _mk_vehicle(user.id, 'Van')
+    _mk_recurring_tax(user.id, car.id, 30)
+    _mk_recurring_tax(user.id, van.id, 5000, currency='JPY', recurrence_type='annual')
+    body = _fleet_buckets(client, user, auth_headers)
+    assert body['converted'] is False and body['rate_status'] == 'missing'
+    assert body['unconverted'] == {'JPY': 5000}
+    first, *known = body['buckets']
+    assert first['projected'] is None and first['over_budget'] is None
+    assert first['breakdown'] == {'tax': None, 'insurance': 0, 'parking': 0}
+    # A client cannot count these flags as a complete annual comparison.
+    assert all(b['projected'] == 30 and b['over_budget'] is True for b in known)
 
 
 def _mk_recurring_permit(user, vehicle_id, next_due_date, recurrence_type='daily'):

@@ -103,6 +103,8 @@ class Backup(db.Model):
 
 # The months a quarterly schedule can fall on.
 QUARTER_MONTHS = (1, 4, 7, 10)
+FIRST_DAY_OF_MONTH = 1
+MONDAY = 0
 
 
 class BackupSchedule(db.Model):
@@ -245,10 +247,25 @@ class BackupSchedule(db.Model):
             self.external_api_key = None
             self.external_path = None
     
+    def scheduled_day(self, year, month):
+        """The day of that month this schedule falls on: the chosen day, or the last day of a shorter month."""
+        import calendar
+        return min(self.day_of_month or FIRST_DAY_OF_MONTH, calendar.monthrange(year, month)[1])
+
+    def is_due_on(self, day):
+        """Whether a run falls on this UTC date. The dispatcher and calculate_next_run agree through scheduled_day."""
+        if self.frequency == 'weekly':
+            return day.weekday() == (self.day_of_week or MONDAY)
+        falls_on_its_day = day.day == self.scheduled_day(day.year, day.month)
+        if self.frequency == 'monthly':
+            return falls_on_its_day
+        if self.frequency == 'quarterly':
+            return day.month in QUARTER_MONTHS and falls_on_its_day
+        return False
+
     def calculate_next_run(self):
         """Calculate the next run date based on frequency."""
         from datetime import timedelta
-        import calendar
         
         now = datetime.now(timezone.utc)
         
@@ -264,14 +281,14 @@ class BackupSchedule(db.Model):
             # Next occurrence on the specified day of month
             year = now.year
             month = now.month
-            day = min(self.day_of_month, calendar.monthrange(year, month)[1])
+            day = self.scheduled_day(year, month)
             
             if now.day >= day:  # Already passed this month
                 month += 1
                 if month > 12:
                     month = 1
                     year += 1
-                day = min(self.day_of_month, calendar.monthrange(year, month)[1])
+                day = self.scheduled_day(year, month)
             
             self.next_run_at = datetime(year, month, day, self.hour)
             
@@ -282,8 +299,7 @@ class BackupSchedule(db.Model):
             # `qm > month`, which excluded the current quarter month and landed a
             # whole quarter late (3 October reported January, not 15 October).
             year = now.year
-            day_this_month = min(self.day_of_month,
-                                 calendar.monthrange(year, now.month)[1])
+            day_this_month = self.scheduled_day(year, now.month)
 
             next_quarter = next(
                 (quarter_month for quarter_month in QUARTER_MONTHS
@@ -296,7 +312,7 @@ class BackupSchedule(db.Model):
                 year += 1
 
             month = next_quarter
-            day = min(self.day_of_month, calendar.monthrange(year, month)[1])
+            day = self.scheduled_day(year, month)
             self.next_run_at = datetime(year, month, day, self.hour)
         
         return self.next_run_at

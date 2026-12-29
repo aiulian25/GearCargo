@@ -19,8 +19,10 @@ dataset needs > 10 entries — we seed 25 and page by 10.
 
 from datetime import date
 
+import pytest
+
 from app import db
-from app.models import User
+from app.models import ParkingEntry, User
 from app.models.fuel import FuelEntry
 from app.models.vehicle import Vehicle
 from app.models.insurance import InsurancePolicy
@@ -114,20 +116,24 @@ def test_all_policies_delivered_once_on_page_one(app, client, auth_headers):
     """Every policy ships on page 1 under `insurance`, and only there (the old
     code emitted policies inline and dropped those past page 1's cut)."""
     with app.app_context():
-        uid, vid, _, policy_ids = _seed()
+        uid, vid, entry_ids, policy_ids = _seed(n_policies=PER_PAGE + 2)
     headers = auth_headers(uid)
 
     p1 = _get(client, headers, vid, 1)
     assert "insurance" in p1
-    assert {r["id"] for r in p1["insurance"]} == set(policy_ids)
+    assert [r["id"] for r in p1["insurance"]] == policy_ids[::-1]
     assert all(r["type"] == "insurance" for r in p1["insurance"])
     assert all(r["currency"] == "USD" for r in p1["insurance"])
     # page-1 `entries` are pure entries — no insurance spliced in
-    assert all(r["type"] != "insurance" for r in p1["entries"])
+    assert [r["id"] for r in p1["entries"]] == entry_ids[:PER_PAGE]
+    assert all(r["type"] == "fuel" for r in p1["entries"])
 
-    p2 = _get(client, headers, vid, 2)
-    assert "insurance" not in p2  # never repeated on later pages
-    assert all(r["type"] != "insurance" for r in p2["entries"])
+    for page in (2, 3):
+        data = _get(client, headers, vid, page)
+        assert "insurance" not in data
+        assert data["total"] == len(entry_ids) + len(policy_ids)
+        assert [r["id"] for r in data["entries"]] == entry_ids[(page - 1) * PER_PAGE:page * PER_PAGE]
+        assert all(r["type"] == "fuel" for r in data["entries"])
 
 
 def test_total_counts_entries_plus_insurance(app, client, auth_headers):
@@ -138,35 +144,87 @@ def test_total_counts_entries_plus_insurance(app, client, auth_headers):
     assert data["total"] == N_ENTRIES + N_POLICIES  # 25 + 3
 
 
-def test_has_next_tracks_entries_only(app, client, auth_headers):
-    """Navigation is driven by entries (all insurance is on page 1), so the
-    page count is ceil(entry_total / per_page) = ceil(25/10) = 3."""
+def test_archived_vehicle_with_policies_but_no_entries(app, client, auth_headers):
     with app.app_context():
-        uid, vid, _, _ = _seed()
+        uid, vid, _, policy_ids = _seed(n_entries=0, n_policies=PER_PAGE + 1)
+        db.session.get(Vehicle, vid).archived = True
+        other = User(username="another", email="another@example.invalid", is_active=True,
+                     password_hash="unused")
+        db.session.add(other)
+        db.session.commit()
+        other_id = other.id
+
+    data = _get(client, auth_headers(uid), vid, 1)
+    assert data["entries"] == []
+    assert [p["id"] for p in data["insurance"]] == policy_ids[::-1]
+    assert data["total"] == len(policy_ids)
+    assert data["pages"] == 1 and not data["has_next"]
+    for kind in ("all", "insurance"):
+        response = client.get(f"/api/vehicles/{vid}/timeline?type={kind}", headers=auth_headers(other_id))
+        assert response.status_code == 404
+
+
+def test_policy_read_failure_does_not_report_an_empty_timeline(app, client, auth_headers, monkeypatch):
+    with app.app_context():
+        uid, vid, _, _ = _seed(n_entries=0, n_policies=1)
+
+    def unavailable(policy):
+        raise RuntimeError("Policy unavailable")
+
+    monkeypatch.setattr(InsurancePolicy, "annualized_premium", property(unavailable))
+    monkeypatch.setitem(app.config, "PROPAGATE_EXCEPTIONS", False)
+    response = client.get(f"/api/vehicles/{vid}/timeline", headers=auth_headers(uid))
+    assert response.status_code == 500
+    assert "entries" not in response.get_json()
+
+
+def test_has_next_tracks_entries_only(app, client, auth_headers):
+    """Policies must not create a third page after exactly two pages of entries."""
+    with app.app_context():
+        uid, vid, _, _ = _seed(n_entries=2 * PER_PAGE)
     headers = auth_headers(uid)
-    assert _get(client, headers, vid, 1)["has_next"] is True
-    assert _get(client, headers, vid, 2)["has_next"] is True
-    assert _get(client, headers, vid, 3)["has_next"] is False
+    first = _get(client, headers, vid, 1)
+    last = _get(client, headers, vid, 2)
+    assert first["pages"] == last["pages"] == 2
+    assert first["has_next"] is True
+    assert last["has_next"] is False
 
 
 def test_filtered_view_has_no_insurance_key(app, client, auth_headers):
     """A type filter (e.g. fuel) paginates only that type and carries no
     insurance payload."""
     with app.app_context():
-        uid, vid, _, _ = _seed()
-    data = _get(client, auth_headers(uid), vid, 1, type_="fuel")
-    assert "insurance" not in data
-    assert data["total"] == N_ENTRIES        # entries only, no policies counted
-    assert all(r["type"] == "fuel" for r in data["entries"])
+        uid, vid, entry_ids, _ = _seed(n_entries=PER_PAGE + 1)
+        db.session.add(ParkingEntry(user_id=uid, vehicle_id=vid, date=date(2026, 2, 1),
+                                    title="Garage", amount=15, parking_type="garage"))
+        db.session.commit()
+    headers = auth_headers(uid)
+    for page, expected in enumerate((entry_ids[:PER_PAGE], entry_ids[PER_PAGE:]), start=1):
+        data = _get(client, headers, vid, page, type_="fuel")
+        assert "insurance" not in data
+        assert data["total"] == len(entry_ids)
+        assert [r["id"] for r in data["entries"]] == expected
+        assert all(r["type"] == "fuel" for r in data["entries"])
 
 
-def test_insurance_only_view_paginates_policies(app, client, auth_headers):
-    """The dedicated insurance view still paginates the policy list in
-    `entries` (unchanged branch) and exposes no separate `insurance` key."""
+@pytest.mark.parametrize("tied_dates", [False, True])
+def test_insurance_only_view_paginates_policies(app, client, auth_headers, tied_dates):
+    """The insurance filter pages policies in `entries`, newest first."""
     with app.app_context():
-        uid, vid, _, policy_ids = _seed()
-    data = _get(client, auth_headers(uid), vid, 1, type_="insurance")
-    assert "insurance" not in data
-    assert data["total"] == N_POLICIES
-    assert {r["id"] for r in data["entries"]} == set(policy_ids)
-    assert all(r["type"] == "insurance" for r in data["entries"])
+        uid, vid, _, policy_ids = _seed(n_entries=1, n_policies=PER_PAGE + 2)
+        newest = policy_ids[::-1]
+        if tied_dates:
+            # Tie policies 1 and 3 across the cutoff. Both precede policy 2.
+            db.session.get(InsurancePolicy, policy_ids[0]).start_date = date(2025, 6, 3)
+            db.session.commit()
+            newest[-2:] = policy_ids[:2]
+    headers = auth_headers(uid)
+    for page, expected in enumerate((newest[:PER_PAGE], newest[PER_PAGE:], []), start=1):
+        data = _get(client, headers, vid, page, type_="insurance")
+        assert "insurance" not in data
+        assert data["total"] == len(policy_ids)
+        assert data["pages"] == 2
+        assert data["has_next"] == (page == 1)
+        assert data["has_prev"] == (page > 1)
+        assert [r["id"] for r in data["entries"]] == expected
+        assert all(r["type"] == "insurance" for r in data["entries"])

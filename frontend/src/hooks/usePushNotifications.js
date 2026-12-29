@@ -6,6 +6,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { pushApi } from '../services/api'
 import { useTranslation } from '../contexts/LanguageContext'
+import { pushTestResult } from '../utils/pushTest'
 
 /**
  * Convert a base64 string to Uint8Array for VAPID key
@@ -265,7 +266,7 @@ export function usePushNotifications() {
   }, [isSubscribed, subscribe, unsubscribe])
 
   /**
-   * Send a test notification
+   * Send a test notification. Resolves to { outcome, sent, total }, or false when the request was refused.
    */
   const sendTestNotification = useCallback(async () => {
     if (!isSubscribed) {
@@ -274,8 +275,8 @@ export function usePushNotifications() {
     }
 
     try {
-      await pushApi.test()
-      return true
+      const response = await pushApi.test()
+      return pushTestResult(response?.data)
     } catch (err) {
       setError(err.message)
       return false

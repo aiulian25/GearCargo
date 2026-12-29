@@ -61,7 +61,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   auth.user = fixtureUser
   authApi.getAvatars.mockResolvedValue({ data: { avatar_history: [] } })
-  authApi.updateProfile.mockResolvedValue({ data: { user: fixtureUser } })
+  auth.updateUser.mockResolvedValue(fixtureUser)
   authApi.changePassword.mockResolvedValue({ data: {} })
   authApi.validatePassword.mockResolvedValue({ data: { strength: 'strong', strength_score: 90, errors: [] } })
   authApi.getSessions.mockResolvedValue({ data: { sessions: [] } })
@@ -131,8 +131,23 @@ it('leaves an untouched or toggled-back profile silently, keeps edits on stay an
   expect(view.router.state.location.pathname).toBe(SIDEBAR_PATH)
 })
 
+it('saves the edited profile once without sending the resolved dashboard layout back', async () => {
+  auth.user = { ...fixtureUser, dashboard_layout: { version: 1, widgets: [], pinned_actions: ['add_fuel'] } }
+  authApi.updateProfile.mockResolvedValueOnce({ data: { user: auth.user } })
+  auth.updateUser.mockResolvedValueOnce({ ...auth.user, currency: EDITED_CURRENCY })
+  const view = mount()
+  await field(view, 'currency', EDITED_CURRENCY)
+  await choose(en.profile.saveChanges)
+  expect(await screen.findByText(en.profile.profileUpdated)).toBeTruthy()
+  expect(authApi.updateProfile).not.toHaveBeenCalled()
+  expect(auth.updateUser).toHaveBeenCalledTimes(1)
+  const [changes] = auth.updateUser.mock.calls[0]
+  expect(changes.currency).toBe(EDITED_CURRENCY)
+  expect(changes).not.toHaveProperty('dashboard_layout')
+})
+
 it('stays guarded after a failed save, releases after a successful one and re-arms for later edits', async () => {
-  authApi.updateProfile.mockRejectedValueOnce({ response: { status: VALIDATION_REFUSAL_STATUS, data: { error: SAVE_REFUSAL } } })
+  auth.updateUser.mockRejectedValueOnce({ response: { status: VALIDATION_REFUSAL_STATUS, data: { error: SAVE_REFUSAL } } })
   const view = mount()
   const currency = await field(view, 'currency', EDITED_CURRENCY)
   await choose(en.profile.saveChanges)
@@ -141,7 +156,7 @@ it('stays guarded after a failed save, releases after a successful one and re-ar
 
   await choose(en.profile.saveChanges)
   expect(await screen.findByText(en.profile.profileUpdated)).toBeTruthy()
-  expect(authApi.updateProfile).toHaveBeenLastCalledWith(expect.objectContaining({ currency: EDITED_CURRENCY }))
+  expect(auth.updateUser).toHaveBeenLastCalledWith(expect.objectContaining({ currency: EDITED_CURRENCY }))
   expect(currency.value).toBe(EDITED_CURRENCY)
   expect(unloadIsBlocked()).toBe(false)
 
@@ -153,14 +168,14 @@ it('stays guarded after a failed save, releases after a successful one and re-ar
 
 it('keeps an edit made while the save is in flight and stays guarded until it is undone', async () => {
   let finishSave
-  authApi.updateProfile.mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve }))
+  auth.updateUser.mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve }))
   const view = mount()
   const currency = await field(view, 'currency', EDITED_CURRENCY)
   await choose(en.profile.saveChanges)
   const distanceUnit = await field(view, 'distance_unit', EDITED_DISTANCE_UNIT)
-  await act(async () => { finishSave({ data: { user: fixtureUser } }) })
+  await act(async () => { finishSave(fixtureUser) })
   expect(await screen.findByText(en.profile.profileUpdated)).toBeTruthy()
-  expect(authApi.updateProfile).toHaveBeenLastCalledWith(
+  expect(auth.updateUser).toHaveBeenLastCalledWith(
     expect.objectContaining({ currency: EDITED_CURRENCY, distance_unit: fixtureUser.distance_unit }))
   expect([currency.value, distanceUnit.value]).toEqual([EDITED_CURRENCY, EDITED_DISTANCE_UNIT])
   expect(unloadIsBlocked()).toBe(true)
@@ -181,7 +196,7 @@ it('releases the guard after a save confirmed in the password-verification modal
   await act(async () => { fireEvent.change(verificationPassword, { target: { value: CURRENT_PASSWORD } }) })
   await choose(en.common.confirm)
   expect(await screen.findByText(en.profile.profileUpdated)).toBeTruthy()
-  expect(authApi.updateProfile).toHaveBeenLastCalledWith(
+  expect(auth.updateUser).toHaveBeenLastCalledWith(
     expect.objectContaining({ name: EDITED_NAME, current_password: CURRENT_PASSWORD }))
   expect(unloadIsBlocked()).toBe(false)
   await leave()
@@ -226,7 +241,7 @@ it('keeps a manual location without saved coordinates clean until a real edit, a
   await choose(en.profile.saveChanges)
   expect(await screen.findByText(en.profile.profileUpdated)).toBeTruthy()
   // The server reads '' as "no coordinate".
-  expect(authApi.updateProfile).toHaveBeenLastCalledWith(
+  expect(auth.updateUser).toHaveBeenLastCalledWith(
     expect.objectContaining({ location_lat: SAVED_LATITUDE, location_lon: '' }))
   expect(unloadIsBlocked()).toBe(false)
   await leave()
@@ -242,7 +257,7 @@ it.each([true, false])('opens Location Settings in manual mode from the location
   const autoDetect = screen.getByRole('checkbox', { name: en.profile.autoDetectLocation })
   expect(autoDetect.checked).toBe(false)
   await waitFor(() => expect(document.activeElement).toBe(locationName))
-  expect(authApi.updateProfile).not.toHaveBeenCalled()
+  expect(auth.updateUser).not.toHaveBeenCalled()
   expect(unloadIsBlocked()).toBe(true)
   expect(view.router.state.location).toMatchObject({ ...LOCATION_SETTINGS_ENTRY, state: null })
 

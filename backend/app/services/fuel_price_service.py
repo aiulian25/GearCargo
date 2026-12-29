@@ -197,7 +197,7 @@ BASELINE_PRICES = {
 }
 
 # Fallback EUR → local-currency exchange rates.
-# These are only used when the live frankfurter.app API is unreachable.
+# For labelled display estimates only. Never cache them as a provider result.
 _EUR_RATES_FALLBACK = {
     'BGN': 1.95583,  # Fixed peg since 1999
     'CZK': 25.3,
@@ -212,59 +212,26 @@ _EUR_RATES_FALLBACK = {
     'USD': 1.08,
 }
 
-# Redis key for caching live currency rates (24-hour TTL)
-_RATES_REDIS_KEY = 'gearcargo:currency_rates'
-_RATES_TTL = 24 * 3600
+def fetch_eur_rates():
+    """Blocking provider call. Only the background exchange-rate worker calls it."""
+    resp = requests.get(
+        'https://api.frankfurter.app/latest',
+        params={'from': 'EUR'},
+        headers={'User-Agent': 'GearCargo/1.0'},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get('base') != 'EUR':
+        raise ValueError('Expected EUR exchange rates')
+    return data['rates']
 
 
-def get_live_eur_rates(app=None):
-    """
-    Return a dict of EUR → foreign currency conversion rates.
+def get_live_eur_rates(app):
+    """Share the same lazy snapshot as the expense ledger."""
+    from app.services.currency import get_rates_cached
+    return get_rates_cached(app)
 
-    Fetch from frankfurter.app (ECB-backed, free, no API key).
-    Result is cached in Redis for 24 hours; falls back to hardcoded
-    approximations if the API and Redis are both unavailable.
-    """
-    # Try Redis cache first
-    if app is not None:
-        r = _redis_client(app)
-        if r:
-            try:
-                raw = r.get(_RATES_REDIS_KEY)
-                if raw:
-                    return json.loads(raw)
-            except Exception:
-                pass
-
-    # Fetch live rates from frankfurter.app (ECB source, free, no key)
-    try:
-        resp = requests.get(
-            'https://api.frankfurter.app/latest',
-            params={'from': 'EUR'},
-            headers={'User-Agent': 'GearCargo/1.0'},
-            timeout=10,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        rates = data.get('rates', {})
-        # API returns X units of each currency per 1 EUR
-        if rates:
-            if app is not None:
-                r = _redis_client(app)
-                if r:
-                    try:
-                        r.setex(_RATES_REDIS_KEY, _RATES_TTL, json.dumps(rates))
-                    except Exception:
-                        pass
-            return rates
-    except Exception as exc:
-        if app is not None:
-            try:
-                app.logger.warning(f'Currency rate fetch failed: {exc}')
-            except Exception:
-                pass
-
-    return _EUR_RATES_FALLBACK
 
 # Country code → country name for the EU Oil Bulletin
 EU_COUNTRY_NAMES = {
@@ -469,6 +436,12 @@ def refresh_all_prices(app):
     updated = 0
     failed = 0
 
+    # Give the shared snapshot a head start during the weekly background
+    # job. A cold bulletin must not record estimated FX as price history.
+    from app.services.exchange_rates import rate_cache
+    cache = rate_cache(app)
+    cache.read()
+
     # Fetch UK first
     try:
         data = _fetch_uk_prices(app)
@@ -484,6 +457,7 @@ def refresh_all_prices(app):
 
     # Fetch EU countries
     try:
+        cache.wait_for_refresh(timeout=10)
         eu_data = _fetch_eu_bulletin_all(app)
         if eu_data:
             for cc, prices in eu_data.items():
@@ -695,7 +669,7 @@ def _fetch_eu_bulletin_all(app):
     We parse it using Python's built-in zipfile + ElementTree — no extra deps.
 
     Prices in the spreadsheet are EUR per 1000 litres; we divide by 1000
-    to get EUR/L, then apply approximate exchange rates for non-EUR countries.
+    to get EUR/L, then use a fresh exchange rate for non-EUR countries.
     """
     try:
         resp = requests.get(EU_BULLETIN_PAGE, headers=FETCH_HEADERS, timeout=20)
@@ -767,6 +741,7 @@ def _parse_eu_bulletin_xlsx(content, app):
     # R4-19: one lookup for the whole bulletin. This used to sit inside the
     # per-country loop, repeating the same Redis read (or rate fetch) for each
     # of the ~27 member states in a single parse.
+    from app.services.currency import rate_metadata
     eur_rates = get_live_eur_rates(app)
 
     # --- Shared strings ---
@@ -880,8 +855,13 @@ def _parse_eu_bulletin_xlsx(content, app):
             local_cc = baseline.get('currency_code', 'EUR')
             local_sym = baseline.get('currency', '\u20ac')
 
-            # Apply local exchange rate so non-EUR users see local currency prices
-            rate = eur_rates.get(local_cc, 1.0)
+            # Only fresh local prices may enter live history. With missing
+            # or estimated FX, let get_prices use its tagged country baseline.
+            rate = 1.0
+            if local_cc != 'EUR':
+                rate = eur_rates.get(local_cc)
+                if not rate or rate_metadata(eur_rates, fx_applied=True)['rate_status'] != 'fresh':
+                    continue
 
             results[cc] = {
                 'currency': local_sym,

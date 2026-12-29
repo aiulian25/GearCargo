@@ -36,7 +36,7 @@ vi.mock('../services/api', () => {
   return {
     vehicleApi: { getAll: answer({ vehicles: [] }), getRecentTransactions: answer({ transactions: [] }) },
     externalApi: { getFuelPrices: answer({ location: 'United Kingdom', country: 'UK', prices: {} }), history: answer({ points: [] }) },
-    insuranceApi: { getActive: answer({ policies: [] }), getExpiring: answer({ policies: [] }) },
+    insuranceApi: { getBadges: answer({ badges: [] }) },
     dueApi: { get: answer({ items: [] }) },
   }
 })

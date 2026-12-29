@@ -1,4 +1,5 @@
 import { useTranslation } from '../../contexts/LanguageContext'
+import ImportRowIssues from './ImportRowIssues'
 
 // Keep the result on screen: a warning toast followed by reload hides recovery gaps.
 export default function BackupImportResult({ result, onRefresh }) {
@@ -9,7 +10,7 @@ export default function BackupImportResult({ result, onRefresh }) {
   return (
     <section className="card p-4 space-y-3" aria-labelledby="backup-import-result" role="status">
       <h3 id="backup-import-result" className="font-semibold">
-        {t(warnings.length ? 'backup.resultReview' : 'backup.importSuccess')}
+        {t(warnings.length ? 'backup.resultReview' : result.review_count || result.error_count ? 'csv.resultReview' : 'backup.importSuccess')}
       </h3>
       {result.source_version && <p className="text-sm text-(--color-text-secondary)">
         {t('backup.resultVersion', { version: result.source_version })}
@@ -22,9 +23,7 @@ export default function BackupImportResult({ result, onRefresh }) {
           </div>
         ))}
       </dl>
-      {result.errors?.length > 0 && <ul className="list-disc pl-5 text-sm">
-        {result.errors.map(issue => <li key={issue.row}>{t('backup.importReview.row')} {issue.row}: {issue.error}</li>)}
-      </ul>}
+      <ImportRowIssues data={result} />
       {warnings.length > 0 && (
         <div className="space-y-2">
           <p className="text-sm font-medium">{t('backup.resultWarnings', { count: warnings.length })}</p>

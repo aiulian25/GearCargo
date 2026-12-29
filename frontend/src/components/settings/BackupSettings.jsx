@@ -5,6 +5,8 @@ import { backupApi } from '../../services/api'
 import toast from 'react-hot-toast'
 import BackupImportResult from './BackupImportResult'
 import ImportReview from './ImportReview'
+import { importErrorText, recurrenceDecision } from '../../utils/importReview'
+import { supportedScheduleFields } from '../../utils/backupSchedule'
 import RestoreProgress from './RestoreProgress'
 import BackupProtectionFields from './BackupProtectionFields'
 import BackupMirrorStatus from './BackupMirrorStatus'
@@ -105,7 +107,7 @@ export default function BackupSettings({ isAdmin = false }) {
   const [lubelogDistanceUnit, setLubelogDistanceUnit] = useState('miles')
   const [sourceVolumeUnit, setSourceVolumeUnit] = useState('')
   const [sourceDistanceUnit, setSourceDistanceUnit] = useState('')
-  // F01 — CSV export/import (fuel/service/repair/tax/parking)
+  // CSV files contain one entry type, even when they span several vehicles.
   const [csvType, setCsvType] = useState('fuel')
   const [csvExporting, setCsvExporting] = useState(false)
   const [csvImporting, setCsvImporting] = useState(false)
@@ -122,27 +124,31 @@ export default function BackupSettings({ isAdmin = false }) {
   const [importReview, setImportReview] = useState(null)
   const [applyingImport, setApplyingImport] = useState(false)
 
-  const reviewImport = async (submit) => {
+  const chargingCsvSupported = typeof status?.charging_writes_enabled === 'boolean'
+  const chargingImportDisabled = importReview?.csvType === 'charging' && !status?.charging_writes_enabled
+
+  const reviewImport = async (submit, selectedCsvType) => {
     setImportResult(null)
     setRestoreFailure(null)
     setImportReview(null)
     const response = await submit({ preview: true, source_label: sourceLabel })
-    setImportReview({ submit, sourceLabel, preview: response.data.preview })
+    setImportReview({ submit, sourceLabel, preview: response.data.preview, csvType: selectedCsvType })
   }
 
   const reviewUpload = (formData, apiMethod) => reviewImport((options) => {
     for (const [key, value] of Object.entries(options)) formData.set(key, String(value))
     return apiMethod(formData)
-  })
+  }, formData.get('type'))
 
   const applyImport = async () => {
-    if (!importReview || applyingImport) return
+    if (!importReview || applyingImport || chargingImportDisabled) return
     setApplyingImport(true)
     try {
       const response = await importReview.submit({
         preview: false, source_label: importReview.sourceLabel,
         preview_token: importReview.preview.preview_token,
         conflict_policy: importReview.preview.conflicts ? 'keep_existing' : 'reject',
+        ...recurrenceDecision(importReview.preview),
       })
       setRestorePassphrase('')
       setImportResult(response.data.imported || response.data)
@@ -153,7 +159,8 @@ export default function BackupSettings({ isAdmin = false }) {
         setImportReview(previous => ({ ...previous, preview: error.response.data.preview }))
       }
       setRestoreFailure(error.response?.data?.recovery || null)
-      toast.error(error.response?.data?.error || t('backup.importFailed'))
+      toast.error(error.response?.data?.code === 'CHARGING_DISABLED' ? t('chargingForm.disabled')
+        : error.response?.data?.error || t('backup.importFailed'))
     } finally {
       setApplyingImport(false)
     }
@@ -427,7 +434,7 @@ export default function BackupSettings({ isAdmin = false }) {
       const protection = protectionOptions(schedule.encryption_enabled, schedulePassphrase,
         scheduleConfirmation, t, schedule.has_backup_passphrase)
       const schedulePayload = {
-        ...schedule,
+        ...supportedScheduleFields(schedule),
         ...(protection.passphrase ? { passphrase: protection.passphrase } : {}),
         // Rows left empty are not destinations: with none filled in, external backup is off.
         external_enabled: enabledDestinations.length > 0,
@@ -614,7 +621,7 @@ export default function BackupSettings({ isAdmin = false }) {
       await reviewUpload(formData, backupApi.importLubelog)
     } catch (error) {
       console.error('LubeLogger import failed:', error)
-      toast.error(error.response?.data?.error || t('backup.lubelogImportFailed') || 'Failed to import LubeLogger data')
+      toast.error(importErrorText(error.response?.data, t) || t('backup.lubelogImportFailed') || 'Failed to import LubeLogger data')
     } finally {
       setImportingLubelog(false)
       event.target.value = ''
@@ -811,7 +818,8 @@ export default function BackupSettings({ isAdmin = false }) {
       </div>
       
       <RestoreProgress active={importing || restoringExternal || applyingImport} failure={restoreFailure} />
-      <ImportReview preview={importReview?.preview} busy={applyingImport} onApply={applyImport} onCancel={() => { setImportReview(null); setRestorePassphrase('') }} />
+      <ImportReview preview={importReview?.preview} csvType={importReview?.csvType} chargingDisabled={chargingImportDisabled}
+        busy={applyingImport} onApply={applyImport} onCancel={() => { setImportReview(null); setRestorePassphrase('') }} />
       <section className="card p-4 space-y-2">
         <label className="block text-sm font-medium">
           {t('backup.importReview.sourceLabel')}
@@ -1022,17 +1030,18 @@ export default function BackupSettings({ isAdmin = false }) {
         </div>
 
         {/* Entry-type selector */}
-        <div className="mb-3">
-          <label className="block text-xs font-medium text-(--color-text-secondary) mb-2">
+        <fieldset className="mb-3 min-w-0" disabled={csvImporting || csvExporting || applyingImport}>
+          <legend className="block text-xs font-medium text-(--color-text-secondary) mb-2">
             {t('backup.csvType') || 'Data type'}
-          </label>
-          <div className="grid grid-cols-3 gap-2">
-            {['fuel', 'service', 'repair', 'tax', 'parking', 'consumable'].map((type) => (
+          </legend>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {['fuel', ...(chargingCsvSupported ? ['charging'] : []), 'service', 'repair', 'tax', 'parking', 'consumable'].map((type) => (
               <button
                 key={type}
                 type="button"
+                aria-pressed={csvType === type}
                 onClick={() => setCsvType(type)}
-                className={`py-2 px-2 rounded-lg text-xs font-medium transition-all ${
+                className={`min-h-11 py-2 px-2 rounded-lg text-xs font-medium transition-all focus-visible:outline-2 ${
                   csvType === type
                     ? 'bg-(--color-accent) text-white'
                     : 'bg-(--color-bg-secondary) text-(--color-text-secondary) hover:bg-(--color-bg-secondary)/80'
@@ -1042,11 +1051,18 @@ export default function BackupSettings({ isAdmin = false }) {
               </button>
             ))}
           </div>
-        </div>
+        </fieldset>
+        {csvType === 'charging' && (
+          <div className="text-sm mb-3 space-y-2 text-(--color-text-secondary) wrap-anywhere">
+            <p>{t('csv.chargingHint')}</p>
+            {!status?.charging_writes_enabled && <p role="status">{t('csv.previewOnly')}</p>}
+          </div>
+        )}
 
         <div className="grid grid-cols-2 gap-2">
           <button
             onClick={handleCsvExport}
+            aria-busy={csvExporting}
             disabled={csvExporting}
             className="py-2.5 px-4 rounded-lg bg-(--color-bg-secondary) text-(--color-text-secondary) hover:bg-(--color-bg-secondary)/80 transition-colors flex items-center justify-center gap-2"
           >
@@ -1057,6 +1073,8 @@ export default function BackupSettings({ isAdmin = false }) {
           </button>
           <button
             onClick={handleCsvImportClick}
+            aria-busy={csvImporting}
+            aria-live="polite"
             disabled={csvImporting || applyingImport}
             className="py-2.5 px-4 rounded-lg bg-(--color-bg-secondary) text-(--color-text-secondary) hover:bg-(--color-bg-secondary)/80 transition-colors flex items-center justify-center gap-2"
           >

@@ -1,14 +1,15 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom'
 import VehicleTires from '../pages/vehicles/VehicleTires'
 import { translations } from '../i18n/translations'
 import { isOfflineWrite } from '../utils/offlinePolicy'
 import { mutationTarget, validMutation } from '../utils/mutationProtocol'
+import { vehicleApi } from '../services/api'
 const api = vi.hoisted(() => ({ list: vi.fn(), create: vi.fn(), update: vi.fn(), event: vi.fn(), reading: vi.fn(), correctEvent: vi.fn(), deleteReading: vi.fn(), delete: vi.fn(), undoEvent: vi.fn() }))
 const toast = vi.hoisted(() => ({ error: vi.fn(), success: vi.fn() }))
 const vehicle = { id: 1, name: 'Winter car', distance_unit: 'miles', current_mileage: 5000 }
-vi.mock('../services/api', () => ({ tireApi: api, vehicleApi: { getById: async () => ({ data: vehicle }) }, consumableApi: { getByVehicle: async () => ({ data: { entries: [], pages: 1 } }) } }))
+vi.mock('../services/api', () => ({ tireApi: api, vehicleApi: { getHeader: vi.fn(async () => ({ data: vehicle })) }, consumableApi: { getByVehicle: async () => ({ data: { entries: [], pages: 1 } }) } }))
 vi.mock('react-hot-toast', () => ({ default: toast }))
 vi.mock('../contexts/LanguageContext', async () => {
   const { createCurrencyFormatter } = await import('../utils/currencyFormat')
@@ -23,6 +24,21 @@ const sample = { id: 2, revision: 1, name: 'Summer', season: 'summer', storage_l
 function mount() { return render(<MemoryRouter initialEntries={['/vehicles/1/tires']}><Routes><Route path="/vehicles/:id/tires" element={<VehicleTires />} /></Routes></MemoryRouter>) }
 beforeEach(() => { vi.clearAllMocks(); api.list.mockResolvedValue({ data: { sets: [sample] } }) })
 afterEach(cleanup)
+it('ignores a late active vehicle header after switching to an archived car', async () => {
+  const first = Promise.withResolvers()
+  vehicleApi.getHeader.mockReturnValueOnce(first.promise)
+    .mockResolvedValueOnce({ data: { id: 2, name: 'Archived car', archived: true } })
+  render(<MemoryRouter initialEntries={['/vehicles/1/tires']}>
+    <Link to="/vehicles/2/tires">Switch vehicle</Link>
+    <Routes><Route path="/vehicles/:id/tires" element={<VehicleTires />} /></Routes>
+  </MemoryRouter>)
+  fireEvent.click(screen.getByText('Switch vehicle'))
+  await screen.findByText('Archived car')
+  await act(async () => first.resolve({ data: vehicle }))
+  expect(vehicleApi.getHeader.mock.calls).toEqual([['1'], ['2']])
+  expect(screen.getByText('Archived car')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Add set' })).toBeNull()
+})
 it('creates four identities and links purchases without posting a new expense', async () => {
   api.list.mockResolvedValue({ data: { sets: [] } }); api.create.mockResolvedValue({ data: sample })
   mount(); fireEvent.click(await screen.findByRole('button', { name: 'Add set' }))

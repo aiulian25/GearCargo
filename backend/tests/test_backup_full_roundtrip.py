@@ -5,6 +5,7 @@ from io import BytesIO
 from pathlib import Path
 
 from app import db
+from app.services.backup_schema import USER_BACKUP_VERSION
 from app.models import (
     User, Vehicle, FuelEntry, ServiceEntry, RepairEntry, TaxEntry, ParkingEntry,
     ConsumableEntry, Reminder, Todo, InsurancePolicy, Attachment,
@@ -168,13 +169,34 @@ def test_all_stored_columns_and_relationships_roundtrip(app, user, tmp_path, mon
     db.session.flush()
     source = {'vehicles': vehicle}
     for kind in ('fuel_entries', 'service_entries', 'repair_entries', 'tax_entries',
-                 'parking_entries', 'consumable_entries', 'insurance_policies',
-                 'reminders', 'todos', 'attachments'):
+                 'parking_entries', 'consumable_entries', 'charging_entries', 'insurance_policies',
+                 'reminders', 'todos', 'inspection_results', 'attachments'):
         model = MODELS[kind]
         values = _stored_values(model, nullable)
         if kind == 'fuel_entries':
             values['receipt_image'] = None  # unused legacy path, explicitly excluded
+        if kind == 'charging_entries':
+            values.update(location_type='home', charger_type='ac', cost_basis='billed',
+                          billed_total=Decimal('0.00'), amount=Decimal('0.00'), currency='GBP',
+                          energy_basis='unknown' if nullable else 'metered',
+                          measurement_point='unknown' if nullable else 'supply')
+            if not nullable:
+                values.update(energy_kwh=Decimal('10.125'), tariff_per_kwh=Decimal('0.125002'),
+                              session_order=1, end_charge_percent=Decimal('100.00'))
+        if kind == 'inspection_results':
+            values.update(checklist_id='summer', season_year=2025, occurrence=1, status='failed',
+                          todo_id=None if nullable else source['todos'].id,
+                          item_id='oil_level' if nullable else 'custom_123456789abc')
+        if kind == 'todos' and not nullable:
+            values.update(estimate_currency='RON', reminder_enabled=True, notification_state={
+                'version': 1, 'occurrence': hashlib.sha256(b'2025-06-07').hexdigest(),
+                'channels': {'email': dict(status='sent', attempts=1, attempted_at='2025-06-07T08:00:00',
+                                           sent_at='2025-06-07T08:00:01')}})
         if kind == 'reminders':
+            # This record is a workshop preparation, so it must retain a
+            # date and has no selected maintenance occurrence. The new
+            # fields are exercised in test_backup_maintenance_reminders.
+            values.update(maintenance_basis=None, maintenance_component=None, due_date=date(2025, 6, 7))
             for field in EXCLUDED_COLUMNS[kind]:
                 if field != 'user_id':
                     values.pop(field, None)
@@ -267,6 +289,8 @@ def test_all_stored_columns_and_relationships_roundtrip(app, user, tmp_path, mon
     assert restored['appointment_tasks'].todo_id == restored['todos'].id
     assert restored['appointment_expenses'].appointment_id == restored['appointments'].id
     assert restored['appointment_expenses'].entry_id == restored['repair_entries'].id
+    assert restored['inspection_results'].vehicle_id == restored['vehicles'].id
+    assert restored['inspection_results'].todo_id == (None if nullable else restored['todos'].id)
     for kind, row in restored.items():
         ignored = set(EXCLUDED_COLUMNS[kind]) | {'id', 'vehicle_id', 'insurance_policy_id',
             'source_service_id', 'document_attachment_id', 'renewed_from_id', 'entry_id', 'ref_id',
@@ -435,6 +459,56 @@ def test_same_named_different_files_and_vehicle_photo_keep_their_hashes(app, use
     assert restored.updated_at == saved_timestamp
 
 
+def test_restored_vehicle_rebuilds_thumbnails_from_original(app, client, user, tmp_path, monkeypatch):
+    from PIL import Image
+    from app.routes import backup
+
+    def backfill():
+        result = app.test_cli_runner().invoke(
+            args=['backfill-vehicle-thumbnails', '--limit', '10', '--after', '0'])
+        assert result.exit_code == 0, result.output
+
+    monkeypatch.setattr(app, 'root_path', str(tmp_path / 'app'))
+    photos = Path(backup.get_uploads_folder()) / 'vehicles'
+    photos.mkdir(parents=True)
+    source = photos / 'car.jpg'
+    Image.new('RGB', (960, 480), 'green').save(source)
+    original = source.read_bytes()
+    vehicle = Vehicle(user_id=user.id, name='Car', photo='/uploads/vehicles/car.jpg')
+    db.session.add(vehicle)
+    db.session.commit()
+    backfill()
+    assert set(vehicle.to_dict()['photo_thumbnails']) == {'128', '640'}
+
+    archive, _ = backup.create_backup_zip(user)
+    with zipfile.ZipFile(archive) as bundle:
+        member = f'uploads/vehicles/{vehicle.id}/car.jpg'
+        assert set(bundle.namelist()) == {'manifest.json', 'backup_data.json', member}
+        assert bundle.read(member) == original
+
+    target = make_target()
+    with app.test_request_context():
+        response = backup.restore_from_zip(target, BytesIO(archive.getvalue()))
+    assert response.status_code == 200, response.get_json()
+    restored = Vehicle.query.filter_by(user_id=target.id).one()
+    assert restored.photo != vehicle.photo
+    assert restored.to_dict()['photo_thumbnails'] == {}
+    before = restored.id, restored.revision, restored.photo, restored.updated_at
+
+    backfill()
+    db.session.refresh(restored)
+    assert (restored.id, restored.revision, restored.photo, restored.updated_at) == before
+    assert (photos / Path(restored.photo).name).read_bytes() == source.read_bytes() == original
+    variants = restored.to_dict()['photo_thumbnails']
+    assert set(variants) == {'128', '640'}
+    for size, url in variants.items():
+        with client.get(url) as response:
+            assert response.status_code == 200
+            with Image.open(BytesIO(response.data)) as image:
+                assert image.format == 'WEBP'
+                assert image.size == (int(size), int(size) // 2)
+
+
 def test_json_export_reports_data_only_and_validates_records(app, client, user, auth_headers):
     headers = auth_headers(user.id)
     vehicle = Vehicle(user_id=user.id, name='Car')
@@ -443,7 +517,7 @@ def test_json_export_reports_data_only_and_validates_records(app, client, user, 
     response = client.post('/api/backup/export', json={'format': 'json'}, headers=headers)
     assert response.status_code == 200
     data = json.loads(response.data)
-    assert data['version'] == '4.8' and data['media_included'] is False
+    assert data['version'] == USER_BACKUP_VERSION and data['media_included'] is False
     assert any(w['code'] == 'media_omitted' for w in data['warnings'])
     # Invalid stored references must not produce a supposedly complete JSON backup.
     other = make_target()

@@ -2,18 +2,20 @@
  * GlobalSearch — full-text search modal
  *
  * Opens on Ctrl+K / Cmd+K or when the search icon in the header is tapped.
- * Searches vehicles, entries (fuel/service/repair/tax/parking) and attachment
- * OCR text via GET /api/search?q=... Results are grouped by category.
+ * Typing searches vehicle records. Enter or the document button includes
+ * scanned text immediately. Users can also include documents on every edit.
  *
  * Accessibility: focus is trapped inside the modal; Escape closes it.
  * Performance: input is debounced 300 ms before sending the API call.
  * Security: the API enforces user-scoped results; this component never echoes
  *           raw HTML — all text is rendered via React (XSS-safe by default).
  */
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { useAuth } from '../../contexts/AuthContext'
 import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import { searchApi } from '../../services/api'
+import { recordPath } from '../../utils/recordLinks'
 
 // ── SVG icon helpers ─────────────────────────────────────────────────────────
 const SearchIcon = () => (
@@ -102,68 +104,99 @@ const TYPE_COLOUR = {
 
 // ── Main component ────────────────────────────────────────────────────────────
 export default function GlobalSearch({ isOpen, onClose }) {
+  const { user } = useAuth()
+  // Each opening and each account owns a fresh query, timer and result set.
+  if (!isOpen || !user) return null
+  return <SearchDialog key={user.id} onClose={onClose} />
+}
+
+function SearchDialog({ onClose }) {
   const { t } = useTranslation()
   const { formatCurrency } = useCurrency()
   const navigate = useNavigate()
+  const panelRef = useRef(null)
   const inputRef = useRef(null)
-  const timerRef = useRef(null)
+  const [includeDocuments, setIncludeDocuments] = useState(false)
+  const [request, setRequest] = useState({ query: '', scope: 'quick' })
+  const [{ loading, results, error, scope }, setSearch] = useState({})
+  const { query } = request
+  const term = query.trim()
+  const searchingDocuments = loading && scope === 'full'
 
-  const [query, setQuery] = useState('')
-  const [loading, setLoading] = useState(false)
-  const [results, setResults] = useState(null) // null = never searched
-  const [error, setError] = useState('')
+  useLayoutEffect(() => {
+    const trigger = document.activeElement
+    inputRef.current.focus()
+    return () => trigger?.focus()
+  }, [])
 
-  // Focus input when modal opens
-  useEffect(() => {
-    if (isOpen) {
-      setTimeout(() => inputRef.current?.focus(), 50)
-    } else {
-      // Reset state on close so next open is clean
-      setQuery('')
-      setResults(null)
-      setError('')
-    }
-  }, [isOpen])
-
-  // Keyboard: Escape closes the modal
-  useEffect(() => {
-    const handler = (e) => {
-      if (e.key === 'Escape' && isOpen) onClose()
-    }
-    window.addEventListener('keydown', handler)
-    return () => window.removeEventListener('keydown', handler)
-  }, [isOpen, onClose])
-
-  // Debounced search — fires 300 ms after the user stops typing
-  const doSearch = useCallback(async (q) => {
-    if (q.length < 2) {
-      setResults(null)
-      setLoading(false)
-      return
-    }
-    setLoading(true)
-    setError('')
-    try {
-      const res = await searchApi.search(q)
-      setResults(res.data.results)
-    } catch (err) {
-      if (err.response?.status === 429) {
-        setError(t('search.rateLimited') || 'Too many requests — please slow down.')
-      } else {
-        setError(t('search.error') || 'Search failed. Please try again.')
+  // Invalidate the previous request on the edit itself, before the next
+  // debounce expires. Even a transport that finishes after abort cannot win.
+  useLayoutEffect(() => {
+    const q = request.query.trim()
+    if (q.length < 2) return
+    const controller = new AbortController()
+    const { signal } = controller
+    const run = async () => {
+      setSearch({ loading: true, scope: request.scope })
+      try {
+        const { data } = await searchApi.search(q, signal, request.scope)
+        // Older servers ignore scope and return the original full response.
+        if (!signal.aborted) setSearch({ results: data.results, scope: data.scope ?? 'full' })
+      } catch (err) {
+        if (signal.aborted) return
+        if (err.code === 'ERR_CANCELED' || err.name === 'AbortError') {
+          setSearch({})
+          return
+        }
+        setSearch({ scope: request.scope, error: err.response?.status === 429 ? 'search.rateLimited' : 'search.error' })
       }
-      setResults(null)
-    } finally {
-      setLoading(false)
     }
-  }, [t])
+    let timer
+    if (request.immediate) run()
+    else timer = setTimeout(run, 300)
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [request])
 
-  const handleInputChange = (e) => {
-    const q = e.target.value
-    setQuery(q)
-    clearTimeout(timerRef.current)
-    timerRef.current = setTimeout(() => doSearch(q.trim()), 300)
+  const startSearch = (query, scope, immediate = false) => {
+    setSearch({})
+    setRequest({ query, scope, immediate })
   }
+
+  const searchDocuments = () => {
+    if (term.length >= 2 && !searchingDocuments) startSearch(query, 'full', true)
+  }
+
+  const changeMode = (event) => {
+    const include = event.target.checked
+    setIncludeDocuments(include)
+    const nextScope = include ? 'full' : 'quick'
+    if (nextScope !== request.scope) startSearch(query, nextScope, true)
+  }
+
+  useEffect(() => {
+    // Focus can fall back to the page when a result disappears.
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        onClose()
+      }
+      if (event.key !== 'Tab') return
+      const panel = panelRef.current
+      const controls = panel.querySelectorAll('input:enabled, button:enabled')
+      const last = controls[controls.length - 1]
+      const edge = event.shiftKey ? inputRef.current : last
+      if (!panel.contains(document.activeElement) || document.activeElement === edge) {
+        event.preventDefault()
+        const target = event.shiftKey ? last : inputRef.current
+        target.focus()
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [onClose])
 
   // Navigate to the appropriate page and close modal
   const goTo = (path) => {
@@ -174,25 +207,17 @@ export default function GlobalSearch({ isOpen, onClose }) {
   const handleVehicleClick = (v) => goTo(`/vehicles/${v.id}`)
   // Deep-link straight to the record on the vehicle Timeline, which scrolls to
   // and briefly highlights ?focus=<id> for its ?type=<type> filter (F49).
-  const handleEntryClick = (e) =>
-    goTo(e.vehicle_id
-      ? `/vehicles/${e.vehicle_id}/timeline?type=${e.type}&focus=${e.id}`
-      : '/vehicles')
-  const handleReminderClick = () => goTo('/reminders')
-  const handleInsuranceClick = (p) =>
-    goTo(p.vehicle_id ? `/vehicles/${p.vehicle_id}/expenses?tab=insurance` : '/vehicles')
-  const handleTodoClick = (td) =>
-    goTo(td.vehicle_id ? `/vehicles/${td.vehicle_id}/expenses?tab=todo` : '/vehicles')
+  const handleEntryClick = (e) => goTo(recordPath({ kind: e.type, id: e.id, vehicleId: e.vehicle_id }))
+  const handleReminderClick = (r) => goTo(recordPath({ kind: 'reminder', id: r.id, vehicleId: r.vehicle_id }))
+  const handleInsuranceClick = (p) => goTo(recordPath({ kind: 'insurance', id: p.id, vehicleId: p.vehicle_id }))
+  const handleTodoClick = (td) => goTo(recordPath({ kind: 'todo', id: td.id, vehicleId: td.vehicle_id }))
   const handleAttachmentClick = (a) => {
     if (a.vehicle_id) {
       // Navigate to the per-vehicle documents page and deep-link directly to
-      // this attachment by appending ?open=<id>.  VehicleDocuments reads this
-      // param on mount and auto-opens the viewer for the specific file.
+      // this attachment, even when the documents page is already open.
       goTo(`/vehicles/${a.vehicle_id}/search?open=${a.id}`)
     }
   }
-
-  if (!isOpen) return null
 
   const hasVehicles = results?.vehicles?.length > 0
   const hasEntries = results?.entries?.length > 0
@@ -201,22 +226,27 @@ export default function GlobalSearch({ isOpen, onClose }) {
   const hasTodos = results?.todos?.length > 0
   const hasAttachments = results?.attachments?.length > 0
   const hasResults = hasVehicles || hasEntries || hasReminders || hasInsurance || hasTodos || hasAttachments
-  const searchedButEmpty = results !== null && !hasResults
+  const searchedButEmpty = results && !hasResults
 
   return (
     /* Backdrop */
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 pt-16 px-4"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 pt-[min(4rem,8dvh)] px-4"
       onClick={onClose}
     >
       {/* Modal panel — stop propagation so clicking inside doesn't close */}
       <div
-        className="w-full max-w-xl bg-(--color-bg-secondary) rounded-2xl shadow-2xl border border-(--color-border) overflow-hidden"
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('search.title')}
+        className="flex flex-col w-full max-w-xl max-h-[88dvh] bg-(--color-bg-secondary) rounded-2xl shadow-2xl border border-(--color-border) overflow-hidden
+          [&_button:focus-visible]:outline-2 [&_button:focus-visible]:-outline-offset-2 [&_button:focus-visible]:outline-(--color-text-primary)"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Search input row */}
         <div className="flex items-center gap-3 px-4 py-3 border-b border-(--color-border)">
-          <span className="text-(--color-text-muted) shrink-0">
+          <span className="text-(--color-text-secondary) shrink-0">
             {loading ? <SpinnerIcon /> : <SearchIcon />}
           </span>
           <input
@@ -224,47 +254,77 @@ export default function GlobalSearch({ isOpen, onClose }) {
             ref={inputRef}
             type="search"
             value={query}
-            onChange={handleInputChange}
-            placeholder={t('search.placeholder') || 'Search vehicles, entries, receipts…'}
-            className="flex-1 bg-transparent text-(--color-text-primary) placeholder-(--color-text-muted) text-base outline-hidden"
+            onChange={event => startSearch(event.target.value, includeDocuments ? 'full' : 'quick')}
+            onKeyDown={event => {
+              if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.repeat) return
+              event.preventDefault()
+              searchDocuments()
+            }}
+            enterKeyHint="search"
+            placeholder={t('search.placeholder')}
+            className="min-w-0 flex-1 bg-transparent text-(--color-text-primary) placeholder-(--color-text-secondary) text-base rounded-sm focus-visible:outline-2 focus-visible:outline-offset-4"
             maxLength={100}
             autoComplete="off"
             autoCorrect="off"
             spellCheck={false}
           />
-          <kbd
-            className="hidden sm:flex items-center gap-1 px-1.5 py-0.5 text-2xs text-(--color-text-muted) border border-(--color-border) rounded-sm"
-            aria-label="Press Escape to close"
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={t('common.close')}
+            className="flex items-center justify-center shrink-0 size-11 -my-2 -mr-2 rounded-lg text-(--color-text-secondary)"
           >
-            Esc
-          </kbd>
+            <kbd className="hidden sm:block px-1.5 py-0.5 text-2xs border border-(--color-border) rounded-sm">Esc</kbd>
+            <span className="sm:hidden text-xl" aria-hidden="true">×</span>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-x-2 px-4 py-1 border-b border-(--color-border) text-sm">
+          <label className="flex items-center gap-2 min-h-11 cursor-pointer">
+            <input type="checkbox" checked={includeDocuments} onChange={changeMode}
+              className="size-4 accent-(--color-accent) focus-visible:outline-2 focus-visible:outline-offset-2" />
+            {t('search.includeAsTyped')}
+          </label>
+          {term.length >= 2 && !includeDocuments && (
+            <button type="button" onClick={searchDocuments} aria-disabled={searchingDocuments}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-(--color-bg-tertiary) hover:bg-(--color-border)
+                min-h-11 w-full sm:w-auto px-3 py-1.5 font-medium aria-disabled:opacity-70">
+              <AttachmentIcon />
+              {t('search.documentAction')}
+              <kbd aria-hidden="true" className="hidden sm:inline">↵</kbd>
+            </button>
+          )}
+        </div>
+
+        {/* Keep the searched scope visible even when there were no matches. */}
+        <div role="status" aria-atomic="true" className="text-sm text-(--color-text-secondary)">
+          {scope && (
+            <p className="px-4 pt-3 text-xs font-medium">
+              {loading && <span>{t('search.loading')} </span>}
+              {scope === 'quick' ? t('search.quickScope') : t('search.fullScope')}
+            </p>
+          )}
+          {searchedButEmpty && <p className="px-4 py-6 text-center">{t('search.noResults')}</p>}
         </div>
 
         {/* Results area */}
-        <div className="max-h-[60vh] overflow-y-auto overscroll-contain">
+        <div className="min-h-0 max-h-[60vh] overflow-y-auto overscroll-contain">
           {/* Error */}
           {error && (
-            <p className="px-4 py-3 text-sm text-red-400">{error}</p>
+            <p role="alert" className="px-4 py-3 text-sm text-red-700 dark:text-red-300">{t(error)}</p>
           )}
 
           {/* Hint before first search */}
-          {!error && results === null && query.length === 0 && (
-            <p className="px-4 py-6 text-sm text-center text-(--color-text-muted)">
-              {t('search.hint') || 'Type to search across all your vehicle data, receipts and notes.'}
+          {term.length === 0 && (
+            <p className="px-4 py-6 text-sm text-center text-(--color-text-secondary)">
+              {t('search.hint')}
             </p>
           )}
 
           {/* Minimum length hint */}
-          {!error && results === null && query.length > 0 && query.length < 2 && (
-            <p className="px-4 py-3 text-sm text-(--color-text-muted)">
+          {term.length === 1 && (
+            <p className="px-4 py-3 text-sm text-(--color-text-secondary)">
               {t('search.minChars') || 'Enter at least 2 characters to search.'}
-            </p>
-          )}
-
-          {/* No results */}
-          {!error && searchedButEmpty && (
-            <p className="px-4 py-6 text-sm text-center text-(--color-text-muted)">
-              {t('search.noResults') || 'No results found.'}
             </p>
           )}
 
@@ -274,7 +334,7 @@ export default function GlobalSearch({ isOpen, onClose }) {
               {/* Vehicles */}
               {hasVehicles && (
                 <section>
-                  <h3 className="px-4 pt-3 pb-1 text-2xs font-semibold uppercase tracking-wider text-(--color-text-muted)">
+                  <h3 className="px-4 pt-3 pb-1 text-2xs font-semibold uppercase tracking-wider text-(--color-text-secondary)">
                     {t('search.groupVehicles') || 'Vehicles'}
                   </h3>
                   {results.vehicles.map((v) => (
@@ -287,7 +347,7 @@ export default function GlobalSearch({ isOpen, onClose }) {
                       <div className="min-w-0 flex-1">
                         <p className="text-sm font-medium text-(--color-text-primary) truncate">{v.name}</p>
                         {(v.make || v.year) && (
-                          <p className="text-xs text-(--color-text-muted) truncate">
+                          <p className="text-xs text-(--color-text-secondary) truncate">
                             {[v.year, v.make, v.model].filter(Boolean).join(' ')}
                             {v.license_plate && ` · ${v.license_plate}`}
                           </p>
@@ -301,7 +361,7 @@ export default function GlobalSearch({ isOpen, onClose }) {
               {/* Entries */}
               {hasEntries && (
                 <section>
-                  <h3 className="px-4 pt-3 pb-1 text-2xs font-semibold uppercase tracking-wider text-(--color-text-muted)">
+                  <h3 className="px-4 pt-3 pb-1 text-2xs font-semibold uppercase tracking-wider text-(--color-text-secondary)">
                     {t('search.groupEntries') || 'Entries'}
                   </h3>
                   {results.entries.map((e) => (
@@ -317,7 +377,7 @@ export default function GlobalSearch({ isOpen, onClose }) {
                         <p className="text-sm font-medium text-(--color-text-primary) truncate">
                           {e.title || t(`entryTypes.${e.type}`) || e.type}
                         </p>
-                        <p className="text-xs text-(--color-text-muted) truncate">
+                        <p className="text-xs text-(--color-text-secondary) truncate">
                           {e.vehicle_name && `${e.vehicle_name} · `}
                           {e.date}
                           {e.amount && ` · ${formatCurrency(e.amount, { currency: e.currency })}`}
@@ -331,19 +391,19 @@ export default function GlobalSearch({ isOpen, onClose }) {
               {/* Reminders */}
               {hasReminders && (
                 <section>
-                  <h3 className="px-4 pt-3 pb-1 text-2xs font-semibold uppercase tracking-wider text-(--color-text-muted)">
+                  <h3 className="px-4 pt-3 pb-1 text-2xs font-semibold uppercase tracking-wider text-(--color-text-secondary)">
                     {t('search.groupReminders') || 'Reminders'}
                   </h3>
                   {results.reminders.map((r) => (
                     <button
                       key={r.id}
-                      onClick={handleReminderClick}
+                      onClick={() => handleReminderClick(r)}
                       className="w-full flex items-center gap-3 px-4 py-2.5 hover:bg-(--color-bg-hover,rgba(255,255,255,0.06)) transition-colors text-left"
                     >
                       <span className="text-amber-400 shrink-0"><ReminderIcon /></span>
                       <div className="min-w-0 flex-1">
                         <p className="text-sm font-medium text-(--color-text-primary) truncate">{r.title}</p>
-                        <p className="text-xs text-(--color-text-muted) truncate">
+                        <p className="text-xs text-(--color-text-secondary) truncate">
                           {r.vehicle_name && `${r.vehicle_name} · `}
                           {r.due_date}
                         </p>
@@ -356,7 +416,7 @@ export default function GlobalSearch({ isOpen, onClose }) {
               {/* Todos */}
               {hasTodos && (
                 <section>
-                  <h3 className="px-4 pt-3 pb-1 text-2xs font-semibold uppercase tracking-wider text-(--color-text-muted)">
+                  <h3 className="px-4 pt-3 pb-1 text-2xs font-semibold uppercase tracking-wider text-(--color-text-secondary)">
                     {t('search.groupTodos') || 'To-dos'}
                   </h3>
                   {results.todos.map((td) => (
@@ -367,10 +427,10 @@ export default function GlobalSearch({ isOpen, onClose }) {
                     >
                       <span className="text-green-400 shrink-0"><TodoIcon /></span>
                       <div className="min-w-0 flex-1">
-                        <p className={`text-sm font-medium truncate ${td.completed ? 'line-through text-(--color-text-muted)' : 'text-(--color-text-primary)'}`}>
+                        <p className={`text-sm font-medium truncate ${td.completed ? 'line-through text-(--color-text-secondary)' : 'text-(--color-text-primary)'}`}>
                           {td.title}
                         </p>
-                        <p className="text-xs text-(--color-text-muted) truncate">
+                        <p className="text-xs text-(--color-text-secondary) truncate">
                           {td.vehicle_name && `${td.vehicle_name} · `}
                           {td.due_date}
                         </p>
@@ -383,7 +443,7 @@ export default function GlobalSearch({ isOpen, onClose }) {
               {/* Insurance */}
               {hasInsurance && (
                 <section>
-                  <h3 className="px-4 pt-3 pb-1 text-2xs font-semibold uppercase tracking-wider text-(--color-text-muted)">
+                  <h3 className="px-4 pt-3 pb-1 text-2xs font-semibold uppercase tracking-wider text-(--color-text-secondary)">
                     {t('search.groupInsurance') || 'Insurance'}
                   </h3>
                   {results.insurance.map((p) => (
@@ -395,7 +455,7 @@ export default function GlobalSearch({ isOpen, onClose }) {
                       <span className="text-teal-400 shrink-0"><InsuranceIcon /></span>
                       <div className="min-w-0 flex-1">
                         <p className="text-sm font-medium text-(--color-text-primary) truncate">{p.provider}</p>
-                        <p className="text-xs text-(--color-text-muted) truncate">
+                        <p className="text-xs text-(--color-text-secondary) truncate">
                           {p.vehicle_name && `${p.vehicle_name} · `}
                           {p.policy_number && `${p.policy_number}`}
                           {p.end_date && ` · ${p.end_date}`}
@@ -409,7 +469,7 @@ export default function GlobalSearch({ isOpen, onClose }) {
               {/* Attachments / OCR */}
               {hasAttachments && (
                 <section>
-                  <h3 className="px-4 pt-3 pb-1 text-2xs font-semibold uppercase tracking-wider text-(--color-text-muted)">
+                  <h3 className="px-4 pt-3 pb-1 text-2xs font-semibold uppercase tracking-wider text-(--color-text-secondary)">
                     {t('search.groupAttachments') || 'Scanned Documents'}
                   </h3>
                   {results.attachments.map((a) => (
@@ -424,12 +484,12 @@ export default function GlobalSearch({ isOpen, onClose }) {
                           {a.filename}
                         </p>
                         {a.ocr_snippet && (
-                          <p className="text-xs text-(--color-text-muted) line-clamp-2 mt-0.5">
+                          <p className="text-xs text-(--color-text-secondary) line-clamp-2 mt-0.5">
                             {a.ocr_snippet}
                           </p>
                         )}
                         {a.vehicle_name && (
-                          <p className="text-xs text-(--color-text-muted)">{a.vehicle_name}</p>
+                          <p className="text-xs text-(--color-text-secondary)">{a.vehicle_name}</p>
                         )}
                       </div>
                     </button>
@@ -441,9 +501,9 @@ export default function GlobalSearch({ isOpen, onClose }) {
         </div>
 
         {/* Footer hint */}
-        <div className="border-t border-(--color-border) px-4 py-2 flex items-center gap-4 text-2xs text-(--color-text-muted)">
-          <span>↵ {t('search.selectHint') || 'to open'}</span>
-          <span>Esc {t('search.closeHint') || 'to close'}</span>
+        <div className="hidden sm:flex border-t border-(--color-border) px-4 py-2 items-center gap-4 text-xs text-(--color-text-secondary)">
+          <span>Tab {t('search.browseHint')}</span>
+          <span>Esc {t('search.closeHint')}</span>
         </div>
       </div>
     </div>

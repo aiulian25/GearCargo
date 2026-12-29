@@ -30,8 +30,9 @@ services:
       - "${APP_BIND_IP:-0.0.0.0}:${APP_PORT:-5000}:5000"
     environment:
       - FLASK_ENV=production
-      # Embedded datastores on loopback. Point these at an external host to run
-      # in dual-mode (the embedded PG/Redis then stay dormant).
+      # Embedded datastores on loopback. A DATABASE_URL / REDIS_URL line in .env does
+      # not change these: for an external host add the override file of DEPLOY.md §15.2
+      # (the embedded PG/Redis then stay dormant).
       - DATABASE_URL=postgresql://gearcargo:${DB_PASSWORD}@127.0.0.1:5432/gearcargo
       - REDIS_URL=redis://:${REDIS_PASSWORD}@127.0.0.1:6379/0
       - RATELIMIT_STORAGE_URL=redis://:${REDIS_PASSWORD}@127.0.0.1:6379/1
@@ -41,6 +42,7 @@ services:
       - REDIS_MAXMEMORY=${REDIS_MAXMEMORY:-128mb}
       - GUNICORN_WORKERS=${GUNICORN_WORKERS:-4}
       - SCHEDULER_ENABLED=${SCHEDULER_ENABLED:-true}
+      - CHARGING_WRITES_ENABLED=${CHARGING_WRITES_ENABLED:-true}
       - OCR_WORKER_ENABLED=${OCR_WORKER_ENABLED:-true}
       - OCR_MAX_CONCURRENCY=${OCR_MAX_CONCURRENCY:-2}
       - OCR_MAX_PENDING=${OCR_MAX_PENDING:-100}
@@ -52,6 +54,11 @@ services:
       - APP_URL=${APP_URL}
       - ADMIN_DOMAIN=${ADMIN_DOMAIN:-}
       - USER_DOMAIN=${USER_DOMAIN:-}
+      # Optional first administrator, created once while the database has no account.
+      # Empty: the first person to register becomes the administrator.
+      - ADMIN_EMAIL=${ADMIN_EMAIL:-}
+      - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
 
       - JWT_SECRET_KEY=${JWT_SECRET_KEY}
       - JWT_ACCESS_TOKEN_EXPIRES=${JWT_ACCESS_TOKEN_EXPIRES:-3600}

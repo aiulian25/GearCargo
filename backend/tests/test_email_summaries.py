@@ -164,6 +164,59 @@ def test_an_amount_with_no_currency_is_left_out_and_the_report_says_so(app, monk
         assert APPROXIMATE_TOTALS_NOTE in render_template_string(MONTHLY_REPORT_TEMPLATE, summary=monthly)
 
 
+@pytest.mark.parametrize('status, phrase', [
+    ('fresh', 'recent exchange rates'),
+    ('stale', 'outdated exchange rates'),
+    ('fallback', 'fallback exchange rates'),
+])
+def test_email_uses_one_labelled_snapshot_per_report(app, monkeypatch, status, phrase):
+    from app.services.exchange_rates import RateSnapshot
+
+    calls = []
+
+    def rates_for(app):
+        calls.append(app)
+        return RateSnapshot(rates={'GBP': .5}, status=status,
+                            fetched_at=None if status == 'fallback' else 1700000000)
+
+    monkeypatch.setattr('app.services.currency.get_rates_cached', rates_for)
+    with app.app_context():
+        user = _make_user('snapshot@example.com')
+        vehicle, _ = _seed(user, entry_currency='EUR')
+        today = utc_today()
+        # Two half-penny conversions must round per entry, just like the ledger.
+        for _ in range(2):
+            db.session.add(FuelEntry(user_id=user.id, vehicle_id=vehicle.id, date=today,
+                                     amount=.01, total_price=.01, liters=1, currency='EUR'))
+        db.session.commit()
+        monthly, vehicles = get_user_monthly_summary(user.id, today.month, today.year)
+        assert calls == [app]
+        assert monthly['grand_total'] == vehicles[0]['total'] == '70.02'
+        assert phrase in render_template_string(MONTHLY_REPORT_TEMPLATE, summary=monthly)
+        weekly = get_user_weekly_summary(user.id)
+        assert calls == [app, app]
+        assert weekly['fuel_spent'] == '20.02'
+        assert phrase in render_template_string(WEEKLY_REPORT_TEMPLATE, summary=weekly)
+
+
+def test_unavailable_rate_excludes_amount_and_flags_whole_email(app, monkeypatch):
+    monkeypatch.setattr('app.services.currency.get_rates_cached', lambda _: {'GBP': .5})
+    with app.app_context():
+        user = _make_user('missing@example.com')
+        vehicle, _ = _seed(user, entry_currency='EUR')
+        today = utc_today()
+        db.session.add(FuelEntry(user_id=user.id, vehicle_id=vehicle.id, date=today,
+                                 amount=7000, total_price=7000, liters=45, currency='JPY'))
+        db.session.commit()
+        weekly = get_user_weekly_summary(user.id)
+        monthly, vehicles = get_user_monthly_summary(user.id, today.month, today.year)
+        assert weekly['fuel_spent'] == monthly['fuel_total'] == '20.00'
+        assert monthly['grand_total'] == vehicles[0]['total'] == '70.00'
+        assert weekly['totals_note'] == monthly['totals_note']
+        assert 'Partial totals' in weekly['totals_note']
+        assert 'excluded' in monthly['totals_note']
+
+
 def test_same_currency_skips_the_rate_lookup(app, monkeypatch):
     """The common single-currency case must not make the scheduled job reach for
     live FX rates (an outbound call it does not need)."""
@@ -176,8 +229,15 @@ def test_same_currency_skips_the_rate_lookup(app, monkeypatch):
 
     with app.app_context():
         user = _make_user('nofx@example.com', currency='GBP')
-        _seed(user, entry_currency='GBP')
+        vehicle, _ = _seed(user, entry_currency='GBP')
+        today = utc_today()
+        db.session.add(FuelEntry(user_id=user.id, vehicle_id=vehicle.id, date=today,
+                                 amount=100, total_price=0, liters=20, currency='JPY'))
+        db.session.commit()
         assert get_user_weekly_summary(user.id)['fuel_spent'] == '40.00'
+        monthly, _ = get_user_monthly_summary(user.id, today.month, today.year)
+        assert monthly['grand_total'] == '140.00'
+        assert monthly['totals_note'] == ''
 
 
 def test_unknown_currency_code_is_not_shown_as_pounds(app):

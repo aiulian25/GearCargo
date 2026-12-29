@@ -1,3 +1,4 @@
+import { REMINDER_STATS_PATH, reminderListPath } from '../utils/reminderUrls'
 import { signInPath } from '../utils/signInReturn'
 import axios from 'axios'
 import toast from 'react-hot-toast'
@@ -37,7 +38,7 @@ api.interceptors.request.use(async config => {
       throw error
     }
   }
-  if (isOfflineWrite(url, config.method.toUpperCase(), window.location.origin) || config._receiptIdentity) {
+  if (config._offlineIdentity || config._receiptIdentity || isOfflineWrite(url, config.method.toUpperCase(), window.location.origin)) {
     const identity = config._offlineIdentity || config._receiptIdentity || getBoundIdentity()
     await requireCurrentIdentity(identity)
     config._offlineIdentity = identity
@@ -241,10 +242,14 @@ export default api
 
 // API helper functions
 export const vehicleApi = {
-  getAll: () => api.get('/vehicles'),
+  getAll: (signal) => api.get('/vehicles', { signal }),
   getArchived: () => api.get('/vehicles/archived'),
   get: (id) => api.get(`/vehicles/${id}`),
   getById: (id) => api.get(`/vehicles/${id}`),
+  getMaintenanceTemplates: (distanceUnit, signal) => api.get('/vehicles/maintenance-templates', {
+    params: { distance_unit: distanceUnit }, signal,
+  }),
+  getHeader: (id) => api.get(`/vehicles/${id}?view=header`),
   create: (data, config) => api.post('/vehicles', data, config),
   update: (id, data, config) => api.put(`/vehicles/${id}`, data, config),
   delete: (id, config) => api.delete(`/vehicles/${id}`, config),
@@ -255,18 +260,26 @@ export const vehicleApi = {
   getCostAnalytics: (id) => api.get(`/vehicles/${id}/cost-analytics`),
   getExpenseSummary: (id, filters) => api.get(`/vehicles/${id}/expenses-summary`, { params: filters }),
   getExpenseRecords: (id, filters) => api.get(`/vehicles/${id}/expense-records`, { params: filters }),
+  getElectricReview: (id, page, entryId) => entryId
+    ? api.get(`/vehicles/${id}/electric-review/${entryId}`)
+    : api.get(`/vehicles/${id}/electric-review`, { params: { page, per_page: 20 } }),
+  reviewElectric: (id, entryId, decision, options) =>
+    api.put(`/vehicles/${id}/electric-review/${entryId}`, decision, options),
   getCurrencyReview: () => api.get('/vehicles/currency-review'),
   resolveCurrencyReview: (currency, action) => api.post('/vehicles/currency-review', { currency, action }),
   // F11 — 12-month forward cost forecast (recurring costs vs budget)
   getForecast: (id, months = 12) => api.get(`/vehicles/${id}/forecast?months=${months}`),
   getHealth: (id) => api.get(`/vehicles/${id}/health`),
+  getMaintenancePreview: (id, signal) => api.get(`/vehicles/${id}/maintenance-preview`, { signal }),
   getWarranties: (id) => api.get(`/vehicles/${id}/warranties`),
   completeHealthAction: (id, data) => api.post(`/vehicles/${id}/health/actions/complete`, data),
   getManual: (id) => api.get(`/vehicles/${id}/manual`),
-  getTimeline: (id, page = 1, type = 'all', perPage = 50) =>
-    api.get(`/vehicles/${id}/timeline?page=${page}&type=${type}&per_page=${perPage}`),
+  getRecentActivity: (id) => api.get(`/vehicles/${id}/recent-activity`),
+  // `focus` asks the first page to resolve one record of that type, wherever it sits in the history.
+  getTimeline: (id, page = 1, type = 'all', perPage = 50, focus = null) =>
+    api.get(`/vehicles/${id}/timeline?page=${page}&type=${type}&per_page=${perPage}${focus ? `&focus=${focus}` : ''}`),
   // Fleet-wide feed of the most recent cost-bearing transactions across all vehicles.
-  getRecentTransactions: (limit = 5) => api.get(`/vehicles/recent-transactions?limit=${limit}`),
+  getRecentTransactions: (limit = 5, signal) => api.get(`/vehicles/recent-transactions?limit=${limit}`, { signal }),
   reorder: (order) => api.post('/vehicles/reorder', { order }),
   updateMileage: (id, mileage, config) => api.post(`/vehicles/${id}/mileage`, { mileage }, config),
   uploadPhoto: (id, file) => {
@@ -337,6 +350,9 @@ export const reconciliationApi = {
 }
 
 export const appointmentApi = {
+  task: todoId => api.get(`/todos/${todoId}`),
+  byTask: (vehicleId, todoId, before, signal) => api.get(
+    `/appointments/by-task?vehicle_id=${vehicleId}&todo_id=${todoId}${before ? '&before=' + before : ''}`, { signal }),
   list: vehicleId => api.get(`/appointments?vehicle_id=${vehicleId}`),
   work: vehicleId => api.get(`/appointments/work?vehicle_id=${vehicleId}`),
   create: (data, options) => api.post('/appointments', data, options),
@@ -367,29 +383,25 @@ export const consumableApi = {
 }
 
 export const reminderApi = {
-  getAll: (options = {}) => {
-    const { vehicleId, status, page = 1 } = options
-    const params = new URLSearchParams({ page })
-    if (vehicleId) params.append('vehicle_id', vehicleId)
-    if (status) params.append('status', status)
-    return api.get(`/reminders?${params}`)
-  },
+  getAll: (options = {}) => api.get(reminderListPath(options)),
   get: (id) => api.get(`/reminders/${id}`),
   create: (data, config) => api.post('/reminders', data, config),
+  // Scheduling checks live service history and never enters the offline queue.
+  saveMaintenance: (data, config) => api.post('/reminders/maintenance', data, config),
   update: (id, data, config) => api.put(`/reminders/${id}`, data, config),
   delete: (id, config) => api.delete(`/reminders/${id}`, config),
   complete: (id, mileage = null, config) => api.post(`/reminders/${id}/complete`,
     mileage !== null && typeof mileage === 'object' ? mileage : { mileage }, config),
   snooze: (id, days, config) => api.post(`/reminders/${id}/snooze`, { days }, config),
   getOverdue: () => api.get('/reminders/overdue'),
-  getStats: () => api.get('/reminders/stats'),
+  getStats: () => api.get(REMINDER_STATS_PATH),
 }
 
 // F4 — unified "Due & Expiring" surface: one ranked feed across every source.
 export const dueApi = {
   // F53 — omit days to follow the user's alert_days_before horizon server-side;
   // pass an explicit number to override.
-  get: (days) => api.get(days != null ? `/due?days=${days}` : '/due'),
+  get: (days, signal) => api.get(days != null ? `/due?days=${days}` : '/due', { signal }),
   // F40 — dismiss one occurrence of an item (reminders flip their native
   // dismissed flag; other kinds store an occurrence-scoped dismissal).
   dismiss: (kind, refId) => api.post('/due/dismiss', { kind, ref_id: refId }),
@@ -398,7 +410,7 @@ export const dueApi = {
 
 // F11 — fleet-wide 12-month cost forecast.
 export const forecastApi = {
-  getFleet: (months = 12) => api.get(`/forecast?months=${months}`),
+  getFleet: (months = 12, signal) => api.get(`/forecast?months=${months}`, { signal }),
 }
 
 export const parkingApi = {
@@ -586,12 +598,20 @@ export const insuranceApi = {
   update: (id, data, config) => api.put(`/insurance/${id}`, data, config),
   delete: (id, config) => api.delete(`/insurance/${id}`, config),
   cancel: (id, config) => api.post(`/insurance/${id}/cancel`, {}, config),
+  getBadges: (signal) => api.get('/insurance/badges', { signal }),
   getActive: () => api.get('/insurance/active'),
   getExpiring: (days = 30) => api.get(`/insurance/expiring?days=${days}`),
 }
 
+const inspectionPath = (list, vehicle) => `/checklists/${list}/inspections/${vehicle}`
 export const checklistApi = {
   getChecklists: () => api.get('/checklists'),
+  getRecommendations: () => api.get('/checklists/recommendations'),
+  getInspection: (list, vehicle, signal, before) => api.get(inspectionPath(list, vehicle),
+    { signal, params: before ? { before } : undefined }),
+  saveInspection: (list, vehicle, data, config) => api.post(inspectionPath(list, vehicle), data, config),
+  createInspectionTask: (list, vehicle, data, config) => api.post(inspectionPath(list, vehicle) + '/task', data, config),
+  resetInspection: (list, vehicle, data, config) => api.post(inspectionPath(list, vehicle) + '/reset', data, config),
   toggleChecklistItem: (checklistId, itemId, completed) => {
     const method = completed ? 'post' : 'delete'
     return api[method](`/checklists/${checklistId}/items/${itemId}`)
@@ -608,17 +628,17 @@ export const checklistApi = {
 }
 
 export const externalApi = {
-  getFuelPrices: (country = 'UK', location = '', lat = null, lon = null, forceRefresh = false) => {
+  getFuelPrices: (country = 'UK', location = '', lat = null, lon = null, forceRefresh = false, signal) => {
     const params = new URLSearchParams({ country })
     if (location) params.append('location', location)
     if (lat) params.append('lat', lat)
     if (lon) params.append('lon', lon)
     if (forceRefresh) params.append('force_refresh', 'true')
-    return api.get(`/external/fuel-prices?${params}`)
+    return api.get(`/external/fuel-prices?${params}`, { signal })
   },
   // F25 — stored weekly national price points (accrued by the Monday refresh).
-  history: (country = 'UK', weeks = 12) =>
-    api.get(`/external/fuel-prices/history?country=${encodeURIComponent(country)}&weeks=${weeks}`),
+  history: (country = 'UK', weeks = 12, signal) =>
+    api.get(`/external/fuel-prices/history?country=${encodeURIComponent(country)}&weeks=${weeks}`, { signal }),
 }
 
 // Attachment/Receipt API
@@ -634,6 +654,8 @@ export const attachmentApi = {
     const searchParams = new URLSearchParams()
     if (params.vehicleId) searchParams.append('vehicle_id', params.vehicleId)
     if (params.entryId) searchParams.append('entry_id', params.entryId)
+    if (params.reminderId) searchParams.append('reminder_id', params.reminderId)
+    if (params.todoId) searchParams.append('todo_id', params.todoId)
     if (params.category) searchParams.append('category', params.category)
     if (params.page) searchParams.append('page', params.page)
     if (params.perPage) searchParams.append('per_page', params.perPage)
@@ -646,6 +668,9 @@ export const attachmentApi = {
     formData.append('file', file)
     if (data.vehicleId) formData.append('vehicle_id', data.vehicleId)
     if (data.entryId) formData.append('entry_id', data.entryId)
+    // A reminder or to-do is not an expense: each has its own key.
+    if (data.reminderId) formData.append('reminder_id', data.reminderId)
+    if (data.todoId) formData.append('todo_id', data.todoId)
     if (data.category) formData.append('category', data.category)
     if (data.description) formData.append('description', data.description)
     if (!uploadIntents.has(file)) uploadIntents.set(file, crypto.randomUUID())
@@ -656,7 +681,8 @@ export const attachmentApi = {
   },
   update: (id, data, config) => api.put(`/attachments/${id}`, data, config),
   delete: (id, config) => api.delete(`/attachments/${id}`, config),
-  download: (id) => api.get(`/attachments/${id}/download`, { responseType: 'blob' }),
+  download: (id, signal) => api.get(`/attachments/${id}/download`, { responseType: 'blob', signal }),
+  downloadClean: (id, signal) => api.get(`/attachments/${id}/clean-download`, { responseType: 'blob', signal }),
   // S20: returns the plain view URL — the browser sends the httpOnly session
   // cookie automatically for same-origin <img>/<iframe> requests.
   getViewUrl: (id) => `/api/attachments/${id}/view`,
@@ -670,7 +696,7 @@ export const attachmentApi = {
     return api.get(`/attachments/expiring?${params}`)
   },
   getStats: () => api.get('/attachments/stats'),
-  getOcr: (id) => api.get(`/attachments/${id}/ocr`),
+  getOcr: (id, signal) => api.get(`/attachments/${id}/ocr`, { signal }),
   retryOcr: (id) => api.post(`/attachments/${id}/ocr/retry`),
 }
 
@@ -816,7 +842,11 @@ export const searchApi = {
   /**
    * Search across vehicles, entries, and attachment OCR text.
    * @param {string} q - search query (2–100 chars)
+   * @param {AbortSignal} [signal] - cancel a superseded search
+   * @param {'quick'|'full'} [scope] - quick omits documents
    * @returns Promise<AxiosResponse<{query, results, total}>>
    */
-  search: (q) => api.get(`/search?q=${encodeURIComponent(q)}`),
+  // Keep the original URL for full reads, including existing offline copies.
+  search: (q, signal, scope = 'full') => api.get(
+    `/search?q=${encodeURIComponent(q)}${scope === 'quick' ? '&scope=quick' : ''}`, { signal }),
 }

@@ -1,7 +1,7 @@
 """
 GearCargo - Generic CSV Import / Export (F01)
 
-Human-readable, Excel-openable CSV export and import for fuel / service / repair /
+Human-readable, Excel-openable CSV export and import for fuel / charging / service / repair /
 tax / parking history. Complements the JSON/ZIP backup (full fidelity) and the
 LubeLog importer (vendor-specific) with a portable, GDPR-friendly format users can
 open in a spreadsheet.
@@ -21,18 +21,25 @@ Design notes
 import csv
 import io
 from datetime import date, datetime
+from decimal import Decimal
+
+from sqlalchemy import null
 
 from app import db
+from app.services.charging import session_cost, validate_session
 from app.services.domain_validation import validate_field
 from app.utils.entryparse import parse_amount, parse_optional_int, InvalidFieldError
+from app.utils.units import distance_unit
 from app.models import (
-    FuelEntry, ServiceEntry, RepairEntry, TaxEntry, ParkingEntry,
+    ChargingEntry, ElectricReview, FuelEntry, ServiceEntry, RepairEntry, TaxEntry, ParkingEntry,
     ConsumableEntry, Vehicle,
 )
+from app.models.fuel import is_pending_electric
 
 # Entry type -> model class. These are the user-facing CSV "types".
 TYPE_MODELS = {
     'fuel': FuelEntry,
+    'charging': ChargingEntry,
     'service': ServiceEntry,
     'repair': RepairEntry,
     'tax': TaxEntry,
@@ -55,6 +62,24 @@ _COMMON = [
 
 # Type-specific columns appended after the common ones.
 _EXTRA = {
+    'charging': [
+        ('distance_unit', '_distance_unit', 'str'),
+        ('energy_kwh', 'energy_kwh', 'float'),
+        ('energy_basis', 'energy_basis', 'str'),
+        ('measurement_point', 'measurement_point', 'str'),
+        ('tariff_per_kwh', 'tariff_per_kwh', 'float'),
+        ('fixed_fee', 'fixed_fee', 'float'),
+        ('billed_total', 'billed_total', 'float'),
+        ('cost_basis', 'cost_basis', 'str'),
+        ('location_type', 'location_type', 'str'),
+        ('site_name', 'site_name', 'str'),
+        ('charger_type', 'charger_type', 'str'),
+        ('end_charge_percent', 'end_charge_percent', 'float'),
+        ('electric_odometer', 'electric_odometer', 'int'),
+        ('session_order', 'session_order', 'int'),
+        ('history_complete', 'history_complete', 'bool'),
+        ('reviewed_electric', '_reviewed_electric', 'bool'),
+    ],
     'fuel': [
         ('liters', 'liters', 'float'),
         ('price_per_liter', 'price_per_liter', 'float'),
@@ -203,8 +228,21 @@ def export_entries_csv(user, entry_type, vehicle_id=None):
     writer = csv.writer(out)
     from app.services.import_identity import native_namespace
     writer.writerow(['source_namespace', 'source_id'] + [header for header, _, _ in cols])
-    for entry in query.all():
-        writer.writerow([native_namespace(user), entry.id] + [_fmt(getattr(entry, attr, None), kind) for _, attr, kind in cols])
+    namespace = native_namespace(user)
+    if entry_type == 'charging':
+        query = (query.join(Vehicle, Vehicle.id == model.vehicle_id).filter(Vehicle.user_id == user.id)
+                 .outerjoin(ElectricReview, ElectricReview.entry_id == model.id)
+                 .add_columns(Vehicle.distance_unit, ElectricReview.entry_id))
+    for record in query.yield_per(256):
+        context = {}
+        if entry_type == 'charging':
+            entry, unit, review_id = record
+            context = {'_distance_unit': unit, '_reviewed_electric': review_id is not None}
+        else:
+            entry = record
+        writer.writerow([namespace, entry.id] + [
+            _fmt(context[attr] if attr in context else getattr(entry, attr, None), kind)
+            for _, attr, kind in cols])
     return out.getvalue()
 
 
@@ -218,10 +256,8 @@ ERROR_SAMPLE_LIMIT = 50
 _TOO_MANY_ROWS = f'CSV has more than {MAX_IMPORT_ROWS:,} rows. Split the file and import each part.'
 
 
-class _RejectedRows:
-    """Counts every rejected row and keeps the first ERROR_SAMPLE_LIMIT, the only ones the report shows.
-
-    Keeping them all cost about 300 bytes a row, for a row that can be two bytes long."""
+class _RowIssues:
+    """Count every issue, retaining only the bounded sample shown in the report."""
 
     def __init__(self):
         self.count = 0
@@ -257,6 +293,70 @@ def _rows_of(reader):
         raise _refusal_of(reader, csv_error) from csv_error
 
 
+_ENERGY_FIELDS = {'energy_kwh', 'kwh', 'energy_basis', 'measurement_point', 'tariff_per_kwh',
+                  'electric_odometer', 'end_charge_percent', 'billed_total'}
+_FUEL_FIELDS = {'liters', 'litres', 'gallons', 'price_per_liter', 'total_price', 'full_tank', 'fuel_type'}
+_UNIT_FIELDS = {'unit', 'energy_unit', 'volume_unit'}
+
+
+def _check_units(row, charging):
+    """An ignored extra column must never turn an energy purchase into fuel or vice versa."""
+    fields = {name.strip().lower() for name, value in row.items() if name and value and value.strip()}
+    units = {value.strip().lower() for name, value in row.items()
+             if name and name.strip().lower() in _UNIT_FIELDS and value and value.strip()}
+    if not charging:
+        if fields & _ENERGY_FIELDS or 'kwh' in units:
+            raise InvalidFieldError('csv.reviewCharging',
+                                    'Use a separate Charging CSV with energy_kwh. Never put kWh in litres.',
+                                    'energy_kwh')
+        return
+    if fields & (_FUEL_FIELDS | {'kwh', 'energy', 'volume'}) or units - {'kwh'}:
+        raise InvalidFieldError('csv.reviewCharging',
+                                'Use energy_kwh for charging. Import liquid fuel separately after checking the units.',
+                                'energy_kwh')
+
+
+def _charge(values, vehicle, reviewed):
+    """Require explicit evidence and derive the amount from the same inputs as a form save."""
+    unit = values.pop('_distance_unit', None)
+    if values.pop('_reviewed_electric', False) or values.get('location_type') == 'unknown':
+        if not reviewed:
+            raise InvalidFieldError('csv.restoreReviewedCharging',
+                                    'Restore reviewed charging records from a personal JSON or ZIP backup '
+                                    'to preserve the original purchase and its review.', 'location_type')
+    if vehicle.archived:
+        raise ValueError('Restore the archived vehicle before importing charging sessions.')
+    if not values.get('location_type') or (not reviewed and not values.get('currency')):
+        raise InvalidFieldError('csv.reviewCharging', 'Specify currency and location_type (home or public).',
+                                'location_type' if not values.get('location_type') else 'currency')
+    if values.get('odometer') is not None or values.get('electric_odometer') is not None:
+        if not distance_unit(unit) or distance_unit(unit) != distance_unit(vehicle.distance_unit):
+            raise InvalidFieldError('csv.reviewCharging',
+                                    'Specify distance_unit and match both odometers to the vehicle unit.',
+                                    'distance_unit')
+    if values.get('electric_odometer') is not None and vehicle.fuel_type != 'plugin_hybrid':
+        raise InvalidFieldError('csv.reviewCharging', 'Only plug-in hybrids can record an electric odometer.',
+                                'electric_odometer')
+    if values.get('energy_kwh') is None and values.get('billed_total') is None:
+        raise InvalidFieldError('csv.reviewCharging', 'Enter energy_kwh or a final billed_total including fees.',
+                                'energy_kwh')
+    if values.get('energy_kwh') is not None and values.get('energy_basis') not in ('metered', 'estimated'):
+        raise InvalidFieldError('csv.reviewCharging', 'Set energy_basis to metered or estimated for energy_kwh.',
+                                'energy_basis')
+    for field, default in (('energy_basis', 'unknown'), ('measurement_point', 'unknown'),
+                           ('charger_type', 'unknown'), ('fixed_fee', Decimal('0.00')),
+                           ('energy_kwh', None), ('tariff_per_kwh', None), ('billed_total', None),
+                           ('electric_odometer', None), ('odometer', None)):
+        values.setdefault(field, default)
+    basis, total = session_cost(energy_kwh=values['energy_kwh'], tariff_per_kwh=values['tariff_per_kwh'],
+                                fixed_fee=values['fixed_fee'], billed_total=values['billed_total'])
+    if values.setdefault('amount', total) != total or values.setdefault('cost_basis', basis) != basis:
+        raise InvalidFieldError('csv.reviewCharging',
+                                'Check amount and cost_basis against billed_total or kWh × tariff plus fixed_fee.',
+                                'amount')
+    validate_session(values, historical=reviewed)
+
+
 def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source_label=None,
                        preview=False, conflict_policy='reject', preview_token=None):
     """Create entries from CSV text. Returns a summary dict:
@@ -271,11 +371,8 @@ def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source
     model = TYPE_MODELS[entry_type]
     header_to_spec = {h: (attr, kind) for h, attr, kind in columns_for(entry_type)}
 
-    # Ownership allowlist — never trust vehicle_id from the file.
-    owned_vehicle_ids = {v.id for v in Vehicle.query.filter_by(user_id=user.id).all()}
-
     from app.services.backup_schema import PreparedBackup
-    from app.services.import_identity import ImportPlan, digest, namespace_for, lock_imports
+    from app.services.import_identity import ImportPlan, digest, namespace_for, lock_imports, native_namespace
     if merge_mode not in ('merge', 'replace'):
         raise ValueError('Unsupported merge mode.')
     file_key = digest(csv_text)
@@ -284,10 +381,31 @@ def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source
     rows, source_keys = [], {}
     reader = csv.DictReader(io.StringIO(csv_text))
     header = _header_of(reader)
-    if header is None or 'vehicle_id' not in header or 'date' not in header:
+    charging = entry_type == 'charging'
+    if charging and header:
+        # Never silently drop a renamed price or fee when a spreadsheet
+        # changes capitalization or adds spaces around a column name.
+        header = [h.strip().lower() for h in header]
+        if len(set(header)) != len(header):
+            raise ValueError('Duplicate charging columns. Keep one column per field and review the units.')
+        reader.fieldnames = header
+    if not header or 'vehicle_id' not in header or 'date' not in header:
         raise ValueError("CSV must include at least 'vehicle_id' and 'date' columns")
-
-    rejected = _RejectedRows()
+    if charging and not preview:
+        lock_imports(user.id)
+    # Keep vehicle ownership, units and archive state stable through charging writes.
+    vehicles = Vehicle.query.filter_by(user_id=user.id)
+    if charging and not preview:
+        vehicles = vehicles.order_by(Vehicle.id).populate_existing().with_for_update(key_share=True)
+    owned = {v.id: v for v in vehicles}
+    if charging:
+        native = native_namespace(user)
+        # A charge originating in an electric review can replay on its original
+        # account. A CSV alone cannot establish or transport that review.
+        reviewed = {str(item.id) for item in db.session.query(ChargingEntry.id).join(
+            ElectricReview, ElectricReview.entry_id == ChargingEntry.id).filter(ChargingEntry.user_id == user.id)}
+    rejected = _RowIssues()
+    gaps = set()
     total = 0
 
     # enumerate from 2: row 1 is the header line (for human-friendly error rows)
@@ -295,16 +413,20 @@ def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source
         total += 1
         if total > MAX_IMPORT_ROWS:
             raise ValueError(_TOO_MANY_ROWS)
+        vehicle_id = None
         try:
             vid_raw = (row.get('vehicle_id') or '').strip()
             if not vid_raw:
                 rejected.add({'row': line_no, 'error': 'missing vehicle_id'})
                 continue
             vehicle_id = validate_field(model, 'vehicle_id', vid_raw)
-            if vehicle_id not in owned_vehicle_ids:
+            if vehicle_id not in owned:
                 rejected.add({'row': line_no, 'error': f'unknown or unauthorized vehicle_id {vehicle_id}'})
                 continue
 
+            if charging and (None in row or None in row.values()):
+                raise ValueError('Check the charging column count and use a decimal point for prices and kWh.')
+            _check_units(row, charging)
             kwargs = {}
             empty_fields = []
             for header, raw in row.items():
@@ -319,36 +441,63 @@ def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source
                     if parsed is None:
                         empty_fields.append(attr)
                     else:
-                        kwargs[attr] = validate_field(model, attr, parsed)
+                        if attr == 'fuel_type' and is_pending_electric(parsed):
+                            parsed = 'electric'
+                        exact = charging and (field_kind == 'float' or attr == 'location_type')
+                        kwargs[attr] = validate_field(model, attr, parsed, exact=exact)
                 except InvalidFieldError as exc:
                     exc.field = attr
                     raise
 
             if not kwargs.get('date'):
-                rejected.add({'row': line_no, 'error': 'missing or invalid date'})
-                continue
+                raise ValueError('missing or invalid date')
 
             source_id = (row.get('source_id') or '').strip()
             source_namespace = (row.get('source_namespace') or '').strip() or namespace
             if len(source_id) > 160 or len(source_namespace) > 160:
                 raise ValueError('Source identity is too long.')
+            if charging:
+                _charge(kwargs, owned[vehicle_id], source_namespace == native and source_id in reviewed)
+                empty_fields = [key for key in empty_fields if key not in kwargs and not key.startswith('_')]
             source_keys[(kind, line_no)] = ((source_namespace, source_id) if source_id else
                                           ('csv:' + entry_type + ':file:' + file_key, str(line_no)))
             rows.append(dict(id=line_no, vehicle_id=vehicle_id, _empty_fields=empty_fields, **kwargs))
         except Exception as ex:  # noqa: BLE001 — per-row isolation
+            if charging and vehicle_id in owned:
+                gaps.add(vehicle_id)
             issue = {'row': line_no, 'error': str(ex)[:200]}
             if isinstance(ex, InvalidFieldError):
                 issue.update(field=ex.field, message_key=ex.message_key)
+                if charging and ex.message_key == 'validation.invalidValue':
+                    issue.update(message_key='csv.reviewCharging',
+                                 error=f'Check {ex.field} against the exported charging CSV and the original bill.')
             rejected.add(issue)
 
     prepared = PreparedBackup('csv', {kind: rows}, {}, [], False, namespace=namespace,
                               batch_key=digest({'format': kind, 'file': file_key, 'namespace': namespace}),
                               import_format='csv', source_keys=source_keys)
-    if not preview:
+    if not charging and not preview:
         lock_imports(user.id)
     plan = ImportPlan(user, prepared)
+    reviews = _RowIssues()
+    if charging:
+        gaps.update(item['row']['vehicle_id'] for item in plan.actions.values() if item['action'] == 'conflict')
+    for item in plan.actions.values():
+        row = item['row']
+        if item['action'] != 'create':
+            continue
+        if entry_type == 'fuel' and is_pending_electric(row.get('fuel_type')):
+            reviews.add(dict(row=row['id'], field='fuel_type', message_key='csv.reviewElectric',
+                             error='Check the receipt in Expenses → Review electric fuel records before using '
+                                   'this quantity as kWh or litres.'))
+        if row['vehicle_id'] in gaps and row.get('history_complete'):
+            reviews.add(dict(row=row['id'], field='history_complete', message_key='csv.reviewCoverage',
+                             error='Some charges were skipped. Reconfirm coverage on this session after review.'))
+    feedback = dict(error_count=rejected.count, errors=rejected.samples,
+                    review_count=reviews.count, reviews=reviews.samples)
+    plan.preview.update(feedback)
     if preview:
-        return {'preview': {**plan.preview, 'error_count': rejected.count, 'errors': rejected.samples}}
+        return {'preview': plan.preview}
     plan.validate_apply(conflict_policy, preview_token)
     plan.begin(conflict_policy)
     created = skipped = kept = 0
@@ -359,6 +508,18 @@ def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source
         entry = decision['target']
         if decision['action'] == 'create':
             entry = model(user_id=user.id, **{key: value for key, value in row.items() if key != 'id' and not key.startswith('_')})
+            if charging:
+                vehicle = owned[entry.vehicle_id]
+                if entry.vehicle_id in gaps and entry.history_complete:
+                    # Preserve the source in the plan, without certifying a partial import.
+                    entry.history_complete = None
+                if entry.odometer is not None and entry.odometer > (vehicle.current_mileage or 0):
+                    vehicle.current_mileage = entry.odometer
+                vehicle.health_score = vehicle.health_computed_at = vehicle.cost_per_km = None
+            elif entry_type == 'fuel' and entry.pending_electric and not row.get('currency'):
+                # Unverified electric purchases may have no source currency.
+                # The normal input default would assign the owner's current one.
+                entry.currency = null()
             db.session.add(entry)
             db.session.flush()
             affected_vehicles.add(entry.vehicle_id)
@@ -374,4 +535,4 @@ def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source
             recalculate_efficiencies(vehicle_id, user.id)
     db.session.commit()
     return {**plan.result(), 'created': created, 'new_records': created, 'skipped': skipped,
-            'skipped_conflicts': kept, 'error_count': rejected.count, 'errors': rejected.samples, 'total': total}
+            'skipped_conflicts': kept, **feedback, 'total': total}

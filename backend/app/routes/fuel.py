@@ -2,15 +2,18 @@
 GearCargo - Fuel Entry Routes
 """
 
-from app.services.mutations import mutation_endpoint, commit_mutation
+from itertools import chain
 
 from flask import Blueprint, request, jsonify, current_app
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.orm import selectinload
 
 from app import db
+from app.services.mutations import mutation_endpoint, commit_mutation
 from app.models import Vehicle, FuelEntry, Entry
+from app.models.fuel import is_pending_electric
 from app.routes.auth import token_required
+from app.routes.reviewed_receipt import expense_source
 from app.utils.entryparse import (
     REQUIRED_FIELD_KEY,
     InvalidFieldError,
@@ -21,7 +24,7 @@ from app.utils.entryparse import (
     parse_optional_amount,
     parse_optional_int,
 )
-from app.services.currency import sum_to_display, get_rates_cached
+from app.services.currency import sum_to_display, to_display, get_rates_cached, rate_metadata
 from app.services.fuel_efficiency import measurement_statuses, measurement_warnings, recalculate_efficiencies
 from app.utils.timeutils import utc_today
 
@@ -66,7 +69,7 @@ def get_fuel_entries(current_user):
     per_page = max(1, min(request.args.get('per_page', 20, type=int), 100))
     
     query = FuelEntry.query.join(Vehicle).filter(
-        Vehicle.user_id == current_user.id
+        Vehicle.user_id == current_user.id, FuelEntry.user_id == current_user.id
     )
     
     if vehicle_id:
@@ -76,10 +79,10 @@ def get_fuel_entries(current_user):
     # R4-15: batch the attachments the rows serialize — one query for the
     # page instead of one per entry.
     entries = query.options(selectinload(FuelEntry.attachments)) \
-        .order_by(FuelEntry.date.desc()).paginate(
+        .order_by(FuelEntry.date.desc(), FuelEntry.id.desc()).paginate(
         page=page, per_page=per_page, error_out=False
     )
-    statuses = measurement_statuses(current_user.id, list({entry.vehicle_id for entry in entries.items}))
+    statuses = measurement_statuses(current_user.id, entries.items)
 
     return jsonify({
         'entries': [_entry_payload(entry, statuses.get(entry.id)) for entry in entries.items],
@@ -95,16 +98,15 @@ def get_fuel_entries(current_user):
 def create_fuel_entry(current_user):
     """Create a new fuel entry."""
     data = request.get_json()
-    
-    # Validate vehicle ownership
-    vehicle = Vehicle.query.filter_by(
-        id=data.get('vehicle_id'),
-        user_id=current_user.id
-    ).first()
-    
-    if not vehicle:
-        return jsonify({'error': 'Vehicle not found'}), 404
-    
+    vehicle, receipt, error = expense_source(current_user.id, data)
+    if error:
+        return error
+    # Old forms can omit the label and inherit it from the vehicle. Never
+    # reinterpret those litres as a new charging session or a liquid fill.
+    if is_pending_electric(data.get('fuel_type') or vehicle.fuel_type):
+        return jsonify(error='Record electricity in kWh using the charging form.',
+                       code='CHARGING_REQUIRED', message_key='chargingForm.useCharging'), 400
+
     # Validate required fields
     if data.get('liters', data.get('volume')) in (None, ''):
         return jsonify({'error': 'Fuel amount (liters) is required',
@@ -138,7 +140,12 @@ def create_fuel_entry(current_user):
     except InvalidFieldError as invalid:
         payload, status = invalid_field_response(invalid)
         return jsonify(payload), status
-    
+
+    if receipt is not None and (
+            data.get('total_price', data.get('total_cost')) in (None, '')
+            or total_price <= 0 or liters <= 0 or (price_per_liter is not None and price_per_liter <= 0)):
+        return jsonify({'error': 'Check the saved receipt and reviewed fuel fields.'}), 400
+
     entry = FuelEntry(
         user_id=current_user.id,
         vehicle_id=vehicle.id,
@@ -160,6 +167,9 @@ def create_fuel_entry(current_user):
     if entry.odometer and entry.odometer > (vehicle.current_mileage or 0):
         vehicle.current_mileage = entry.odometer
 
+    if receipt is not None:
+        receipt.category = 'receipt'
+        entry.attachments.append(receipt)
     db.session.add(entry)
     db.session.flush()
     # Recompute only this fill's full-to-full window. Existing stale history
@@ -184,13 +194,13 @@ def get_fuel_entry(current_user, entry_id):
     """Get a specific fuel entry."""
     entry = FuelEntry.query.join(Vehicle).filter(
         FuelEntry.id == entry_id,
-        Vehicle.user_id == current_user.id
+        Vehicle.user_id == current_user.id, FuelEntry.user_id == current_user.id
     ).first()
     
     if not entry:
         return jsonify({'error': 'Entry not found'}), 404
 
-    statuses = measurement_statuses(current_user.id, [entry.vehicle_id])
+    statuses = measurement_statuses(current_user.id, [entry])
     return jsonify(_entry_payload(entry, statuses.get(entry.id)))
 
 
@@ -201,14 +211,21 @@ def update_fuel_entry(current_user, entry_id):
     """Update a fuel entry."""
     entry = FuelEntry.query.join(Vehicle).filter(
         FuelEntry.id == entry_id,
-        Vehicle.user_id == current_user.id
+        Vehicle.user_id == current_user.id, FuelEntry.user_id == current_user.id
     ).first()
     
     if not entry:
         return jsonify({'error': 'Entry not found'}), 404
     
+    if entry.pending_electric:
+        return jsonify(error='Confirm the original fuel type and quantity in electric fuel review.',
+                       code='ELECTRIC_REVIEW_REQUIRED'), 409
+
     data = request.get_json()
-    
+    if is_pending_electric(data.get('fuel_type')):
+        return jsonify(error='A fuel purchase cannot be relabelled electric here.',
+                       code='ELECTRIC_REVIEW_REQUIRED', message_key='chargingForm.useCharging'), 409
+
     # Parsed up front so a rejected field cannot leave the earlier ones already
     # applied — this handler used to assign field by field as it went, and the
     # mileage/efficiency recalculation below then made the half-write durable
@@ -281,7 +298,7 @@ def delete_fuel_entry(current_user, entry_id):
     """Delete a fuel entry."""
     entry = FuelEntry.query.join(Vehicle).filter(
         FuelEntry.id == entry_id,
-        Vehicle.user_id == current_user.id
+        Vehicle.user_id == current_user.id, FuelEntry.user_id == current_user.id
     ).first()
     
     if not entry:
@@ -306,8 +323,11 @@ def delete_fuel_entry(current_user, entry_id):
 def get_fuel_stations(current_user):
     """Per-station price insights from the user's own fill history (F26).
 
-    One grouped query (top 15 stations by visit count) + a bounded loop for
-    each station's last paid price. When a vehicle_id is given, its fuel type
+    One grouped query (top 15 groups by visit count) + one query for every
+    group's last paid price. A group is a station in one recorded
+    currency: prices in different currencies are never averaged together, and
+    only a group in the benchmark's currency is compared with it.
+    When a vehicle_id is given, its fuel type
     is compared against the current national average (cached by the fuel-price
     service); delta_vs_national_pct is omitted when no live price is available
     (baseline fallback data is never used as a comparison basis).
@@ -317,6 +337,8 @@ def get_fuel_stations(current_user):
     def _scope(q):
         q = q.join(Vehicle, FuelEntry.vehicle_id == Vehicle.id).filter(
             Vehicle.user_id == current_user.id,
+            FuelEntry.user_id == current_user.id,
+            ~FuelEntry.pending_electric,
             FuelEntry.station.isnot(None),
             FuelEntry.station != '',
             FuelEntry.price_per_liter.isnot(None),
@@ -325,14 +347,15 @@ def get_fuel_stations(current_user):
             q = q.filter(FuelEntry.vehicle_id == vehicle_id)
         return q
 
+    recorded_currency = func.nullif(FuelEntry.currency, '')
     rows = (
         _scope(db.session.query(
             FuelEntry.station,
+            recorded_currency,
             func.count(FuelEntry.id),
             func.avg(FuelEntry.price_per_liter),
-            func.max(FuelEntry.date),
         ))
-        .group_by(FuelEntry.station)
+        .group_by(FuelEntry.station, recorded_currency)
         .order_by(func.count(FuelEntry.id).desc())
         .limit(15)
         .all()
@@ -359,23 +382,31 @@ def get_fuel_stations(current_user):
             except Exception as e:
                 current_app.logger.debug(f'fuel stations: national price unavailable: {e}')
 
+    # The newest paid fill of every group, in one read however many groups there are.
+    newest_first = func.row_number().over(
+        partition_by=(FuelEntry.station, recorded_currency),
+        order_by=(FuelEntry.date.desc(), FuelEntry.id.desc()))
+    ranked = _scope(db.session.query(
+        FuelEntry.station.label('station'), recorded_currency.label('currency'),
+        FuelEntry.price_per_liter.label('price_per_liter'), FuelEntry.date.label('date'),
+        newest_first.label('position'))).subquery()
+    latest_fills = db.session.query(ranked).filter(ranked.c.position == 1).all() if rows else []
+    latest_by_group = {(fill.station, fill.currency): fill for fill in latest_fills}
+
     stations = []
-    for name, fills, avg_price, _last_date in rows:
-        last = (
-            _scope(FuelEntry.query)
-            .filter(FuelEntry.station == name)
-            .order_by(FuelEntry.date.desc(), FuelEntry.id.desc())
-            .first()
-        )
+    for name, currency, fills, avg_price in rows:
+        last = latest_by_group.get((name, currency))
         avg_val = round(float(avg_price), 3) if avg_price is not None else None
         item = {
             'name': name,
+            'currency': currency,
             'fills': int(fills),
             'avg_price': avg_val,
             'last_price': float(last.price_per_liter) if last and last.price_per_liter else None,
             'last_date': last.date.isoformat() if last and last.date else None,
         }
-        if national_price and avg_val:
+        comparable = currency is not None and currency == currency_code
+        if national_price and avg_val and comparable:
             item['delta_vs_national_pct'] = round(
                 (avg_val - national_price) / national_price * 100, 1)
         stations.append(item)
@@ -396,17 +427,20 @@ def get_fuel_stats(current_user):
     # M9: aggregate in the DB (grouped SQL) instead of loading the vehicle's
     # entire fuel history into worker memory. Same F28 currency handling — the
     # per-currency cost sums are just sourced from SQL now.
-    filters = [Vehicle.user_id == current_user.id]
+    filters = [Vehicle.user_id == current_user.id, FuelEntry.user_id == current_user.id]
     if vehicle_id:
         filters.append(FuelEntry.vehicle_id == vehicle_id)
 
     display_ccy = (getattr(current_user, 'currency', None) or 'GBP').upper()
 
-    # Count + litre total in one row (no FX involved for volume).
-    entry_count, total_liters = (
+    # Unverified electric rows still count as fuel expenses. Neither their
+    # stored quantity nor unit price is a known liquid measurement.
+    cost = func.coalesce(FuelEntry.total_price, FuelEntry.amount)
+    entry_count, total_liters, unpriced = (
         db.session.query(
             func.count(FuelEntry.id),
-            func.coalesce(func.sum(FuelEntry.liters), 0),
+            func.coalesce(func.sum(case((~FuelEntry.pending_electric, FuelEntry.liters))), 0),
+            func.count(FuelEntry.id) - func.count(cost),
         )
         .join(Vehicle).filter(*filters)
         .one()
@@ -424,43 +458,62 @@ def get_fuel_stats(current_user):
             'display_currency': display_ccy,
             'converted': True,
             'fx_applied': False,
+            'unconverted': {},
+            **rate_metadata({}),
         })
 
-    # F28 — per-currency cost sums grouped in SQL, then converted into the
-    # display currency before adding. Re-fold by upper-cased currency exactly as
-    # the old row loop did (so 'eur'/'EUR' merge into one bucket).
+    # Keep the arithmetic mean of nonzero unit prices, but convert each
+    # currency's numerator before adding. Volume and counts need no rates.
+    unit_price = case((~FuelEntry.pending_electric, func.nullif(FuelEntry.price_per_liter, 0)))
+    currency = func.upper(FuelEntry.currency)
     ccy_rows = (
         db.session.query(
-            FuelEntry.currency,
-            func.coalesce(func.sum(FuelEntry.total_price), 0),
+            currency,
+            func.coalesce(func.sum(cost), 0),
+            func.sum(unit_price),
+            func.count(unit_price),
         )
         .join(Vehicle).filter(*filters)
-        .group_by(FuelEntry.currency)
+        .group_by(currency)
         .all()
     )
-    per_ccy = {}
-    for ccy, amt in ccy_rows:
-        k = ccy.upper() if ccy else None
-        per_ccy[k] = per_ccy.get(k, 0.0) + float(amt or 0)
     rates = get_rates_cached(current_app._get_current_object())
+    unconverted = {}
+    # Display amounts already have cent precision. Round foreign fill-ups
+    # individually just like the ledger, streaming only those two columns.
+    local = [(ccy, amt) for ccy, amt, _, _ in ccy_rows if not ccy or ccy == display_ccy]
+    foreign = ()
+    if len(local) != len(ccy_rows):
+        foreign = (db.session.query(currency, cost).select_from(FuelEntry)
+                   .join(Vehicle).filter(*filters, currency != display_ccy, currency != '')
+                   .yield_per(500))
     total_cost, converted, fx_applied = sum_to_display(
-        list(per_ccy.items()), display_ccy, rates)
+        chain(local, foreign), display_ccy, rates, unconverted=unconverted)
+    # Unit prices have three decimals. Keep that precision until after division.
+    price_sum, price_count = 0.0, 0
+    for ccy, _, prices, count in ccy_rows:
+        if not count:
+            continue
+        fx_applied |= bool(ccy and prices and ccy != display_ccy)
+        price, ok = to_display(prices, ccy, display_ccy, rates)
+        if not ok:
+            converted = False
+            price_count = 0
+            break
+        price_sum += price
+        price_count += count
+    avg_ppl = price_sum / price_count if price_count else None
 
-    # Consumption weights measured windows by canonical kilometres; unit prices
-    # retain their existing arithmetic-average contract.
+    # Consumption weights measured windows by canonical kilometres.
     from app.services.fuel_efficiency import weighted_efficiency_query
     avg_eff = weighted_efficiency_query(*filters)
-    avg_ppl = (
-        db.session.query(func.avg(FuelEntry.price_per_liter))
-        .join(Vehicle)
-        .filter(*filters, FuelEntry.price_per_liter.isnot(None), FuelEntry.price_per_liter != 0)
-        .scalar()
-    )
 
     return jsonify({
         'total_cost': total_cost,
         'total_liters': float(total_liters or 0),
         'entry_count': entry_count,
+        **({'unpriced_count': unpriced, 'unpriced_fuel_count': unpriced, 'cost_complete': False}
+           if unpriced else {}),
         'avg_efficiency': float(avg_eff) if avg_eff is not None else None,
         'efficiency_unit': 'L/100km',
         'volume_unit': 'liters',
@@ -468,6 +521,8 @@ def get_fuel_stats(current_user):
         'display_currency': display_ccy,
         'converted': converted,      # False → an amount had no currency or no usable FX rate
         'fx_applied': fx_applied,    # True → amounts crossed currencies
+        'unconverted': unconverted,
+        **rate_metadata(rates, converted=converted, fx_applied=fx_applied),
     })
 
 
@@ -478,7 +533,7 @@ def get_recent_fuel(current_user):
     limit = request.args.get('limit', 5, type=int)
     
     entries = FuelEntry.query.join(Vehicle).filter(
-        Vehicle.user_id == current_user.id
+        Vehicle.user_id == current_user.id, FuelEntry.user_id == current_user.id
     ).options(selectinload(FuelEntry.attachments)) \
         .order_by(FuelEntry.date.desc()).limit(limit).all()
     

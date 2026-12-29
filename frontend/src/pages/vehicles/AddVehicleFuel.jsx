@@ -1,22 +1,24 @@
+import { Navigate } from 'react-router-dom'
 import { localDate } from '../../utils/dateFormat'
 import useExpenseNavigation from '../../hooks/useExpenseNavigation'
-import { readPrivateNavigationState } from '../../utils/privateNavigation'
-import toast from 'react-hot-toast'
 import { saveExpenseWithReceipt } from '../../utils/receiptExpense'
-import { useMutationIntent } from '../../hooks/useMutationIntent'
+import EnergySource, { LiquidFuelOptions } from '../../components/vehicles/EnergySource'
+import VehicleRecordForm from '../../components/vehicles/VehicleRecordForm'
 import { useState, useEffect, useRef } from 'react'
-import { useParams, useSearchParams, useLocation } from 'react-router-dom'
+import { reviewedFuel } from '../../utils/reviewedFuel'
+import { getBoundIdentity } from '../../utils/offlineIdentity'
+import { sameIdentity } from '../../utils/offlinePolicy'
 import { isOfflineWriteError, announceOfflineSaved } from '../../utils/offlineWrite'
 import { useForm } from 'react-hook-form'
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges'
-import { fuelApi, vehicleApi } from '../../services/api'
+import { fuelApi } from '../../services/api'
 import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import { useAuth } from '../../contexts/AuthContext'
 import {
   normalizeDistanceUnit, litersToDisplayVolume,
   pricePerLiterToDisplay, volumeUnitLabel, fuelFormPayload, editedFuelTotal,
 } from '../../utils/fuelEconomy'
-import { ODOMETER_HINT_ID, announceFuelWarnings, belowLatestReadingHint } from '../../utils/fuelMeasurement'
+import { electricReviewPath, pendingElectric, ODOMETER_HINT_ID, announceFuelWarnings, belowLatestReadingHint } from '../../utils/fuelMeasurement'
 import ReceiptUpload from '../../components/ReceiptUpload'
 import ScanReceiptBanner from '../../components/ui/ScanReceiptBanner'
 
@@ -41,38 +43,61 @@ const Icons = {
 }
 
 export default function AddVehicleFuel() {
-  const mutation = useMutationIntent()
-  const { id: vehicleId } = useParams()
-  const [searchParams] = useSearchParams()
-  const editId = searchParams.get('edit')
+  return <VehicleRecordForm acceptReceipt="fuel" form={FuelEditor} getRecord={fuelApi.get} />
+}
+
+function FuelEditor(props) {
+  if (pendingElectric(props.entry)) return <Navigate to={electricReviewPath(props.vehicleId, props.editId)} replace />
+  return props.editId ? <FuelForm {...props} /> : <EnergySource {...props} form={FuelForm} />
+}
+
+function FuelForm({ vehicleId, editId, vehicle, entry, mutation, prefill, owner,
+  sourceControls, onDirtyChange, onSavingChange }) {
   const isEditMode = !!editId
   const navigate = useExpenseNavigation(vehicleId)
-  const { t } = useTranslation()
+  const { t, language } = useTranslation()
   const { user } = useAuth()
   const { currency, symbolFor } = useCurrency()
   
-  const initialValues = useRef(null)
-  const originalEntry = useRef(null)
-  const [vehicle, setVehicle] = useState(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState('')
-  const [isLoading, setIsLoading] = useState(true)
   const [receiptFile, setReceiptFile] = useState(null)
-  const [existingAttachments, setExistingAttachments] = useState([])
-  const [uploadedAttachmentId, setUploadedAttachmentId] = useState(null)
+  const receipt = prefill?.receipt
+  // Keep the conversion and field labels on the same unit throughout review.
+  const [review] = useState(() => receipt && reviewedFuel(receipt, user))
+  const unitLabel = volumeUnitLabel(review?.displayUnit ?? user, t)
+  const [confirmed, setConfirmed] = useState(false)
+  const saving = useRef(false)
+  const [uploadedAttachmentId, setUploadedAttachmentId] = useState(receipt?.attachmentId ?? null)
   const [enteredOdometer, setEnteredOdometer] = useState('')
 
-  const { register, handleSubmit, watch, setValue, reset, formState: { errors, isDirty } } = useForm({
-    defaultValues: {
-      date: localDate(),
-      mileage: '',
-      liters: '',
-      price_per_liter: '',
-      total_cost: '',
-      currency: currency.code,
+  // Keep the original displayed values for notes-only edits and unit conversion.
+  const [initialValues] = useState(() => entry ? {
+    date: entry.date ? entry.date.split('T')[0] : localDate(),
+    mileage: entry.odometer ?? '',
+    // F27 — stored litres shown in the user's volume unit.
+    liters: entry.liters != null
+      ? Math.round(litersToDisplayVolume(entry.liters, user) * 100) / 100 : '',
+    price_per_liter: entry.price_per_liter != null
+      ? Math.round(pricePerLiterToDisplay(entry.price_per_liter, user) * 1000) / 1000 : '',
+    total_cost: entry.total_price ?? '',
+    currency: entry.currency || currency.code,
+    is_full_tank: entry.full_tank ?? true,
+    fuel_type: entry.fuel_type || '',
+    station_name: entry.station || '',
+    notes: entry.notes || '',
+  } : null)
+  const { register, handleSubmit, watch, setValue, formState: { errors, isDirty } } = useForm({
+    defaultValues: initialValues ?? {
+      date: prefill?.date || localDate(),
+      mileage: receipt ? '' : vehicle.current_mileage || '',
+      liters: review?.volumeInput ?? '',
+      price_per_liter: review?.priceInput ?? '',
+      total_cost: prefill?.amount ?? '',
+      currency: prefill?.currency || currency.code,
       is_full_tank: true,
       fuel_type: '',
-      station_name: '',
+      station_name: prefill?.vendor || '',
       notes: '',
     }
   })
@@ -80,95 +105,46 @@ export default function AddVehicleFuel() {
   
   const liters = watch('liters')
   const pricePerLiter = watch('price_per_liter')
+  const difference = review?.read({ liters, price_per_liter: pricePerLiter, total_cost: watch('total_cost') }).difference
+  const money = amount => amount.toLocaleString(language, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
   
   // Opening an edit must not replace stored totals with rounded display math.
   useEffect(() => {
-    if (isEditMode && !initialValues.current) return
+    if (receipt) return
     const total = editedFuelTotal({ liters, price_per_liter: pricePerLiter }, user,
-      initialValues.current, originalEntry.current)
+      initialValues, entry)
     if (total != null) setValue('total_cost', total)
-  }, [liters, pricePerLiter, setValue, isEditMode, user])
+  }, [liters, pricePerLiter, setValue, initialValues, entry, user, receipt])
 
-  useEffect(() => {
-    const fetchData = async () => {
-      try {
-        // Fetch vehicle
-        const vehicleRes = await vehicleApi.getById(vehicleId)
-        setVehicle(vehicleRes.data)
-        
-        // If edit mode, fetch the entry
-        if (isEditMode) {
-          const entryRes = await fuelApi.get(editId)
-          const entry = entryRes.data
-          mutation.capture(entry)
-          
-          originalEntry.current = entry
-          const displayed = {
-            date: entry.date ? entry.date.split('T')[0] : localDate(),
-            mileage: entry.odometer ?? '',
-            // F27 — stored litres shown in the user's volume unit.
-            liters: entry.liters != null
-              ? Math.round(litersToDisplayVolume(entry.liters, user) * 100) / 100 : '',
-            price_per_liter: entry.price_per_liter != null
-              ? Math.round(pricePerLiterToDisplay(entry.price_per_liter, user) * 1000) / 1000 : '',
-            total_cost: entry.total_price ?? '',
-            currency: entry.currency || currency.code,
-            is_full_tank: entry.full_tank ?? true,
-            fuel_type: entry.fuel_type || '',
-            station_name: entry.station || '',
-            notes: entry.notes || '',
-          }
-          initialValues.current = displayed
-          reset(displayed)
-          
-        } else {
-          // Pre-fill mileage from current vehicle mileage for new entries
-          if (vehicleRes.data.current_mileage) {
-            setValue('mileage', vehicleRes.data.current_mileage)
-          }
-        }
-      } catch (error) {
-        console.error('Failed to fetch data:', error)
-        navigate('/vehicles')
-      } finally {
-        setIsLoading(false)
-      }
-    }
-    
-    fetchData()
-  }, [vehicleId, editId, isEditMode, navigate, setValue, reset, mutation])
-
-  // Opened from a bank statement row: start from its date, amount, currency and vendor.
-  const location = useLocation()
-  useEffect(() => {
-    const st = readPrivateNavigationState(location.state)
-    if (!st || isEditMode) return
-    const d = st.prefill || {}
-    if (d.date) setValue('date', d.date, { shouldDirty: true })
-    if (d.currency) setValue('currency', d.currency, { shouldDirty: true })
-    if (d.amount != null) setValue('total_cost', String(d.amount), { shouldDirty: true })
-    if (d.vendor) setValue('station_name', d.vendor, { shouldDirty: true })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
-  const markSaved = useUnsavedChanges(isDirty || receiptFile || uploadedAttachmentId)
+  const changed = Boolean(isDirty || receiptFile || (uploadedAttachmentId && !receipt))
+  const markSaved = useUnsavedChanges(changed || prefill)
+  useEffect(() => { onDirtyChange?.(changed) }, [changed, onDirtyChange])
+  useEffect(() => { onSavingChange?.(isSubmitting) }, [isSubmitting, onSavingChange])
 
   const onSubmit = async (data) => {
+    if (saving.current || (receipt && (!confirmed || !sameIdentity(owner, getBoundIdentity())))) return
+    saving.current = true
     setIsSubmitting(true)
     setError('')
     
     try {
       const payload = {
-        ...fuelFormPayload(data, user, isEditMode ? initialValues.current : null),
+        ...fuelFormPayload(data, user, initialValues),
         vehicle_id: parseInt(vehicleId),
+      }
+      if (receipt) {
+        const values = review.read(data)
+        payload.liters = values.liters
+        payload.price_per_liter = values.price_per_liter
+        payload.receipt_attachment_id = receipt.attachmentId
+        payload.receipt_revision = receipt.revision
       }
       
       // Receipt saves go through the service worker and return no server body.
       let response = null
       if (receiptFile || uploadedAttachmentId) {
-        const result = await saveExpenseWithReceipt({ resource: 'fuel', editId,
+        await saveExpenseWithReceipt({ resource: 'fuel', editId,
           payload, config: mutation.options(), file: receiptFile, attachmentId: uploadedAttachmentId })
-        if (result.receiptPending) toast(t('pwa.sync.receipts.savedPending'), { duration: 8000 })
       } else if (isEditMode) {
         response = await fuelApi.update(editId, payload, mutation.options())
       } else {
@@ -188,7 +164,9 @@ export default function AddVehicleFuel() {
       // Prefer the server's message_key so the reason (malformed date,
       // non-numeric litres, price or odometer) is shown in the user's own language.
       const data = err.response?.data
-      setError((data?.message_key && t(data.message_key))
+      saving.current = false
+      setError((err.message === 'RECEIPT_ALREADY_QUEUED' && t('receiptReview.pending'))
+        || (data?.message_key && t(data.message_key))
         || data?.error
         || err.message
         || t('addFuel.error')
@@ -198,33 +176,12 @@ export default function AddVehicleFuel() {
     }
   }
   
-  const fuelTypes = [
-    { value: '', label: t('addFuel.fuelTypeDefault') || 'Default' },
-    { value: 'petrol_95', label: t('addFuel.petrol95') || 'Petrol 95' },
-    { value: 'petrol_98', label: t('addFuel.petrol98') || 'Petrol 98' },
-    { value: 'petrol_100', label: t('addFuel.petrol100') || 'Petrol 100' },
-    { value: 'diesel', label: t('addFuel.diesel') || 'Diesel' },
-    { value: 'diesel_premium', label: t('addFuel.dieselPremium') || 'Premium Diesel' },
-    { value: 'lpg', label: t('addFuel.lpg') || 'LPG' },
-    { value: 'electric', label: t('addFuel.electric') || 'Electric (kWh)' },
-  ]
-
   const declaredDistanceUnit = vehicle?.distance_unit && (normalizeDistanceUnit(vehicle.distance_unit) === 'miles' ? 'mi' : 'km')
   const distUnit = declaredDistanceUnit || t('units.unknown')
   // While editing, the latest reading may be this fill's own or a later fill's, so every older fill would warn; the save response still reports a regression.
   const latestReading = isEditMode ? null : vehicle?.current_mileage
   const odometerHint = belowLatestReadingHint(enteredOdometer, latestReading, declaredDistanceUnit, t)
 
-  if (isLoading) {
-    return (
-      <div className="p-4">
-        <div className="skeleton h-12 rounded-xl mb-4" />
-        <div className="skeleton h-40 rounded-xl mb-4" />
-        <div className="skeleton h-40 rounded-xl" />
-      </div>
-    )
-  }
-  
   return (
     <div className="pb-4">
       {/* Header */}
@@ -238,18 +195,20 @@ export default function AddVehicleFuel() {
           </h1>
           <p className="text-xs text-(--color-text-secondary)">{vehicle?.name}</p>
         </div>
-        <button 
+        {!receipt && <button
           onClick={handleSubmit(onSubmit)}
           disabled={isSubmitting}
           className="btn btn-primary btn-sm"
         >
           {isSubmitting ? Icons.spinner : (t('common.save') || 'Save')}
-        </button>
+        </button>}
       </div>
       
-      <form onSubmit={handleSubmit(onSubmit)} className="p-4 space-y-4">
-        {error && (
-          <div className="bg-red-500/10 border border-red-500/20 text-red-500 px-4 py-3 rounded-xl text-sm">
+      {sourceControls}
+      <form onSubmit={handleSubmit(onSubmit)} className="p-4 space-y-4"
+        onChange={event => { if (receipt && event.target.id !== 'confirm_receipt') setConfirmed(false) }}>
+        {error && !receipt && (
+          <div role="alert" className="bg-red-500/10 border border-red-500/20 text-red-500 px-4 py-3 rounded-xl text-sm">
             {error}
           </div>
         )}
@@ -267,6 +226,16 @@ export default function AddVehicleFuel() {
           </div>
         </div>
         
+        {receipt && (
+          <div className="card space-y-1 text-sm">
+            <p className="font-semibold">{t('receiptReview.source')} · {money(Number(prefill.amount))} {prefill.currency}</p>
+            <p>{t('receiptReview.attached')}</p>
+            {receipt.fuelVolume && <p>{t('receiptReview.fuelVolume')} · {receipt.fuelVolume} {volumeUnitLabel({ volume_unit: receipt.unit }, t)}</p>}
+            {receipt.unitPrice && <p>{t('receiptReview.unitPrice')} · {receipt.unitPrice} {prefill.currency}/{volumeUnitLabel({ volume_unit: receipt.unit }, t)}</p>}
+          </div>
+        )}
+
+        <fieldset className="min-w-0 space-y-4" disabled={!!receipt && isSubmitting}>
         {/* Date & Odometer */}
         <div className="card space-y-4">
           <div className="grid grid-cols-2 gap-3">
@@ -280,27 +249,29 @@ export default function AddVehicleFuel() {
                 {...register('date', { required: t('addFuel.dateRequired') || 'Date is required' })}
                 className="input"
               />
+              {errors.date && <p role="alert" className="text-xs text-red-500 mt-1">{errors.date.message}</p>}
             </div>
             
             <div>
               <label htmlFor="mileage" className="block text-xs text-(--color-text-muted) mb-1">
-                {t('addFuel.odometer') || 'Odometer'} ({distUnit}) *
+                {t('addFuel.odometer') || 'Odometer'} ({distUnit}) {!receipt && !isEditMode && '*'}
               </label>
               <input
                 id="mileage"
                 type="number" inputMode="decimal"
                 {...register('mileage', {
-                  required: !isEditMode && (t('addFuel.mileageRequired') || 'Mileage is required'),
+                  required: !receipt && !isEditMode && (t('addFuel.mileageRequired') || 'Mileage is required'),
+                  validate: value => !receipt || value === '' || (Number.isInteger(+value) && +value <= 2147483647) || t('addFuel.invalidMileage'),
                   min: { value: 0, message: t('addFuel.invalidMileage') || 'Invalid mileage' },
                   // Checked on blur: every prefix of a normal reading is below the latest one.
                   onBlur: event => setEnteredOdometer(event.target.value),
                 })}
                 aria-describedby={ODOMETER_HINT_ID}
                 className="input"
-                placeholder="0"
+                placeholder={receipt ? t('addFuel.optional') : '0'}
               />
               {errors.mileage && (
-                <p className="text-xs text-red-500 mt-1">{errors.mileage.message}</p>
+                <p role="alert" className="text-xs text-red-500 mt-1">{errors.mileage.message}</p>
               )}
               <p id={ODOMETER_HINT_ID} role="status" aria-live="polite" className="text-xs text-amber-700 dark:text-amber-400 mt-1 empty:mt-0">
                 {odometerHint}
@@ -318,56 +289,67 @@ export default function AddVehicleFuel() {
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label htmlFor="liters" className="block text-xs text-(--color-text-muted) mb-1">
-                {volumeUnitLabel(user, t)} *
+                {unitLabel} *
               </label>
               <input
                 id="liters"
                 type="number" inputMode="decimal"
-                step="0.01"
+                step={receipt ? '0.001' : '0.01'}
                 {...register('liters', {
                   required: !isEditMode && (t('addFuel.litersRequired') || 'Liters is required'),
+                  validate: (_, values) => !review || review.read(values).validVolume || t('addFuel.invalidAmount'),
                   min: { value: 0, message: t('addFuel.invalidAmount') || 'Invalid amount' }
                 })}
                 className="input"
                 placeholder="0.00"
               />
               {errors.liters && (
-                <p className="text-xs text-red-500 mt-1">{errors.liters.message}</p>
+                <p role="alert" className="text-xs text-red-500 mt-1">{errors.liters.message}</p>
               )}
             </div>
             
             <div>
               <label htmlFor="price_per_liter" className="block text-xs text-(--color-text-muted) mb-1">
-                {t('addFuel.pricePerUnit', { unit: volumeUnitLabel(user, t) })} ({entryCurrencySymbol}) *
+                {t('addFuel.pricePerUnit', { unit: unitLabel })} ({entryCurrencySymbol}) {!receipt && !isEditMode && '*'}
               </label>
               <input
                 id="price_per_liter"
                 type="number" inputMode="decimal"
                 step="0.001"
                 {...register('price_per_liter', { 
-                  required: !isEditMode && (t('addFuel.priceRequired') || 'Price is required')
+                  required: !receipt && !isEditMode && (t('addFuel.priceRequired') || 'Price is required'),
+                  validate: (_, values) => !review || review.read(values).validPrice || t('addFuel.invalidAmount'),
                 })}
                 className="input"
-                placeholder="0.000"
+                placeholder={receipt ? t('addFuel.optional') : '0.000'}
               />
               {errors.price_per_liter && (
-                <p className="text-xs text-red-500 mt-1">{errors.price_per_liter.message}</p>
+                <p role="alert" className="text-xs text-red-500 mt-1">{errors.price_per_liter.message}</p>
               )}
             </div>
           </div>
           
           <div>
             <label htmlFor="total_cost" className="block text-xs text-(--color-text-muted) mb-1">
-              {t('addFuel.totalCost') || 'Total Cost'} ({entryCurrencySymbol})
+              {t('addFuel.totalCost') || 'Total Cost'} ({entryCurrencySymbol}){receipt && ' *'}
             </label>
             <input
               id="total_cost"
               type="number" inputMode="decimal"
               step="0.01"
-              {...register('total_cost')}
-              className="input bg-(--color-bg-tertiary)"
-              placeholder={t('addFuel.calculatedAuto') || 'Calculated automatically'}
+              {...register('total_cost', {
+                validate: (_, values) => !review || review.read(values).validTotal || t('addFuel.invalidAmount'),
+              })}
+              className={receipt ? 'input' : 'input bg-(--color-bg-tertiary)'}
+              placeholder={receipt ? '0.00' : (t('addFuel.calculatedAuto') || 'Calculated automatically')}
+              aria-describedby={difference ? 'receipt_discrepancy' : undefined}
             />
+            {errors.total_cost && <p role="alert" className="text-xs text-red-500 mt-1">{errors.total_cost.message}</p>}
+            {difference && <p id="receipt_discrepancy" role="status"
+              className="mt-2 rounded-lg p-3 bg-amber-500/10 text-sm text-amber-800 dark:text-amber-300">
+              {t('receiptReview.difference', { calculated: money(difference.calculated),
+                delta: money(difference.delta), currency: prefill.currency })}
+            </p>}
           </div>
           
           <div className="flex items-center gap-3">
@@ -395,9 +377,7 @@ export default function AddVehicleFuel() {
                 {t('addFuel.fuelType') || 'Fuel Type'}
               </label>
               <select id="fuel_type" {...register('fuel_type')} className="input">
-                {fuelTypes.map(type => (
-                  <option key={type.value} value={type.value}>{type.label}</option>
-                ))}
+                <LiquidFuelOptions original={entry?.fuel_type} />
               </select>
             </div>
             
@@ -408,6 +388,7 @@ export default function AddVehicleFuel() {
               <input
                 id="station_name"
                 type="text"
+                maxLength={receipt ? 100 : undefined}
                 {...register('station_name')}
                 className="input"
                 placeholder={t('addFuel.optional') || 'Optional'}
@@ -429,8 +410,23 @@ export default function AddVehicleFuel() {
           </div>
         </div>
         
+        {receipt && <div className="card space-y-3">
+          <label htmlFor="confirm_receipt" className="flex min-h-11 items-center gap-3 text-sm cursor-pointer">
+            <input id="confirm_receipt" type="checkbox" checked={confirmed} className="w-5 h-5 shrink-0"
+              aria-describedby={difference ? 'receipt_discrepancy' : undefined}
+              onChange={event => setConfirmed(event.target.checked)} />
+            {t('receiptReview.confirm')}
+          </label>
+          {error && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p>}
+          <button type="submit" className="btn btn-primary w-full min-h-11"
+            disabled={!confirmed || isSubmitting}>
+            {isSubmitting ? Icons.spinner : t('common.save')}
+          </button>
+        </div>}
+        </fieldset>
+
         {/* Receipt Upload + OCR Scan Banner */}
-        <div className="card">
+        {!receipt && <div className="card">
           <ReceiptUpload
             durableDraft
             selectedFile={receiptFile}
@@ -444,7 +440,7 @@ export default function AddVehicleFuel() {
             vehicleId={parseInt(vehicleId)}
             onUploadComplete={(id) => setUploadedAttachmentId(id)}
           />
-        </div>
+        </div>}
       </form>
     </div>
   )

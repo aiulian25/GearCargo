@@ -15,6 +15,18 @@ Open **Settings → Sync status → Review drafts** to inspect unsent changes. E
 
 The last-sync timestamp records a successful server acknowledgment, including an idempotent replay of an already committed operation. Registering a future sync event, an empty replay and failed requests do not advance it. Counts and timestamps survive reloads.
 
+### Charging changes
+
+The [charging form](CHARGING.md#save-a-charge-offline) checks whether
+the active worker supports charging. Older workers require an online
+save. For a conflicting edit or deletion, compare the stored charge with
+the draft before approving the new revision. The vehicle, charge and
+reviewed receipt references stay fixed. A new bill replaces the estimate
+in the same session. Review the charge first if a photo is waiting for
+that change. A later conflict on the [receipt link](RECEIPT_DRAFTS.md#charging-receipts)
+keeps the file available separately. Changing accounts closes the review
+panel and clears open confirmations.
+
 ## Worker and storage contract
 
 `GearCargoMutationIdentity` schema 2 adds a durable `pending` table alongside the existing identity state and quarantine. Queue metadata is version 3. A pending request stays in IndexedDB throughout its network attempt. Successful removal and the committed timestamp share one transaction; rejection moves the full sanitized request to quarantine transactionally. Recovery uses a row version to reject stale edits.

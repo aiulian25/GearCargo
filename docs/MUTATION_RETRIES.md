@@ -5,8 +5,28 @@ repairs, taxes, parking, consumables, insurance, reminders, todos and attachment
 It also applies to reminder completion/snooze, todo completion/reopening,
 recurring tax/parking/insurance cancellation, vehicle archive/restore and mileage.
 Permanent vehicle deletion continues to use the separate online deletion recovery
-workflow. Account, admin, import, backup, photo, OCR and checklist actions
-are not generic replayable record writes.
+workflow. Account checklist edits, administration, imports, backups, photos and
+OCR use separate workflows.
+
+[Vehicle inspection saves, resets and linked tasks](VEHICLE_INSPECTIONS.md#storage-and-api)
+use this operation key and receipt protocol online. Their POST bodies carry
+the displayed vehicle revision, season and occurrence, plus the item revision
+on save or the visible result revisions on reset. Creating a task includes
+the saved finding's ID and revision. A retry reuses the same key and values.
+If two tabs submit different drafts, the first creates the task and the
+second receives its ID without overwriting it. The client reloads live
+results after acknowledgement.
+
+[Charging sessions](CHARGING.md#storage-and-editing-api) use the same
+operation keys. PUT and DELETE require the displayed session revision even
+for requests without the protocol header. Offline replay accepts POST to
+`/api/vehicles/{vehicle_id}/charging` and PUT or DELETE to the same path
+with `/{entry_id}` appended. Only the latter ID identifies a charge.
+The updated client marks ordinary writes with `X-GearCargo-Charging-Queue: 1`
+so an older open page cannot mistake a queued response for a server commit.
+Query parameters, including `?documents=delete`, and home tariff changes
+stay online. [Receipt saves](RECEIPT_DRAFTS.md#charging-receipts) use the
+worker's paired transaction instead of the ordinary failed-request path.
 
 ## Request contract
 
@@ -62,6 +82,12 @@ record. Each new successor records a unique nullable `completed_from_id`.
 Historical duplicates remain untouched and unlinked. Reopening and completing
 a todo cannot create a second existing successor for that occurrence.
 
+The next task inherits the [estimate, stored currency and reminder choice](VEHICLE_INSPECTIONS.md#estimates-and-reminders).
+It starts with an empty delivery history. The scheduler compares the current
+task revision and previous delivery state under a short lock. Recording a
+delivery leaves the task's edit revision and timestamp alone so a queued
+opt-out can still sync. Changing the due date resets delivery history.
+
 ## Recovery and retention
 
 Personal backup 4.1 carries recurrence-origin links and accepts 4.0 archives with
@@ -101,6 +127,11 @@ The browser runner requires `GC_FRONTEND` (absolute frontend directory),
 `PLAYWRIGHT_MODULE`. It starts a loopback proxy, drops an expense response **after
 commit**, dispatches a real worker sync, retries manually, then submits two real
 vehicle-edit forms in separate tabs and checks visible conflict/draft retention.
-It also verifies owner-only retention of a conflicting offline update. The
+It also verifies owner-only retention of a conflicting offline update.
+With charging enabled in the test app, it retries a metered session,
+replaces the estimate with the final bill, checks both reads stay out of
+Cache Storage and deletes the session. It also replays a separate offline
+create, edit and delete, checking the vehicle, amount, operation keys and
+revisions. Five older or online-only requests leave the queue empty. The
 separate `queueIdentity.mjs` runner checks account isolation after the protocol
 change; start a fresh disposable backend for each runner.

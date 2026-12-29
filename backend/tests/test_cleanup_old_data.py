@@ -81,25 +81,19 @@ def test_expired_sessions_are_purged_even_when_not_revoked(app, owner):
         assert [s.jti for s in UserSession.query.all()] == ['jti-live']
 
 
-def test_only_local_backups_past_retention_are_deleted(app, owner):
-    """A cloud-stored backup row is the only record of that file — never drop it."""
+def test_backup_history_is_left_to_each_owners_retention_settings(app, owner):
+    """FIX-005: the fixed 90-day pass removed history for files the owner chose to keep longer."""
     with app.app_context():
         old = utc_naive_now() - timedelta(days=RETENTION_DAYS + 1)
-        db.session.add(Backup(user_id=owner, backup_type='manual',
-                              filename='old-local.zip', created_at=old))
-        db.session.add(Backup(user_id=owner, backup_type='manual',
-                              filename='old-cloud.zip',
-                              cloud_file_id='drive-123', created_at=old))
-        db.session.add(Backup(user_id=owner, backup_type='manual',
-                              filename='recent-local.zip',
-                              created_at=utc_naive_now() - timedelta(days=1)))
+        for filename, cloud in (('old-local.zip', None), ('old-cloud.zip', 'drive-123')):
+            db.session.add(Backup(user_id=owner, backup_type='manual', filename=filename,
+                                  cloud_file_id=cloud, created_at=old))
         db.session.commit()
 
     cleanup_old_data(app)
 
     with app.app_context():
-        remaining = sorted(b.filename for b in Backup.query.all())
-        assert remaining == ['old-cloud.zip', 'recent-local.zip']
+        assert sorted(b.filename for b in Backup.query.all()) == ['old-cloud.zip', 'old-local.zip']
 
 
 def test_cleanup_is_idempotent_and_safe_on_an_empty_database(app):

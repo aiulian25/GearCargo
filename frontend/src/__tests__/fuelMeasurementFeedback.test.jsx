@@ -15,8 +15,8 @@ const { toast, user, mutation } = vi.hoisted(() => ({
 }))
 vi.mock('react-hot-toast', () => ({ default: toast }))
 vi.mock('../services/api', () => ({
-  fuelApi: { get: vi.fn(), create: vi.fn(), update: vi.fn(), getAll: vi.fn(), getByVehicle: vi.fn(), getStations: vi.fn() },
-  vehicleApi: { getById: vi.fn(), getAll: vi.fn() },
+  fuelApi: { get: vi.fn(), create: vi.fn(), update: vi.fn(), getAll: vi.fn(), getByVehicle: vi.fn(), getStations: vi.fn(), getStats: vi.fn() },
+  vehicleApi: { getHeader: vi.fn(), getAll: vi.fn() },
 }))
 vi.mock('../contexts/AuthContext', () => ({ useAuth: () => ({ user }) }))
 vi.mock('../contexts/LanguageContext', () => {
@@ -25,7 +25,9 @@ vi.mock('../contexts/LanguageContext', () => {
     if (typeof value !== 'string') throw new Error(`Missing translation: ${key}`)
     return value.replace(/\{(\w+)\}/g, (_, name) => params[name] ?? `{${name}}`)
   }
-  return { useTranslation: () => ({ t }), useCurrency: () => ({ currency: { code: 'GBP', symbol: '£' }, symbolFor: () => '£' }) }
+  return { useTranslation: () => ({ t }), useCurrency: () => ({
+    currency: { code: 'GBP', symbol: '£' }, symbolFor: () => '£', formatCurrency: value => `£${value}`,
+  }) }
 })
 vi.mock('../hooks/useMutationIntent', () => ({ useMutationIntent: () => mutation }))
 vi.mock('../hooks/useUnsavedChanges', () => ({ useUnsavedChanges: () => () => true }))
@@ -83,7 +85,7 @@ it('names the latest reading and its unit when the typed one is lower', () => {
 })
 
 it('hints after leaving the odometer, still saves, and reports the server warning', async () => {
-  vehicleApi.getById.mockResolvedValue({ data: vehicle })
+  vehicleApi.getHeader.mockResolvedValue({ data: vehicle })
   fuelApi.create.mockResolvedValue(saved)
   const view = renderPage(['/vehicles/1/fuel/add'])
   const odometer = await field(view, 'mileage')
@@ -101,7 +103,7 @@ it('hints after leaving the odometer, still saves, and reports the server warnin
 })
 
 it('leaves the unit out when the vehicle declares none', async () => {
-  vehicleApi.getById.mockResolvedValue({ data: { ...vehicle, distance_unit: null } })
+  vehicleApi.getHeader.mockResolvedValue({ data: { ...vehicle, distance_unit: null } })
   fuelApi.create.mockResolvedValue(saved)
   const view = renderPage(['/vehicles/1/fuel/add'])
   typeAndLeave(await field(view, 'mileage'), TYPO)
@@ -112,7 +114,7 @@ it('leaves the unit out when the vehicle declares none', async () => {
 })
 
 it('does not hint while editing an older fill', async () => {
-  vehicleApi.getById.mockResolvedValue({ data: vehicle })
+  vehicleApi.getHeader.mockResolvedValue({ data: vehicle })
   fuelApi.get.mockResolvedValue({ data: { id: 5, revision: 1, date: '2024-01-01', odometer: 50000, liters: 40,
     price_per_liter: 1.5, total_price: 60, currency: 'GBP', full_tank: true } })
   const view = renderPage(['/vehicles/1/fuel/add?edit=5'])
@@ -147,6 +149,7 @@ it('gives the PWA Add Fuel shortcut form the same hint and save feedback', async
 it('shows each fill’s consumption, or why it has none', async () => {
   vehicleApi.getAll.mockResolvedValue({ data: { vehicles: [{ id: 1, name: 'Daily', distance_unit: 'km' }] } })
   fuelApi.getStations.mockResolvedValue({ data: { stations: [] } })
+  fuelApi.getStats.mockResolvedValue({ data: { entry_count: 0 } })
   fuelApi.getAll.mockResolvedValue({ data: { entries: [
     { id: 1, vehicle_id: 1, date: '2024-01-03', liters: 40, odometer: 51000, fuel_efficiency: 6.5, measurement_status: 'measured' },
     { id: 2, vehicle_id: 1, date: '2024-01-04', liters: 40, odometer: 5100, fuel_efficiency: null, measurement_status: 'odometer_regression' },
@@ -161,7 +164,7 @@ it('shows each fill’s consumption, or why it has none', async () => {
 
 it('names every measurement outcome and warning in all three languages', () => {
   expect(Object.keys(translations.en.fuel.measurementStatus).sort()).toEqual(['distance_unit_unknown',
-    'odometer_invalid', 'odometer_missing', 'odometer_regression', 'volume_invalid'])
+    'odometer_invalid', 'odometer_missing', 'odometer_regression', 'pending_electric', 'volume_invalid'])
   for (const language of ['en', 'ro', 'es']) {
     for (const group of ['measurementStatus', 'warningTypes']) {
       expect(Object.keys(translations[language].fuel[group]).sort()).toEqual(Object.keys(translations.en.fuel[group]).sort())
@@ -170,4 +173,37 @@ it('names every measurement outcome and warning in all three languages', () => {
     expect(translations[language].addFuel.odometerBelowLatest.match(/\{\w+\}/g)).toEqual(['{reading}'])
     expect(translations[language].fuel.warningTypes.odometer_regression.match(/\{\w+\}/g)).toEqual(['{previous}'])
   }
+})
+
+it('keeps pending electric records out of gallon labels and stale consumption values', async () => {
+  vehicleApi.getAll.mockResolvedValue({ data: { vehicles: [vehicle] } })
+  fuelApi.getStations.mockResolvedValue({ data: { stations: [] } })
+  fuelApi.getStats.mockResolvedValue({ data: { entry_count: 0 } })
+  fuelApi.getAll.mockResolvedValue({ data: { entries: [
+    { id: 23, vehicle_id: 1, date: '2025-04-30', fuel_type: 'electric', liters: 90.92, odometer: 123,
+      pending_electric: true, fuel_efficiency: 12.3, measurement_status: 'pending_electric' },
+  ] } })
+  user.volume_unit = 'gallons_uk'
+  try {
+    renderPage(['/fuel'])
+    const row = (await screen.findByText(translations.en.electricReview.review)).closest('a')
+    expect(row.getAttribute('href')).toBe('/vehicles/1/fuel/review?entry=23')
+    expect(row.textContent).toContain(translations.en.fuel.measurementStatus.pending_electric)
+    expect(row.textContent).toContain(translations.en.financial.costUnknown)
+    expect(row.textContent).not.toContain('12.3')
+    expect(row.textContent).not.toContain(translations.en.units.gallonsUk)
+  } finally {
+    user.volume_unit = 'liters'
+  }
+})
+
+it('routes an existing electric fuel edit link to review before the fuel form can reprice it', async () => {
+  vehicleApi.getHeader.mockResolvedValue({ data: vehicle })
+  fuelApi.get.mockResolvedValue({ data: { id: 23, vehicle_id: 1, revision: 1, fuel_type: 'electric' } })
+  render(<MemoryRouter initialEntries={['/vehicles/1/fuel/add?edit=23']}><Routes>
+    <Route path="/vehicles/:id/fuel/add" element={<AddVehicleFuel />} />
+    <Route path="/vehicles/:id/fuel/review" element={<p>Review existing record</p>} />
+  </Routes></MemoryRouter>)
+  expect(await screen.findByText('Review existing record')).toBeTruthy()
+  expect(fuelApi.update).not.toHaveBeenCalled()
 })

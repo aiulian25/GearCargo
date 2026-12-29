@@ -5,7 +5,6 @@ from pathlib import Path
 import jwt
 import pytest
 
-import app as app_module
 from app import db
 from app.models import Attachment, UserSession
 from app.routes import auth
@@ -29,9 +28,8 @@ def media(app, user, tmp_path, monkeypatch):
     attachment = Attachment(user_id=user.id, filename='receipt.pdf', original_filename='receipt.pdf',
                             filepath=str(pdf), file_type='application/pdf', file_size=pdf.stat().st_size)
     db.session.add(attachment); db.session.commit()
-    # The legacy image store resolves relative to the factory module. Redirect
-    # only that fixture path so no test file is written into the checkout.
-    monkeypatch.setattr(app_module, '__file__', str(tmp_path / 'app' / '__init__.py'))
+    # Redirect the shared uploads root so the fixture never writes into the checkout.
+    monkeypatch.setattr(app, 'root_path', str(tmp_path / 'app'))
     uploads = tmp_path / 'uploads'
     uploads.mkdir(exist_ok=True)
     (uploads / 'photo.png').write_bytes(b'private image fixture')

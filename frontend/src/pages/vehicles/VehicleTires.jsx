@@ -106,6 +106,10 @@ function TireForm({ mode, record, event, vehicle, purchases, onSaved, onClose, o
 
 export default function VehicleTires() {
   const { id } = useParams()
+  return <VehicleTiresPage key={id} id={id} />
+}
+
+function VehicleTiresPage({ id }) {
   const { t } = useTranslation()
   const { formatCurrency } = useCurrency()
   const { formatDate } = useDateFormat()
@@ -119,7 +123,7 @@ export default function VehicleTires() {
   const load = useCallback(async () => {
     setLoading(true); setError(false)
     try {
-      const [v, list] = await Promise.all([vehicleApi.getById(id), tireApi.list(id)])
+      const [v, list] = await Promise.all([vehicleApi.getHeader(id), tireApi.list(id)])
       let page = 1, rows = [], response
       do { response = await consumableApi.getByVehicle(id, page++); rows.push(...(response.data.entries || [])) } while (page <= response.data.pages)
       setVehicle(v.data); setSets(list.data.sets); setPurchases(rows)

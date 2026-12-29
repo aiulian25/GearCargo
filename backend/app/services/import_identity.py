@@ -4,10 +4,13 @@ import json
 from datetime import date, datetime
 from decimal import Decimal
 
+from flask import current_app
 from sqlalchemy import text
 from app import db
-from app.models import ImportBatch, ImportIdentity
+from app.models import ElectricReview, Entry, ImportBatch, ImportIdentity
+from app.models.fuel import is_pending_electric
 
+REVIEW_PEER = {'fuel_entries': 'charging_entries', 'charging_entries': 'fuel_entries'}
 DERIVED = {'fuel_efficiency', 'trip_distance', 'avg_fuel_efficiency', 'cost_per_km',
            'health_score', 'health_computed_at', 'revision', 'created_at', 'updated_at'}
 
@@ -44,14 +47,24 @@ def source_payload(row):
     payload = portable({key: row.get('_source_refs', {}).get(key, value) for key, value in row.items()
                      if key not in DERIVED and key != 'id' and (not key.startswith('_') or key in {'_content_sha256', '_photo_sha256'})})
     payload.update({key: None for key in row.get('_empty_fields', []) if key not in DERIVED})
+    if '_electric_review' in row:
+        # A different review history is material even if the final bill agrees.
+        payload['_electric_review'] = digest(row['_electric_review'])
     return payload
 
 
 def same_source(left, right):
-    # Old provenance predates nullable currency/recurrence fields; empty adds no fact.
-    nullable_additions = {'purchase_currency', 'repeat_mileage', 'recurrence_anchor_date', 'notification_state'}
+    # A null field added in a later release does not change the source record.
+    nullable_additions = {'purchase_currency', 'repeat_mileage', 'recurrence_anchor_date', 'notification_state',
+                          'maintenance_component', 'maintenance_service_id', 'maintenance_basis',
+                          'todo_id', 'task_linked_at', 'estimate_amount', 'estimate_currency', 'electric_odometer'}
     left = {k: v for k, v in left.items() if k not in nullable_additions or v not in (None, {})}
     right = {k: v for k, v in right.items() if k not in nullable_additions or v not in (None, {})}
+    # Pre-4.12 tasks have no reminder opt-in. Keep new opt-ins and zero
+    # estimates material to source comparisons.
+    for payload in (left, right):
+        if payload.get('reminder_enabled') is False:
+            del payload['reminder_enabled']
     # Provenance written by earlier releases still names fields that no longer exist.
     left = {k: v for k, v in left.items() if k not in RETIRED_SOURCE_FIELDS}
     right = {k: v for k, v in right.items() if k not in RETIRED_SOURCE_FIELDS}
@@ -97,12 +110,38 @@ class ImportConflict(BackupSchemaError):
 
 class ImportPlan:
     def __init__(self, user, prepared):
-        from app.services.backup_schema import MODELS
+        from app.services.backup_schema import MODELS, check_maintenance_merge
         self.user, self.prepared, self.models = user, prepared, MODELS
         self.actions = {}
         self.batch = None
         self.existing = {kind: {record.id: record for record in model.query.filter_by(user_id=user.id).all()}
                          for kind, model in MODELS.items() if prepared.records.get(kind)}
+        # A reclassification changes the detail table, never the identity of
+        # the source purchase. Only load peers backed by review evidence.
+        from app.services.electric_review_backup import portable_review
+        reviews = {}
+        if any(prepared.records.get(kind) for kind in REVIEW_PEER):
+            reviews = {item.entry_id: item for item in ElectricReview.query.join(
+                Entry, Entry.id == ElectricReview.entry_id).filter(Entry.user_id == user.id)}
+
+        def local_payload(target, fields):
+            values = {name: getattr(target, name) for name in fields if not name.startswith('_')}
+            if isinstance(target, Entry) and target.id in reviews:
+                values['_electric_review'] = portable_review(reviews[target.id], target.revision)
+            return source_payload(values)
+
+        peers = {kind: {} for kind in REVIEW_PEER}
+        for kind, peer in REVIEW_PEER.items():
+            if not prepared.records.get(kind):
+                continue
+            model = MODELS[peer]
+            if peer in self.existing:
+                peers[kind] = self.existing[peer]
+            else:
+                query = model.query.filter_by(user_id=user.id)
+                if not any('_electric_review' in row for row in prepared.records[kind]):
+                    query = query.join(ElectricReview, ElectricReview.entry_id == model.id)
+                peers[kind] = {record.id: record for record in query}
         identities = ImportIdentity.query.filter_by(user_id=user.id).all()
         self.identities = {(item.namespace, item.entity_kind, item.source_id): item for item in identities}
         seen = {}
@@ -111,7 +150,7 @@ class ImportPlan:
                 local_key = (kind, row['id'])
                 namespace, source_id = prepared.source_keys.get(local_key, (prepared.namespace, str(row['id'])))
                 key = (namespace, kind, str(source_id))
-                claims = [key] + [(o['namespace'], kind, o['source_id']) for o in prepared.origins.get(local_key, [])]
+                claims = [key] + [(o['namespace'], o['kind'], o['source_id']) for o in prepared.origins.get(local_key, [])]
                 for claim in claims:
                     if claim in seen and seen[claim] != local_key:
                         raise ValueError('Duplicate source identity within the import. Give distinct source rows distinct IDs.')
@@ -122,32 +161,52 @@ class ImportPlan:
                 source_hash = digest(payload)
                 identity = self.identities.get(key)
                 target, reason, action = None, None, 'create'
+                other = peers.get(kind, {})
                 if identity:
-                    target = self.existing.get(kind, {}).get(identity.target_id)
+                    target = self.existing.get(kind, {}).get(identity.target_id) or other.get(identity.target_id)
                     if target is None or created_stamp(target) != identity.target_created_at:
                         target, action, reason = None, 'conflict', 'destination_missing'
                     elif not same_source(identity.source_payload, payload):
                         action, reason = 'conflict', 'source_changed'
                     else:
                         action = 'exact_repeat'
+                elif kind in REVIEW_PEER and (peer_identity := self.identities.get(
+                        (namespace, REVIEW_PEER[kind], str(source_id)))) and (
+                        '_electric_review' in row or '_electric_review' in peer_identity.source_payload
+                        or peer_identity.target_id in reviews):
+                    # Older and newer native archives may arrive in either order.
+                    # A category change requires a decision, never a second row.
+                    target = other.get(peer_identity.target_id) or self.existing[kind].get(peer_identity.target_id)
+                    if target is None or created_stamp(target) != peer_identity.target_created_at:
+                        target, action, reason = None, 'conflict', 'destination_missing'
+                    else:
+                        action, reason = 'conflict', 'source_changed'
                 elif prepared.origins.get(local_key):
-                    matches = [self.identities.get((origin['namespace'], kind, origin['source_id']))
+                    matches = [self.identities.get((origin['namespace'], origin['kind'], origin['source_id']))
                                for origin in prepared.origins[local_key]]
                     matches = [match for match in matches if match]
                     if matches:
                         ids = {match.target_id for match in matches}
-                        target = self.existing.get(kind, {}).get(matches[0].target_id) if len(ids) == 1 else None
+                        if len(ids) == 1:
+                            target = self.existing.get(kind, {}).get(matches[0].target_id) or other.get(matches[0].target_id)
                         if target is None or any(created_stamp(target) != match.target_created_at for match in matches):
                             action, reason = 'conflict', 'destination_missing'
+                        elif not isinstance(target, MODELS[kind]):
+                            action, reason = 'conflict', 'source_changed'
                         else:
-                            fields = {name: value for name, value in payload.items() if not name.endswith('_id') and not name.startswith('_')}
-                            local = source_payload({name: getattr(target, name) for name in fields})
+                            fields = {name: value for name, value in payload.items()
+                                      if name == '_electric_review' or not name.endswith('_id') and not name.startswith('_')}
+                            local = local_payload(target, fields)
                             action = 'exact_repeat' if digest(local) == digest(fields) else 'conflict'
                             reason = None if action == 'exact_repeat' else 'source_changed'
-                elif namespace == native_namespace(user):
-                    target = self.existing.get(kind, {}).get(int(source_id)) if str(source_id).isdigit() else None
-                    if target:
-                        local = source_payload({name: getattr(target, name) for name in payload if not name.startswith('_')})
+                # A native archive can itself contain inherited import origins.
+                # Unknown origins must not mask the source account's local ID.
+                if action == 'create' and namespace == native_namespace(user) and str(source_id).isdigit():
+                    target = self.existing.get(kind, {}).get(int(source_id)) or other.get(int(source_id))
+                    if target and not isinstance(target, MODELS[kind]):
+                        action, reason = 'conflict', 'source_changed'
+                    elif target:
+                        local = local_payload(target, payload)
                         action = 'exact_repeat' if same_source(local, payload) else 'conflict'
                         reason = None if action == 'exact_repeat' else 'source_changed'
                 if action == 'create' and kind in ('statement_batches', 'statement_transactions'):
@@ -184,6 +243,10 @@ class ImportPlan:
             parent = self.actions.get(('vehicles', row.get('vehicle_id')))
             if parent and parent['reason'] == 'destination_missing':
                 item.update(action='conflict', reason='destination_missing', target=None)
+        check_maintenance_merge(self)
+        if prepared.records.get('inspection_results'):
+            from app.services.inspection_backup import check_inspection_merge
+            check_inspection_merge(self)
         state = [{**self.public_action(key, item), 'hash': item['source_hash'],
                   'revision': getattr(item['target'], 'revision', None),
                   'updated_at': portable(getattr(item['target'], 'updated_at', None))}
@@ -202,6 +265,13 @@ class ImportPlan:
 
         if any(item['reason'] == 'statement_source_collision' for item in self.actions.values()):
             self.preview['statement_collision'] = True
+        # Imported electric-labelled fuel has no verified energy unit. Count
+        # only new purchases, not replays of already resolved source records.
+        if prepared.import_format != 'csv' and prepared.records.get('fuel_entries'):
+            pending = sum(item['action'] == 'create' and is_pending_electric(item['row'].get('fuel_type'))
+                          for (kind, _), item in self.actions.items() if kind == 'fuel_entries')
+            if pending:
+                self.preview['review_count'] = pending
 
     @staticmethod
     def public_action(key, item):
@@ -210,6 +280,15 @@ class ImportPlan:
                 'possible_duplicate_ids': item['possible']}
 
     def validate_apply(self, policy='reject', token=None):
+        # Keep preview and export readable on upgrades. Block the whole restore
+        # before staging media or writing provenance while charging is disabled.
+        # The historical review is available before the new charging forms.
+        # Its unedited, validated decisions must be restorable on the same server.
+        if not current_app.config.get('CHARGING_WRITES_ENABLED') and any(
+                not row.get('_electric_review', {}).get('undo_available')
+                for row in self.prepared.records.get('charging_entries', ())):
+            raise BackupSchemaError('This backup contains charging sessions. Restore it on a server '
+                                    'with charging enabled.', 'charging_entries')
         if policy not in ('reject', 'keep_existing'):
             raise ValueError('Unsupported conflict decision.')
         if token and token != self.preview['preview_token']:
@@ -242,6 +321,10 @@ class ImportPlan:
         if target is None:
             return
         identity = item['identity']
+        if not isinstance(target, self.models[local_key[0]]) and identity is None:
+            # Keeping the local subtype must not manufacture a source alias
+            # for a decision the owner declined to apply.
+            return
         if identity is None:
             namespace, kind, source_id = item['key']
             identity = ImportIdentity(user_id=self.user.id, namespace=namespace, entity_kind=kind,
@@ -256,7 +339,7 @@ class ImportPlan:
         self.identities[item['key']] = identity
         identity.last_batch_id = self.batch.id
         for origin in self.prepared.origins.get(local_key, []):
-            key = (origin['namespace'], local_key[0], origin['source_id'])
+            key = (origin['namespace'], origin['kind'], origin['source_id'])
             known = self.identities.get(key)
             if known:
                 # A different target can never acquire an already-bound identity.
@@ -273,4 +356,5 @@ class ImportPlan:
             self.identities[key] = alias
 
     def result(self):
-        return {name: self.preview[name] for name in ('batch_key', 'new_records', 'exact_repeats', 'conflicts', 'possible_duplicates')}
+        fields = ('batch_key', 'new_records', 'exact_repeats', 'conflicts', 'possible_duplicates', 'review_count')
+        return {name: self.preview[name] for name in fields if name in self.preview}

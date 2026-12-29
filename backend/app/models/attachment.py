@@ -3,20 +3,31 @@ GearCargo - Attachment Model
 """
 
 from datetime import datetime
+from itertools import combinations
 from app.utils.timeutils import utc_naive_now, isoformat_utc
 from app import db
 from app.utils.revisions import next_revision
+
+
+# The columns that name a document's parent record. A policy points back to its document instead.
+PARENT_FIELDS = ('entry_id', 'reminder_id', 'todo_id')
+TASK_PARENTS = {'reminder': 'reminder_id', 'todo': 'todo_id'}
+SINGLE_PARENT_RULE = ' AND '.join(f'({first} IS NULL OR {second} IS NULL)' for first, second in combinations(PARENT_FIELDS, 2))
 
 
 class Attachment(db.Model):
     """An unbound upload, vehicle document, or receipt owned with its parent.
 
     Entry-linked receipts have the entry's owner and vehicle. Policy documents
-    have the policy's owner and vehicle. attachment_consistency enforces this
-    across ORM writes and parent moves before commit; no legacy links are guessed.
+    have the policy's owner and vehicle. A reminder's or to-do's document has
+    the task's owner and vehicle, in its own column: the three ID spaces are
+    independent, so a task ID is never read as an expense ID.
+    attachment_consistency enforces this across ORM writes and parent moves
+    before commit; no legacy links are guessed.
     """
     
     __tablename__ = 'attachments'
+    __table_args__ = (db.CheckConstraint(SINGLE_PARENT_RULE, name='ck_attachments_single_parent'),)
     
     id = db.Column(db.Integer, primary_key=True)
     revision = db.Column(db.BigInteger, nullable=False, default=1, server_default="1")
@@ -53,6 +64,8 @@ class Attachment(db.Model):
     
     # Associations
     entry_id = db.Column(db.Integer, db.ForeignKey('entries.id'), index=True)
+    reminder_id = db.Column(db.Integer, db.ForeignKey('reminders.id', name='fk_attachments_reminder'), index=True)
+    todo_id = db.Column(db.Integer, db.ForeignKey('todos.id', name='fk_attachments_todo'), index=True)
     vehicle_id = db.Column(db.Integer, db.ForeignKey('vehicles.id'), index=True)
     user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
     
@@ -72,6 +85,33 @@ class Attachment(db.Model):
     def is_pdf(self):
         """Check if attachment is a PDF."""
         return self.file_type == 'application/pdf'
+
+    @property
+    def task_parent(self):
+        """(kind, id) of the reminder or to-do this document belongs to, or None."""
+        for kind, field in TASK_PARENTS.items():
+            if getattr(self, field) is not None:
+                return kind, getattr(self, field)
+        return None
+
+    @property
+    def has_parent_record(self):
+        return any(getattr(self, field) is not None for field in PARENT_FIELDS)
+
+    @property
+    def is_receipt_candidate(self):
+        """The caller also checks vehicle eligibility and reverse policy links."""
+        return (not self.has_parent_record and self.vehicle_id is not None
+                and self.category in (None, 'document', 'receipt', 'invoice', 'other')
+                and (self.is_image or self.is_pdf))
+
+    @property
+    def is_insurance_candidate(self):
+        """Policy documents may also carry an insurance-only label."""
+        return self.is_receipt_candidate or (
+            not self.has_parent_record and self.vehicle_id is not None
+            and self.category in ('insurance', 'insurance_document')
+            and (self.is_image or self.is_pdf))
     
     @property
     def file_size_human(self):
@@ -112,6 +152,8 @@ class Attachment(db.Model):
             'has_text': bool(self.ocr_text and self.ocr_text.strip()),
             'expires_at': self.expires_at.isoformat() if self.expires_at else None,
             'entry_id': self.entry_id,
+            'reminder_id': self.reminder_id,
+            'todo_id': self.todo_id,
             'vehicle_id': self.vehicle_id,
             'created_at': isoformat_utc(self.created_at) if self.created_at else None,
             # URLs for viewing/downloading

@@ -1,6 +1,6 @@
 import { useSearchParams } from 'react-router-dom'
 
-export const EXPENSE_TABS = ['fuel', 'service', 'repair', 'tax', 'parking', 'consumable', 'insurance', 'todo', 'reminder']
+export const EXPENSE_TABS = ['fuel', 'charging', 'service', 'repair', 'tax', 'parking', 'consumable', 'insurance', 'todo', 'reminder']
 const integer = (value, fallback, min, max) => /^\d+$/.test(value || '') && Number(value) >= min && Number(value) <= max ? Number(value) : fallback
 
 export function expensePath(vehicleId, filters = {}) {

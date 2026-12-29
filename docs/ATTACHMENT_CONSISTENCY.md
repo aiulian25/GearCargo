@@ -10,6 +10,43 @@ Conflicting supplied vehicles and foreign parents are rejected before file or
 metadata changes. Parent IDs for insurance are explicitly distinguished from
 expense IDs; their numeric values are not interchangeable.
 
+## Reminder and to-do documents
+
+A document saved on a reminder or a to-do is linked through `reminder_id` or
+`todo_id`, never `entry_id`. Reminders, to-dos and expenses number their records
+independently, so the same number can name three different records. An
+attachment has at most one of the three links (a database rule), and has its
+task's owner and vehicle. A task with no vehicle has documents with no vehicle.
+
+- Upload with the form key `reminder_id` or `todo_id`. An unknown or foreign
+  task answers 404, a conflicting `vehicle_id` 409, two parents 400.
+- `GET /api/reminders/<id>` and `GET /api/todos/<id>` return the task's
+  `attachments`. `GET /api/attachments` filters by `reminder_id` or `todo_id`,
+  and each document reports both fields.
+- `PUT /api/attachments/<id>` with `reminder_id: null` or `todo_id: null`
+  detaches the document and keeps the file. A task document cannot be given an
+  expense or policy, or the reverse, until its current link is cleared.
+- Deleting the task detaches its documents; they stay in the vehicle's
+  documents. `?documents=delete` deletes them with the task.
+
+Documents saved on a task before this link existed were either refused or
+stored against an expense with the same number. They are not moved: the number
+alone cannot say which record was meant. Review them in the vehicle's documents.
+
+## Reviewed insurance documents
+
+A reviewed policy uses `InsurancePolicy.document_attachment_id` to reference
+the saved image or PDF. The file's `entry_id` stays null, even if an expense
+has the same numeric ID as the policy. Insurance labels allow policy review
+only. The server resolves existing links from the parent records independently
+of the file label.
+
+The [policy create route](../backend/app/routes/insurance.py) checks the
+saved revision and claims the unlinked document in the same transaction as
+the policy. It advances the file revision even if the file is already labelled
+`insurance_document`. A competing claim must reopen the current document.
+Retry the original operation with its existing key if the response was lost.
+
 ## Relinking and historical repair
 
 Attachment updates validate the complete proposed relationship before changing
@@ -43,7 +80,7 @@ The report contains attachment/parent/vehicle identifiers and reasons such as a
 missing record, owner mismatch or vehicle mismatch. It does not include receipt
 bytes, OCR contents or file paths. The factory does not start recovery, scheduled
 jobs, OCR or administrator creation. The command does not change rows or files.
-It can inspect historical data without a schema migration.
+It needs the current schema, so run pending migrations first.
 
 Review each finding against source documents before choosing a correction. A
 missing vehicle on an entry-linked historical receipt can be reported even when

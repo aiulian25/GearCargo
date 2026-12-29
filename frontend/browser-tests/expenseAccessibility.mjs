@@ -19,7 +19,7 @@ const exports = [...(await readFile(join(root, 'src/services/api.js'), 'utf8')).
 const fixtureApi = `
 const get=async path=>({data:await(await fetch('/api'+path)).json()});
 const basic={getAll:()=>Promise.resolve({data:{entries:[],policies:[],reminders:[],todos:[],fines:[]}})};
-${exports.map(name => `export const ${name}=${name === 'vehicleApi' ? `{getById:id=>get('/vehicles/'+id),getExpenseSummary:(id,p)=>get('/vehicles/'+id+'/expenses-summary?'+new URLSearchParams(p)),getExpenseRecords:(id,p)=>get('/vehicles/'+id+'/expense-records?'+new URLSearchParams(p))}` : '{...basic}'};`).join('\n')}
+${exports.map(name => `export const ${name}=${name === 'vehicleApi' ? `{getById:id=>get('/vehicles/'+id),getHeader:id=>get('/vehicles/'+id+'?view=header'),getCurrencyReview:()=>get('/vehicles/currency-review'),getExpenseSummary:(id,p)=>get('/vehicles/'+id+'/expenses-summary?'+new URLSearchParams(p)),getExpenseRecords:(id,p)=>get('/vehicles/'+id+'/expense-records?'+new URLSearchParams(p))}` : '{...basic}'};`).join('\n')}
 export default {get,put:()=>Promise.resolve({data:{}})};`
 await require('esbuild').build({ stdin: { contents: `
 import React from 'react';import{createRoot}from'react-dom/client';import{BrowserRouter,Routes,Route,Link}from'react-router-dom';
@@ -49,8 +49,11 @@ const server = http.createServer(async (req, res) => {
       requests.push(url.pathname + url.search); res.setHeader('Content-Type', 'application/json')
       if (url.pathname === '/api/vehicles/1') {
         await new Promise(resolve => setTimeout(resolve, 250))
-        res.end(JSON.stringify({ id: 1, name: 'Accessible car', revision: 1, distance_unit: 'km', make: 'Fixture', model: 'Car', year: 2026, photo_url: '/photo.svg' })); return
+        const header = { id: 1, name: 'Accessible car', revision: 1, distance_unit: 'km', make: 'Fixture', model: 'Car', year: 2026 }
+        res.end(JSON.stringify(url.searchParams.get('view') === 'header' ? header : { ...header, photo_url: '/photo.svg' }))
+        return
       }
+      if (url.pathname === '/api/vehicles/currency-review') { res.end(JSON.stringify({ groups: [] })); return }
       if (url.pathname.endsWith('/expenses-summary')) { res.end(JSON.stringify(summary)); return }
       if (url.pathname.endsWith('/expense-records')) {
         const month = Number(url.searchParams.get('month'))
@@ -95,6 +98,7 @@ try {
       results.push(`${theme}: Orca edit close/remove-photo focus and activation`)
       await context.close(); continue
     }
+    const start = requests.length
     await page.goto(origin + '/vehicles/1/expenses?year=2026')
     await page.getByText('January fuel', { exact: true }).waitFor()
     if (screenReader) { await page.bringToFront(); await page.waitForTimeout(1500) }
@@ -112,10 +116,19 @@ try {
     }
     for (let i = 0; i < 12; i++) {
       const button = page.getByRole('button', { name: label(i), exact: true })
-      assert.equal(await button.evaluate(el => el === document.activeElement), true, `Tab order ${language}/${theme}/${names[i]}`)
-      assert.equal(await button.evaluate(el => el.tagName), 'BUTTON')
-      const focus = await button.evaluate(el => ({ width: getComputedStyle(el).outlineWidth, style: getComputedStyle(el).outlineStyle, visible: el.matches(':focus-visible') }))
-      assert.equal(focus.visible, true); assert.ok(parseFloat(focus.width) >= 2 && focus.style !== 'none')
+      // Tab can move focus before Chromium applies :focus-visible styles.
+      // Sample the focused element and its outline together on the next frame.
+      const focus = await button.evaluate(async el => {
+        await new Promise(resolve => window.requestAnimationFrame(resolve))
+        const style = getComputedStyle(el)
+        return { active: el === document.activeElement, tag: el.tagName, visible: el.matches(':focus-visible'),
+          width: style.outlineWidth, style: style.outlineStyle }
+      })
+      const target = `${language}/${theme}/${names[i]}`
+      assert.equal(focus.active, true, `Tab order ${target}`)
+      assert.equal(focus.tag, 'BUTTON')
+      assert.equal(focus.visible, true, `Keyboard focus ${target}`)
+      assert.ok(parseFloat(focus.width) >= 2 && focus.style !== 'none', `Outline ${target} ${focus.width} ${focus.style}`)
       await press(page, i % 2 ? 'Space' : 'Enter'); await pauseForReader(page)
       await page.waitForFunction(month => new URL(location.href).searchParams.get('month') === String(month), i + 1)
       await page.waitForFunction(label => Array.from(document.querySelectorAll('button')).find(el => el.getAttribute('aria-label') === label)?.getAttribute('aria-pressed') === 'true', label(i))
@@ -169,10 +182,13 @@ try {
     assert.ok(focusContrast >= 3)
     contrastResults.push({ theme, language, minimumTextContrast: Math.min(...contrast.map(x => x.ratio)), focusContrast })
     await page.screenshot({ path: join(output, `${theme}-${language}-desktop.png`), fullPage: true })
+    const vehicleReads = () => requests.slice(start).filter(path => path.split('?')[0] === '/api/vehicles/1')
+    assert.deepEqual(vehicleReads(), ['/api/vehicles/1?view=header'])
     // Close, remove-photo and expenses-back names are explicit in both loading/loaded views.
     await page.goto(origin + '/vehicles/1'); await page.getByText('Edit fixture vehicle').click()
     await page.getByRole('button', { name: t('common.close'), exact: true }).waitFor()
     const remove = page.getByRole('button', { name: t('vehicles.removePhoto'), exact: true }); await remove.waitFor()
+    assert.deepEqual(vehicleReads(), ['/api/vehicles/1?view=header', '/api/vehicles/1'])
     await remove.focus(); await pauseForReader(page); await press(page, 'Space'); await pauseForReader(page)
     assert.equal(await remove.count(), 0)
     await page.getByRole('button', { name: t('common.close'), exact: true }).focus(); await pauseForReader(page)

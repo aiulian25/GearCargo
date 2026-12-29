@@ -50,8 +50,15 @@ def distance_unit_locked(vehicle):
     """Prevent a unit edit from relabelling any existing history or thresholds."""
     from app import db
     from app.models import Entry, Reminder, Todo, InsurancePolicy, TireSet
-    if vehicle.current_mileage or vehicle.avg_trip_distance or vehicle.maintenance_intervals:
+    if vehicle.current_mileage or vehicle.avg_trip_distance:
         return True
+    if vehicle.maintenance_intervals:
+        # Applicability alone has no units. Keep the lock for distances and
+        # unreadable legacy values so a unit change never relabels them.
+        from app.services.maintenance import DISABLED
+        intervals = vehicle.maintenance_intervals
+        if not isinstance(intervals, dict) or any(value != DISABLED for value in intervals.values()):
+            return True
     for model in (Entry, Reminder, Todo, InsurancePolicy, TireSet):
         if db.session.query(model.id).filter_by(vehicle_id=vehicle.id).first() is not None:
             return True

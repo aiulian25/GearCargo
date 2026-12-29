@@ -4,6 +4,7 @@ import { Outlet, NavLink, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
 import { useTranslation } from '../contexts/LanguageContext'
 import { SyncIndicator } from '../components/PWA/SyncIndicator'
+import ReceiptProgress from '../components/PWA/ReceiptProgress'
 import UpdatePill from '../components/PWA/UpdatePill'
 import DevPill from '../components/PWA/DevPill'
 import { useAppUpdate } from '../contexts/UpdateContext'
@@ -244,21 +245,21 @@ export default function AppLayout() {
     <div className="min-h-screen flex flex-col bg-(--color-bg-primary)">
       {/* Header */}
       <header className="sticky top-0 z-40 bg-(--color-bg-secondary) border-b border-(--color-border) safe-top">
-        <div className="flex items-center justify-between px-4 h-14">
+        <div className="flex items-center justify-between gap-2 px-4 min-h-14">
           {/* Logo */}
-          <NavLink to="/" className="flex items-center gap-2.5 hover:opacity-80 transition-opacity">
+          <NavLink to="/" className="flex min-w-0 items-center gap-2.5 hover:opacity-80 transition-opacity">
             <img 
               src="/icons/logo.png" 
               alt="GearCargo" 
-              className="w-8 h-8 rounded-lg object-contain"
+              className="w-8 h-8 shrink-0 rounded-lg object-contain"
             />
-            <span className="font-bold text-base text-(--color-text-primary)">
+            <span className="font-bold text-base truncate text-(--color-text-primary)">
               GearCargo
             </span>
           </NavLink>
           
           {/* Sync Status, Search, and User Menu */}
-          <div className="flex items-center gap-2">
+          <div className="flex items-center justify-end gap-2 min-w-0">
             {(updateAvailable || newerRelease) ? <UpdatePill /> : isDev ? <DevPill /> : <SyncIndicator variant="badge" />}
             {/* Search button */}
             <button
@@ -272,6 +273,7 @@ export default function AppLayout() {
             <UserMenu user={user} onLogout={handleLogout} />
           </div>
         </div>
+        <ReceiptProgress />
       </header>
 
       {/* Global Search Modal */}

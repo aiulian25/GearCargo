@@ -3,27 +3,27 @@ import { Link } from 'react-router-dom'
 import { useForm } from 'react-hook-form'
 import { useLanguage } from '../../contexts/LanguageContext'
 import { authApi } from '../../services/api'
-import toast from 'react-hot-toast'
 
 export default function ForgotPassword() {
   const { t } = useLanguage()
   const [isLoading, setIsLoading] = useState(false)
   const [emailSent, setEmailSent] = useState(false)
   const [sentEmail, setSentEmail] = useState('')
+  const [requestUnconfirmed, setRequestUnconfirmed] = useState(false)
   
   const { register, handleSubmit, formState: { errors } } = useForm()
   
   const onSubmit = async (data) => {
     setIsLoading(true)
+    setRequestUnconfirmed(false)
     try {
       await authApi.requestPasswordReset(data.email)
       setSentEmail(data.email)
       setEmailSent(true)
-      toast.success(t('auth.resetEmailSent') || 'Reset email sent!')
-    } catch (error) {
-      // Always show success to prevent email enumeration
-      setSentEmail(data.email)
-      setEmailSent(true)
+    } catch {
+      // No answer, or a refusal: the server may never have had the request, so the form stays
+      // for another try. The server's own answer is the same for every address.
+      setRequestUnconfirmed(true)
     } finally {
       setIsLoading(false)
     }
@@ -41,15 +41,18 @@ export default function ForgotPassword() {
           </div>
           
           <h1 className="text-2xl font-bold text-gray-800 mb-4">
-            {t('auth.checkEmail') || 'Check Your Email'}
+            {t('auth.resetRequestReceived')}
           </h1>
           
           <p className="text-gray-500 mb-2">
             {t('auth.resetEmailSentTo') || 'If an account exists for'}
           </p>
           <p className="text-teal-600 font-medium mb-4">{sentEmail}</p>
-          <p className="text-gray-500 mb-8">
-            {t('auth.resetEmailInstructions') || "you'll receive a password reset link shortly."}
+          <p className="text-gray-500 mb-4">
+            {t('auth.resetEmailInstructions')}
+          </p>
+          <p className="text-sm text-gray-500 mb-8">
+            {t('auth.resetEmailNotArriving')}
           </p>
           
           <div className="space-y-4">
@@ -111,6 +114,10 @@ export default function ForgotPassword() {
           </div>
         </div>
         
+        {requestUnconfirmed && (
+          <p role="alert" className="text-sm text-red-600">{t('auth.resetRequestUnconfirmed')}</p>
+        )}
+
         {/* Submit Button */}
         <button 
           type="submit" 

@@ -382,3 +382,27 @@ def test_service_create_defaults_to_user_currency(app, client, user, auth_header
     })
     assert resp.status_code == 201, resp.get_data(as_text=True)
     assert resp.get_json()['entry']['currency'] == 'RON'
+
+
+@pytest.mark.parametrize('rate', [None, True, 0, -1, float('nan'), float('inf'), 1e-99, 1e99, 'bad'])
+def test_invalid_foreign_rates_never_enter_subtotal(rate):
+    excluded = {}
+    total, converted, fx = currency_svc.sum_to_display(
+        [('GBP', 10), ('JPY', 4000), ('jpy', 1000), (None, 5), ('USD', 0)],
+        'gbp', {'GBP': .86, 'JPY': rate}, unconverted=excluded)
+    assert (total, converted, fx) == (10, False, True)
+    assert excluded == {'JPY': 5000, 'UNKNOWN': 5}
+
+
+def test_fuel_totals_round_each_foreign_fill_like_ledger(app, client, user, auth_headers):
+    user.currency = 'GBP'
+    car = _mk_vehicle(user.id)
+    for _ in range(2):
+        db.session.add(FuelEntry(vehicle_id=car.id, user_id=user.id, date=utc_today(),
+                                 currency='EUR', amount=10.03, total_price=None))
+    db.session.commit()
+    headers = auth_headers(user.id)
+    stats = client.get('/api/fuel/stats', headers=headers).json
+    ledger = client.get('/api/vehicles/summary', headers=headers).json
+    # Two lots of 8.6258 must become two lots of 8.63.
+    assert stats['total_cost'] == ledger['totals']['fuel'] == 17.26

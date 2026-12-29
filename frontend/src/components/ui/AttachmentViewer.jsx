@@ -1,19 +1,17 @@
 import { mutationOptions } from '../../utils/mutationProtocol'
-import { ocrFailed, ocrFinished, ocrLabel } from '../../utils/ocrStatus'
-import { useState, useEffect } from 'react'
+import { ocrFailed, ocrLabel } from '../../utils/ocrStatus'
+import { useCallback, useState, useEffect, useRef } from 'react'
 import { attachmentApi } from '../../services/api'
 import { useTranslation } from '../../contexts/LanguageContext'
+import AttachmentExport from './AttachmentExport'
+import ReceiptScanStatus from './ReceiptScanStatus'
+import useReceiptScan from '../../hooks/useReceiptScan'
 
 // Icons
 const Icons = {
   close: (
     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
       <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
-    </svg>
-  ),
-  download: (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
     </svg>
   ),
   edit: (
@@ -84,6 +82,47 @@ const ATTACHMENT_CATEGORIES = [
   'other'
 ]
 
+// Keyed by attachment and unmounted on close, including while a retry is pending.
+function ScanPanel({ attachmentId }) {
+  const { t } = useTranslation()
+  const { scan, actOnScan } = useReceiptScan(attachmentId)
+  const [copied, setCopied] = useState(false)
+  useEffect(() => {
+    if (!copied) return
+    const timer = setTimeout(() => setCopied(false), 2000)
+    return () => clearTimeout(timer)
+  }, [copied])
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(scan.text)
+      setCopied(true)
+    } catch {
+      // The text remains selectable when the clipboard is unavailable.
+    }
+  }
+
+  return (
+    <div className="bg-gray-900/80 border-t border-white/10 rounded-b-lg p-4 max-h-[min(30dvh,18rem)] overflow-y-auto">
+      <div className="flex items-center justify-between mb-2">
+        <span className="flex items-center gap-2 text-sm font-medium text-cyan-300">
+          {Icons.scan}
+          {t('attachments.ocrText')}
+        </span>
+        {scan?.text && (
+          <button type="button" onClick={copy}
+            className="flex items-center gap-1 text-xs text-gray-300 hover:text-white px-2 py-1 rounded-sm hover:bg-white/10">
+            {Icons.copy}
+            {copied ? t('attachments.ocrCopied') : t('attachments.copyText')}
+          </button>
+        )}
+      </div>
+      <ReceiptScanStatus scan={scan} actOnScan={actOnScan} />
+      {scan?.text && <pre className="mt-2 text-xs text-gray-300 whitespace-pre-wrap break-words font-mono leading-relaxed">{scan.text}</pre>}
+    </div>
+  )
+}
+
 const AttachmentViewer = ({ 
   attachments = [], 
   initialIndex = 0, 
@@ -95,6 +134,9 @@ const AttachmentViewer = ({
   attachment = null,
 }) => {
   const { t } = useTranslation()
+  const viewer = useRef(null)
+  const activeThumbnail = useRef(null)
+  const editPanel = useRef(null)
   const [currentIndex, setCurrentIndex] = useState(initialIndex)
   const [zoom, setZoom] = useState(1)
   const [loading, setLoading] = useState(true)
@@ -109,13 +151,6 @@ const AttachmentViewer = ({
 
   // OCR panel state
   const [showOcrPanel, setShowOcrPanel] = useState(false)
-  const [ocrData, setOcrData] = useState(null)   // { ocr_processed, has_text, ocr_text }
-  const [ocrLoading, setOcrLoading] = useState(false)
-  const [ocrCopied, setOcrCopied] = useState(false)
-  // OCR retry state
-  const [ocrRetrying, setOcrRetrying] = useState(false)
-  const [ocrRetryError, setOcrRetryError] = useState('')
-
   // PDF blob URL — fetched via the authenticated API so the iframe never needs
   // to send a Bearer token (iframes can't set headers) and never hits the
   // frame-ancestors CSP restriction on the view endpoint.
@@ -124,7 +159,7 @@ const AttachmentViewer = ({
   // Handle single attachment or array
   const allAttachments = attachment ? [attachment] : attachments
   const currentAttachment = allAttachments[currentIndex]
-  const currentScanId = currentAttachment?.is_image || currentAttachment?.is_pdf ? currentAttachment.id : null
+  const currentScanId = currentAttachment?.id
 
   useEffect(() => {
     setCurrentIndex(initialIndex)
@@ -133,24 +168,8 @@ const AttachmentViewer = ({
     setError(null)
   }, [initialIndex, isOpen])
 
-  // Reset on navigation and open the requested scan panel for images or PDFs.
   useEffect(() => {
-    let cancelled = false
-    if (isOpen && initialShowOcr && currentIndex === initialIndex && currentScanId) {
-      setShowOcrPanel(true)
-      setOcrLoading(true)
-      attachmentApi.getOcr(currentScanId)
-        .then(res => { if (!cancelled) setOcrData(res.data) })
-        .catch(() => { if (!cancelled) setOcrData({ ocr_state: 'unavailable' }) })
-        .finally(() => { if (!cancelled) setOcrLoading(false) })
-    } else {
-      setShowOcrPanel(false)
-      setOcrData(null)
-    }
-    setOcrCopied(false)
-    setOcrRetrying(false)
-    setOcrRetryError('')
-    return () => { cancelled = true }
+    setShowOcrPanel(Boolean(isOpen && initialShowOcr && currentIndex === initialIndex))
   }, [currentIndex, currentScanId, initialIndex, isOpen, initialShowOcr])
 
   // PDF blob loader — runs whenever the viewer opens or the current attachment
@@ -158,60 +177,88 @@ const AttachmentViewer = ({
   // (which sends the Bearer token in headers, something an <iframe> cannot do)
   // and hands a blob: URL to the iframe instead of the raw /api/…/view URL.
   // The blob URL is revoked on cleanup to avoid memory leaks.
+  const previewId = isOpen && currentAttachment?.file_type === 'application/pdf' ? currentAttachment.id : null
   useEffect(() => {
-    if (!isOpen || !currentAttachment) {
-      setPdfBlobUrl(prev => { if (prev) URL.revokeObjectURL(prev); return null })
-      return
-    }
-    const type = currentAttachment.file_type || ''
-    if (type !== 'application/pdf') {
-      setPdfBlobUrl(prev => { if (prev) URL.revokeObjectURL(prev); return null })
-      return
-    }
-    let cancelled = false
+    if (!previewId) return
+    const request = new AbortController()
     let objectUrl = null
     setLoading(true)
     setError(null)
-    attachmentApi.download(currentAttachment.id)
+    attachmentApi.download(previewId, request.signal)
       .then(res => {
-        if (cancelled) return
+        if (request.signal.aborted) return
         objectUrl = URL.createObjectURL(res.data)
         setPdfBlobUrl(objectUrl)
       })
       .catch(() => {
-        if (cancelled) return
+        if (request.signal.aborted) return
         setLoading(false)
-        setError('Failed to load PDF')
+        setError(true)
       })
     return () => {
-      cancelled = true
+      request.abort()
       if (objectUrl) URL.revokeObjectURL(objectUrl)
       setPdfBlobUrl(null)
     }
-  }, [isOpen, currentAttachment?.id])
+  }, [previewId])
+
+  // Keep Tab on the open panel, including when editing the file details.
+  useEffect(() => {
+    if (!isOpen) return
+    const trigger = document.activeElement
+    const panel = showEditModal ? editPanel.current : viewer.current
+    if (!panel) return
+    panel.querySelector('button')?.focus()
+    const keepFocus = event => {
+      if (event.key !== 'Tab') return
+      const controls = panel.querySelectorAll('button:enabled, textarea, select, iframe')
+      const first = controls[0]
+      const last = controls[controls.length - 1]
+      const leaving = event.shiftKey ? first : last
+      const target = event.shiftKey ? last : first
+      if (!panel.contains(document.activeElement) || document.activeElement === leaving) {
+        event.preventDefault()
+        target?.focus()
+      }
+    }
+    document.addEventListener('keydown', keepFocus)
+    return () => {
+      document.removeEventListener('keydown', keepFocus)
+      trigger?.focus()
+    }
+  }, [isOpen, showEditModal])
+
+  // Leave the image unobstructed. The arrows stay beside the scrolling strip.
+  const selectAttachment = useCallback(index => {
+    if (index < 0 || index >= allAttachments.length || index === currentIndex) return
+    setCurrentIndex(index)
+    setZoom(1)
+    setLoading(true)
+    setError(null)
+  }, [allAttachments.length, currentIndex])
+
+  useEffect(() => {
+    activeThumbnail.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+  }, [currentIndex, isOpen])
 
   // Handle keyboard navigation
   useEffect(() => {
     if (!isOpen) return
 
     const handleKeyDown = (e) => {
+      if (showEditModal) {
+        if (e.key === 'Escape') setShowEditModal(false)
+        return
+      }
       switch (e.key) {
         case 'Escape':
           onClose()
           break
         case 'ArrowLeft':
-          if (currentIndex > 0) {
-            setCurrentIndex(prev => prev - 1)
-            setZoom(1)
-            setLoading(true)
-          }
+          selectAttachment(currentIndex - 1)
           break
         case 'ArrowRight':
-          if (currentIndex < allAttachments.length - 1) {
-            setCurrentIndex(prev => prev + 1)
-            setZoom(1)
-            setLoading(true)
-          }
+          selectAttachment(currentIndex + 1)
           break
         case '+':
         case '=':
@@ -225,7 +272,7 @@ const AttachmentViewer = ({
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [isOpen, currentIndex, allAttachments.length, onClose])
+  }, [isOpen, currentIndex, selectAttachment, onClose, showEditModal])
 
   if (!isOpen || !currentAttachment) return null
 
@@ -239,24 +286,8 @@ const AttachmentViewer = ({
   }
 
   const fileType = getFileType()
+  const name = currentAttachment.original_filename || currentAttachment.filename
   const viewUrl = attachmentApi.getViewUrl(currentAttachment.id)
-
-  const handleDownload = async () => {
-    try {
-      const response = await attachmentApi.download(currentAttachment.id)
-      const blob = new Blob([response.data], { type: currentAttachment.file_type })
-      const url = window.URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = currentAttachment.original_filename || currentAttachment.filename
-      document.body.appendChild(a)
-      a.click()
-      window.URL.revokeObjectURL(url)
-      document.body.removeChild(a)
-    } catch (err) {
-      console.error('Download failed:', err)
-    }
-  }
 
   const handleOpenEdit = () => {
     setEditDescription(currentAttachment.description || '')
@@ -299,87 +330,11 @@ const AttachmentViewer = ({
     }
   }
 
-  // --- OCR helpers ---
-  const handleToggleOcr = async () => {
-    if (!['image', 'pdf'].includes(fileType)) return
-    if (showOcrPanel) {
-      setShowOcrPanel(false)
-      return
-    }
-    setShowOcrPanel(true)
-    if (!ocrData) {
-      setOcrLoading(true)
-      try {
-        const res = await attachmentApi.getOcr(currentAttachment.id)
-        setOcrData(res.data)
-      } catch (err) {
-        setOcrData({ ocr_processed: false, has_text: false, ocr_text: '' })
-      } finally {
-        setOcrLoading(false)
-      }
-    }
-  }
-
-  const handleCopyOcr = async () => {
-    if (!ocrData?.ocr_text) return
-    try {
-      await navigator.clipboard.writeText(ocrData.ocr_text)
-      setOcrCopied(true)
-      setTimeout(() => setOcrCopied(false), 2000)
-    } catch (_) {
-      // clipboard not available (e.g. insecure context) — silently ignore
-    }
-  }
-
-  // Retry OCR: reset → re-enqueue → poll until done
-  const handleRetryOcr = async () => {
-    if (!currentAttachment || ocrRetrying) return
-    setOcrRetrying(true)
-    setOcrRetryError('')
-    try {
-      const accepted = await attachmentApi.retryOcr(currentAttachment.id)
-      // Reset local OCR data so the panel shows "Scanning…"
-      setOcrData({ ocr_processed: false, has_text: false, ocr_text: '', ...accepted.data })
-      // Poll every 3 s, up to 20 attempts (60 s total)
-      let attempts = 0
-      const poll = async () => {
-        if (attempts >= 20) {
-          setOcrRetrying(false)
-          return
-        }
-        attempts++
-        try {
-          const res = await attachmentApi.getOcr(currentAttachment.id)
-          setOcrData(res.data)
-          if (ocrFinished(res.data)) {
-            setOcrRetrying(false)
-          } else {
-            setTimeout(poll, 3000)
-          }
-        } catch (_) {
-          setTimeout(poll, 3000)
-        }
-      }
-      setTimeout(poll, 3000)
-    } catch (err) {
-      const status = err.response?.status
-      if (err.response?.data?.ocr_state) {
-        setOcrData(err.response.data)
-        setOcrRetryError(ocrLabel(err.response.data, t))
-      } else if (status === 429) {
-        setOcrRetryError(t('attachments.ocrRetryRateLimited') || 'Too many retry requests. Please wait.')
-      } else {
-        setOcrRetryError(t('attachments.ocrRetryError') || 'Re-scan failed. Please try again.')
-      }
-      setOcrRetrying(false)
-    }
-  }
-
   const renderContent = () => {
     switch (fileType) {
       case 'image':
         return (
-          <div className="flex items-center justify-center h-full overflow-auto p-4">
+          <div className="flex items-center justify-center h-full overflow-auto sm:p-2">
             <img
               src={viewUrl}
               alt={currentAttachment.original_filename || 'Attachment'}
@@ -388,7 +343,7 @@ const AttachmentViewer = ({
               onLoad={() => setLoading(false)}
               onError={() => {
                 setLoading(false)
-                setError('Failed to load image')
+                setError(true)
               }}
             />
           </div>
@@ -399,13 +354,15 @@ const AttachmentViewer = ({
           <div className="w-full h-full">
             {pdfBlobUrl && (
               <iframe
-                src={pdfBlobUrl}
+                // Hide the native toolbar where supported. Its save button
+                // downloads the original rather than the clean copy below.
+                src={`${pdfBlobUrl}#toolbar=0`}
                 className="w-full h-full border-0"
                 title={currentAttachment.original_filename || 'PDF Document'}
                 onLoad={() => setLoading(false)}
                 onError={() => {
                   setLoading(false)
-                  setError('Failed to load PDF')
+                  setError(true)
                 }}
               />
             )}
@@ -417,60 +374,50 @@ const AttachmentViewer = ({
       case 'other':
       default:
         return (
-          <div className="flex flex-col items-center justify-center h-full text-gray-400">
+          <div className="flex flex-col items-center justify-center h-full p-4 text-center text-gray-300">
             {Icons.file}
-            <p className="mt-4 text-lg">{currentAttachment.original_filename || currentAttachment.filename}</p>
-            <p className="mt-2 text-sm text-gray-500">
-              {t('attachments.previewNotAvailable') || 'Preview not available for this file type'}
-            </p>
-            <button
-              onClick={handleDownload}
-              className="mt-4 px-4 py-2 bg-cyan-600 text-white rounded-lg hover:bg-cyan-700 transition-colors flex items-center gap-2"
-            >
-              {Icons.download}
-              {t('common.download') || 'Download'}
-            </button>
+            <p className="mt-4 max-w-full line-clamp-2 text-base wrap-anywhere">{name}</p>
+            <p className="mt-2 text-sm text-gray-400">{t('attachments.previewNotAvailable')}</p>
           </div>
         )
     }
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center">
+    <div role="dialog" aria-modal="true" aria-label={name}
+      className="fixed inset-0 z-50 flex items-center justify-center safe-top safe-bottom safe-left safe-right bg-black/95">
       {/* Backdrop */}
-      <div 
-        className="absolute inset-0 bg-black/90"
-        onClick={onClose}
-      />
-      
+      <div className="absolute inset-0" onClick={onClose} />
+
       {/* Content */}
-      <div className="relative z-10 w-full h-full flex flex-col max-w-6xl max-h-[90vh] mx-4">
-        {/* Header */}
-        <div className="flex items-center justify-between p-4 text-white">
-          <div className="flex items-center gap-4">
-            <h3 className="text-lg font-medium truncate max-w-md">
-              {currentAttachment.original_filename || currentAttachment.filename}
-            </h3>
+      <div ref={viewer} className="relative w-full h-full min-w-0 flex flex-col max-w-6xl sm:max-h-[95dvh] sm:mx-4 sm:rounded-xl bg-gray-950 text-white overflow-hidden">
+        <div className="flex flex-wrap items-center shrink-0 px-2 sm:px-4 py-1 sm:py-2 gap-x-2">
+          <div className="flex flex-1 min-w-0 items-center gap-2 pl-1">
+            <h3 className="truncate text-sm sm:text-base font-medium" title={name}>{name}</h3>
             {allAttachments.length > 1 && (
-              <span className="text-gray-400 text-sm">
+              <span className="shrink-0 text-gray-300 text-sm">
                 {currentIndex + 1} / {allAttachments.length}
               </span>
             )}
-            {/* Show category badge */}
             {currentAttachment.category && (
-              <span className="px-2 py-0.5 rounded-full text-xs bg-cyan-500/20 text-cyan-400">
+              <span className="shrink-0 max-w-[38%] truncate px-2 py-0.5 rounded-full text-xs bg-cyan-500/20 text-cyan-300">
                 {t(`attachments.category.${currentAttachment.category}`) || currentAttachment.category}
               </span>
             )}
           </div>
-          
-          <div className="flex items-center gap-2">
+          <button type="button" onClick={onClose}
+            className="sm:order-last p-2.5 hover:bg-white/10 rounded-lg transition-colors"
+            title={t('common.close')} aria-label={t('common.close')}>
+            {Icons.close}
+          </button>
+
+          <div className={`flex items-center gap-1 ${fileType === 'image' ? 'w-full sm:w-auto' : 'max-sm:order-first'}`}>
             {/* Zoom controls for images */}
             {fileType === 'image' && (
               <>
                 <button
                   onClick={() => setZoom(prev => Math.max(prev - 0.25, 0.5))}
-                  className="p-2 hover:bg-white/10 rounded-lg transition-colors"
+                  className="p-3 hover:bg-white/10 rounded-lg transition-colors"
                   title={t('common.zoomOut') || 'Zoom Out'}
                 >
                   {Icons.zoomOut}
@@ -480,7 +427,7 @@ const AttachmentViewer = ({
                 </span>
                 <button
                   onClick={() => setZoom(prev => Math.min(prev + 0.25, 3))}
-                  className="p-2 hover:bg-white/10 rounded-lg transition-colors"
+                  className="p-3 hover:bg-white/10 rounded-lg transition-colors"
                   title={t('common.zoomIn') || 'Zoom In'}
                 >
                   {Icons.zoomIn}
@@ -491,7 +438,7 @@ const AttachmentViewer = ({
             {/* Edit button */}
             <button
               onClick={handleOpenEdit}
-              className="p-2 hover:bg-white/10 rounded-lg transition-colors"
+              className="ml-auto p-3 hover:bg-white/10 rounded-lg transition-colors"
               title={t('common.edit') || 'Edit'}
             >
               {Icons.edit}
@@ -500,38 +447,22 @@ const AttachmentViewer = ({
             {/* OCR and PDF text status */}
             {['image', 'pdf'].includes(fileType) && (
               <button
-                onClick={handleToggleOcr}
-                className={`p-2 rounded-lg transition-colors ${showOcrPanel ? 'bg-cyan-500/30 text-cyan-300' : 'hover:bg-white/10'}`}
+                type="button"
+                aria-expanded={showOcrPanel}
+                onClick={() => setShowOcrPanel(value => !value)}
+                className={`p-3 rounded-lg transition-colors ${showOcrPanel ? 'bg-cyan-500/30 text-cyan-300' : 'hover:bg-white/10'}`}
                 title={t('attachments.ocrText') || 'Scanned Text'}
               >
                 {Icons.scan}
               </button>
             )}
-            
-            {/* Download button */}
-            <button
-              onClick={handleDownload}
-              className="p-2 hover:bg-white/10 rounded-lg transition-colors"
-              title={t('common.download') || 'Download'}
-            >
-              {Icons.download}
-            </button>
-            
-            {/* Close button */}
-            <button
-              onClick={onClose}
-              className="p-2 hover:bg-white/10 rounded-lg transition-colors"
-              title={t('common.close') || 'Close'}
-            >
-              {Icons.close}
-            </button>
           </div>
         </div>
         
         {/* Main content area */}
-        <div className="flex-1 relative bg-gray-900/50 rounded-lg overflow-hidden">
+        <div className="flex-1 min-h-0 relative bg-gray-900 overflow-hidden">
           {/* Loading spinner */}
-          {loading && fileType !== 'other' && (
+          {loading && ['image', 'pdf'].includes(fileType) && (
             <div className="absolute inset-0 flex items-center justify-center bg-gray-900/50 z-10">
               <div className="w-10 h-10 border-4 border-cyan-500 border-t-transparent rounded-full animate-spin" />
             </div>
@@ -540,15 +471,7 @@ const AttachmentViewer = ({
           {/* Error message */}
           {error && (
             <div className="absolute inset-0 flex items-center justify-center bg-gray-900/50 z-10">
-              <div className="text-red-400 text-center">
-                <p>{error}</p>
-                <button
-                  onClick={handleDownload}
-                  className="mt-4 px-4 py-2 bg-cyan-600 text-white rounded-lg hover:bg-cyan-700 transition-colors"
-                >
-                  {t('common.download') || 'Download'} {t('common.instead') || 'instead'}
-                </button>
-              </div>
+              <p className="text-red-300 text-center">{t('attachments.previewFailed')}</p>
             </div>
           )}
           
@@ -557,207 +480,111 @@ const AttachmentViewer = ({
 
         {/* OCR Panel — slides in below the image when scan button is active */}
         {showOcrPanel && ['image', 'pdf'].includes(fileType) && (
-          <div className="bg-gray-900/80 border-t border-white/10 rounded-b-lg p-4 max-h-72 overflow-y-auto">
-            <div className="flex items-center justify-between mb-2">
-              <span className="flex items-center gap-2 text-sm font-medium text-cyan-300">
-                {Icons.scan}
-                {t('attachments.ocrText') || 'Scanned Text'}
-              </span>
-              <div className="flex items-center gap-1">
-                {ocrData?.has_text && (
-                  <button
-                    onClick={handleCopyOcr}
-                    className="flex items-center gap-1 text-xs text-gray-400 hover:text-white transition-colors px-2 py-1 rounded-sm hover:bg-white/10"
-                  >
-                    {Icons.copy}
-                    {ocrCopied ? (t('attachments.ocrCopied') || 'Copied!') : (t('attachments.copyText') || 'Copy')}
-                  </button>
-                )}
-              </div>
-            </div>
-            {ocrLoading ? (
-              <div className="flex items-center gap-2 text-sm text-gray-400">
-                <div className="w-4 h-4 border-2 border-cyan-500 border-t-transparent rounded-full animate-spin shrink-0" />
-                {t('attachments.ocrPending') || 'Scanning…'}
-              </div>
-            ) : ocrFailed(ocrData) || !ocrData?.ocr_processed ? (
-              <div className="flex items-center justify-between gap-3">
-                <p className="text-sm text-gray-500 italic">
-                  {ocrLabel(ocrData, t)}
-                </p>
-                {!ocrRetrying && (
-                  <button
-                    onClick={handleRetryOcr}
-                    className="shrink-0 flex items-center gap-1 text-xs text-cyan-400 hover:text-white px-2 py-1 rounded-sm hover:bg-white/10 transition-colors touch-manipulation min-h-[36px]"
-                    title={t('attachments.ocrRetry') || 'Re-scan'}
-                  >
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                      <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
-                    </svg>
-                    {t('attachments.ocrRetry') || 'Re-scan'}
-                  </button>
-                )}
-              </div>
-            ) : ocrData?.has_text ? (
-              <pre className="text-xs text-gray-300 whitespace-pre-wrap font-mono leading-relaxed">
-                {ocrData.ocr_text}
-              </pre>
-            ) : (
-              <div className="space-y-2">
-                <p className="text-sm text-gray-500 italic">
-                  {t('attachments.ocrEmpty') || 'No text detected in this image.'}
-                </p>
-                {ocrRetryError && (
-                  <p className="text-xs text-red-400">{ocrRetryError}</p>
-                )}
-                <button
-                  onClick={handleRetryOcr}
-                  disabled={ocrRetrying}
-                  className="flex items-center gap-1.5 text-xs text-cyan-400 hover:text-white px-3 py-1.5 rounded-sm border border-cyan-500/30 hover:border-cyan-400/60 hover:bg-white/5 transition-colors disabled:opacity-50 touch-manipulation min-h-[36px]"
-                >
-                  {ocrRetrying ? (
-                    <>
-                      <div className="w-3 h-3 border border-cyan-400 border-t-transparent rounded-full animate-spin shrink-0" />
-                      {t('attachments.ocrRetrying') || 'Re-scanning…'}
-                    </>
-                  ) : (
-                    <>
-                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
-                      </svg>
-                      {t('attachments.ocrRetry') || 'Re-scan'}
-                    </>
-                  )}
-                </button>
-              </div>
-            )}
-          </div>
+          <ScanPanel key={`scan-${currentScanId}`} attachmentId={currentScanId} />
         )}
-        
+
         {/* Thumbnail strip — multi-attachment navigation with OCR status badges */}
         {allAttachments.length > 1 && (
-          <div
-            className="flex gap-2 px-3 py-2 overflow-x-auto overscroll-x-contain bg-gray-900/70 border-t border-white/10"
-            style={{ scrollbarWidth: 'thin', scrollbarColor: '#4b5563 transparent' }}
-            role="tablist"
-            aria-label={t('attachments.stripLabel') || 'Attachments'}
-          >
-            {allAttachments.map((att, idx) => {
-              const isActive = idx === currentIndex
-              const isImage = att.file_type?.startsWith('image/')
-
-              // OCR status — only meaningful for images
-              let ocrBadge = null
-              if (isImage) {
-                if (ocrFailed(att) || !att.ocr_processed) {
-                  ocrBadge = (
-                    <span
-                      className="absolute top-0.5 right-0.5 w-4 h-4 flex items-center justify-center rounded-full bg-gray-900/80"
-                      title={ocrLabel(att, t)}
-                    >
-                      {ocrFailed(att) ? '!' : att.ocr_state === 'running'
-                        ? <span className="w-3 h-3 border border-cyan-400 border-t-transparent rounded-full animate-spin block" /> : '…'}
-                    </span>
-                  )
-                } else if (att.has_text) {
-                  ocrBadge = (
-                    <span
-                      className="absolute top-0.5 right-0.5 w-4 h-4 flex items-center justify-center rounded-full bg-emerald-500 text-white text-[9px] font-bold leading-none"
-                      title={t('attachments.ocrStatusScanned') || 'Scanned ✓'}
-                      aria-label={t('attachments.ocrStatusScanned') || 'Scanned'}
-                    >✓</span>
-                  )
-                } else {
-                  ocrBadge = (
-                    <span
-                      className="absolute top-0.5 right-0.5 w-4 h-4 flex items-center justify-center rounded-full bg-gray-600 text-gray-300 text-[9px] font-bold leading-none"
-                      title={t('attachments.ocrStatusNoText') || 'No text'}
-                      aria-label={t('attachments.ocrStatusNoText') || 'No text'}
-                    >–</span>
-                  )
-                }
-              }
-
-              return (
-                <button
-                  key={att.id}
-                  role="tab"
-                  aria-selected={isActive}
-                  onClick={() => {
-                    setCurrentIndex(idx)
-                    setZoom(1)
-                    setLoading(true)
-                    setError(null)
-                  }}
-                  className={`relative shrink-0 w-14 h-14 rounded-lg overflow-hidden border-2 transition-all touch-manipulation ${
-                    isActive
-                      ? 'border-cyan-400 ring-1 ring-cyan-400/50'
-                      : 'border-transparent hover:border-white/40'
-                  }`}
-                  title={att.original_filename || att.filename}
-                  aria-label={att.original_filename || att.filename}
-                >
-                  {isImage ? (
-                    <img
-                      src={attachmentApi.getViewUrl(att.id)}
-                      alt=""
-                      className="w-full h-full object-cover"
-                      loading="lazy"
-                    />
-                  ) : (
-                    <div className="w-full h-full bg-gray-700 flex items-center justify-center text-gray-400">
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-                        <polyline points="14 2 14 8 20 8"/>
-                      </svg>
-                    </div>
-                  )}
-                  {ocrBadge}
-                </button>
-              )
-            })}
-          </div>
-        )}
-
-        {/* Navigation arrows for multiple attachments */}
-        {allAttachments.length > 1 && (
-          <>
+          <div className="flex items-center justify-between gap-1 px-1 bg-gray-900/70 border-t border-white/10">
             <button
+              type="button"
               aria-label={t('common.previous')}
-              onClick={() => {
-                if (currentIndex > 0) {
-                  setCurrentIndex(prev => prev - 1)
-                  setZoom(1)
-                  setLoading(true)
-                  setError(null)
-                }
-              }}
+              onClick={() => selectAttachment(currentIndex - 1)}
               disabled={currentIndex === 0}
-              className={`absolute left-6 top-1/2 -translate-y-1/2 p-3 rounded-full bg-black/50 text-white transition-all ${
-                currentIndex === 0 ? 'opacity-30 cursor-not-allowed' : 'hover:bg-black/70'
-              }`}
+              className="shrink-0 p-2.5 rounded-full enabled:hover:bg-white/10 disabled:opacity-30"
             >
               {Icons.chevronLeft}
             </button>
-            <button
-              aria-label={t('common.next')}
-              onClick={() => {
-                if (currentIndex < allAttachments.length - 1) {
-                  setCurrentIndex(prev => prev + 1)
-                  setZoom(1)
-                  setLoading(true)
-                  setError(null)
+            <div
+              className="flex min-w-0 gap-2 px-1 py-2 overflow-x-auto overscroll-x-contain"
+              style={{ scrollbarWidth: 'thin', scrollbarColor: '#4b5563 transparent' }}
+              role="tablist"
+              aria-label={t('attachments.stripLabel') || 'Attachments'}
+            >
+              {allAttachments.map((att, idx) => {
+                const isActive = idx === currentIndex
+                const isImage = att.file_type?.startsWith('image/')
+
+                // OCR status — only meaningful for images
+                let ocrBadge = null
+                if (isImage) {
+                  if (ocrFailed(att) || !att.ocr_processed) {
+                    ocrBadge = (
+                      <span
+                        className="absolute top-0.5 right-0.5 w-4 h-4 flex items-center justify-center rounded-full bg-gray-900/80"
+                        title={ocrLabel(att, t)}
+                      >
+                        {ocrFailed(att) ? '!' : att.ocr_state === 'running'
+                          ? <span className="w-3 h-3 border border-cyan-400 border-t-transparent rounded-full animate-spin block" /> : '…'}
+                      </span>
+                    )
+                  } else if (att.has_text) {
+                    ocrBadge = (
+                      <span
+                        className="absolute top-0.5 right-0.5 w-4 h-4 flex items-center justify-center rounded-full bg-emerald-500 text-white text-[9px] font-bold leading-none"
+                        title={t('attachments.ocrStatusScanned') || 'Scanned ✓'}
+                        aria-label={t('attachments.ocrStatusScanned') || 'Scanned'}
+                      >✓</span>
+                    )
+                  } else {
+                    ocrBadge = (
+                      <span
+                        className="absolute top-0.5 right-0.5 w-4 h-4 flex items-center justify-center rounded-full bg-gray-600 text-gray-300 text-[9px] font-bold leading-none"
+                        title={t('attachments.ocrStatusNoText') || 'No text'}
+                        aria-label={t('attachments.ocrStatusNoText') || 'No text'}
+                      >–</span>
+                    )
+                  }
                 }
-              }}
+
+                return (
+                  <button
+                    key={att.id}
+                    role="tab"
+                    aria-selected={isActive}
+                    ref={isActive ? activeThumbnail : null}
+                    onClick={() => selectAttachment(idx)}
+                    className={`relative shrink-0 w-14 h-14 rounded-lg overflow-hidden border-2 transition-all touch-manipulation ${
+                      isActive
+                        ? 'border-cyan-400 ring-1 ring-cyan-400/50'
+                        : 'border-transparent hover:border-white/40'
+                    }`}
+                    title={att.original_filename || att.filename}
+                    aria-label={att.original_filename || att.filename}
+                  >
+                    {isImage ? (
+                      <img
+                        src={attachmentApi.getViewUrl(att.id)}
+                        alt=""
+                        className="w-full h-full object-cover"
+                        loading="lazy"
+                      />
+                    ) : (
+                      <div className="w-full h-full bg-gray-700 flex items-center justify-center text-gray-400">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                          <polyline points="14 2 14 8 20 8"/>
+                        </svg>
+                      </div>
+                    )}
+                    {ocrBadge}
+                  </button>
+                )
+              })}
+            </div>
+            <button
+              type="button"
+              aria-label={t('common.next')}
+              onClick={() => selectAttachment(currentIndex + 1)}
               disabled={currentIndex === allAttachments.length - 1}
-              className={`absolute right-6 top-1/2 -translate-y-1/2 p-3 rounded-full bg-black/50 text-white transition-all ${
-                currentIndex === allAttachments.length - 1 ? 'opacity-30 cursor-not-allowed' : 'hover:bg-black/70'
-              }`}
+              className="shrink-0 p-2.5 rounded-full enabled:hover:bg-white/10 disabled:opacity-30"
             >
               {Icons.chevronRight}
             </button>
-          </>
+          </div>
         )}
+
+        <AttachmentExport key={currentAttachment.id} attachment={currentAttachment} />
       </div>
       
       {/* Edit Attachment Modal */}
@@ -766,7 +593,7 @@ const AttachmentViewer = ({
           className="fixed inset-0 z-60 flex items-center justify-center bg-black/70 p-4"
           onClick={() => setShowEditModal(false)}
         >
-          <div 
+          <div ref={editPanel}
             className="bg-(--color-bg-card) rounded-2xl w-full max-w-md overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
@@ -827,7 +654,7 @@ const AttachmentViewer = ({
               </div>
               
               {/* File info (read-only) */}
-              <div className="text-xs text-(--color-text-muted) p-3 bg-(--color-bg-tertiary) rounded-lg">
+              <div className="text-xs text-(--color-text-muted) p-3 wrap-anywhere bg-(--color-bg-tertiary) rounded-lg">
                 <p><strong>{t('common.filename') || 'Filename'}:</strong> {currentAttachment.original_filename || currentAttachment.filename}</p>
                 <p><strong>{t('common.size') || 'Size'}:</strong> {currentAttachment.file_size ? `${(currentAttachment.file_size / 1024).toFixed(1)} KB` : '-'}</p>
               </div>

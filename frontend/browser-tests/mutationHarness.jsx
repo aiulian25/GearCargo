@@ -7,13 +7,14 @@ import { AuthProvider, useAuth } from '../src/contexts/AuthContext'
 import { LanguageProvider } from '../src/contexts/LanguageContext'
 import EditVehicle from '../src/pages/vehicles/EditVehicle'
 import api from '../src/services/api'
+import { chargingApi } from '../src/services/chargingApi'
 import { mutationOptions } from '../src/utils/mutationProtocol'
 
 export default function Harness() {
   const auth = useAuth()
-  useEffect(() => { window.gc007 = { auth, api, mutationOptions } }, [auth])
+  useEffect(() => { window.gc007 = { auth, api, chargingApi, mutationOptions } }, [auth])
   return <><Toaster /><Routes>
-    <Route path="/vehicles/:id/edit" element={<EditVehicle />} />
+    <Route path="/vehicles/:id/edit" element={auth.isAuthenticated && <EditVehicle />} />
     <Route path="*" element={<p>{auth.isLoading ? 'Loading' : auth.user?.username || 'Signed out'}</p>} />
   </Routes></>
 }

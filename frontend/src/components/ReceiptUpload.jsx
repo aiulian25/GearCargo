@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react'
+import { useEffect, useState, useRef } from 'react'
 import { useTranslation } from '../contexts/LanguageContext'
 
 // SVG Icons
@@ -44,12 +44,21 @@ const Icons = {
   ),
 }
 
-export default function ReceiptUpload({ onFileSelect, onFileRemove, selectedFile, preview, label, durableDraft = false, disabled = false }) {
+function stopPreview(reader) {
+  if (!reader.current) return
+  reader.current.onloadend = null
+  reader.current.abort()
+  reader.current = null
+}
+
+export default function ReceiptUpload({ onFileSelect, onFileRemove, selectedFile, preview, label, durableDraft = false, disabled = false, optional = true }) {
   const { t } = useTranslation()
   const fileInputRef = useRef(null)
   const cameraInputRef = useRef(null)
   const [dragActive, setDragActive] = useState(false)
   const [previewUrl, setPreviewUrl] = useState(preview || null)
+  const previewReader = useRef(null)
+  useEffect(() => () => stopPreview(previewReader), [])
 
   const handleFileSelect = (file) => {
     if (!file || disabled) return
@@ -74,18 +83,21 @@ export default function ReceiptUpload({ onFileSelect, onFileRemove, selectedFile
       return
     }
 
+    // Replacing a photo must clear both the previous preview and any pending read.
+    stopPreview(previewReader)
+    setPreviewUrl(null)
     // Inline preview only for formats the browser can actually render. HEIC/HEIF
     // can't be decoded by most browsers, so skip the preview (the server returns
     // a JPEG after transcoding) rather than showing a broken image.
     const isRenderable = /^image\/(jpeg|png|gif|webp)$/.test(file.type)
     if (isRenderable) {
       const reader = new FileReader()
+      previewReader.current = reader
       reader.onloadend = () => {
+        previewReader.current = null
         setPreviewUrl(reader.result)
       }
       reader.readAsDataURL(file)
-    } else {
-      setPreviewUrl(null)
     }
 
     onFileSelect(file)
@@ -124,6 +136,7 @@ export default function ReceiptUpload({ onFileSelect, onFileRemove, selectedFile
   }
 
   const handleRemove = () => {
+    stopPreview(previewReader)
     setPreviewUrl(null)
     if (fileInputRef.current) fileInputRef.current.value = ''
     if (cameraInputRef.current) cameraInputRef.current.value = ''
@@ -139,7 +152,7 @@ export default function ReceiptUpload({ onFileSelect, onFileRemove, selectedFile
   return (
     <div className="space-y-3">
       <label className="block text-sm font-medium text-(--color-text-secondary)">
-        {label || t('receipt.label') || 'Receipt / Document'} ({t('receipt.optional') || 'optional'})
+        {label || t('receipt.label') || 'Receipt / Document'}{optional && ` (${t('receipt.optional') || 'optional'})`}
       </label>
       
       {durableDraft && <p className="text-xs text-(--color-text-muted)">{t('pwa.sync.receipts.selectionNotice')}</p>}
@@ -238,7 +251,7 @@ export default function ReceiptUpload({ onFileSelect, onFileRemove, selectedFile
       )}
       
       {/* Action buttons */}
-      <div className="flex gap-3">
+      <div className="flex flex-wrap gap-3">
         <button
           type="button"
           onClick={handleBrowseClick}

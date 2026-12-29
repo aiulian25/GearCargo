@@ -8,7 +8,7 @@ the vehicle stayed fully visible.
 from datetime import timedelta
 
 from app import db
-from app.models import Vehicle, InsurancePolicy, TaxEntry
+from app.models import ChargingEntry, Vehicle, InsurancePolicy, TaxEntry
 from app.utils.timeutils import utc_today
 
 TODAY = utc_today()
@@ -67,6 +67,23 @@ def test_soft_delete_preserves_insurance_and_recurring_taxes(app, client, user, 
         assert policy.end_date == TODAY + timedelta(days=335)
         tax = TaxEntry.query.filter_by(vehicle_id=vid).first()
         assert tax.recurring is True and tax.next_due_date == TODAY + timedelta(days=20)
+
+
+def test_archiving_then_restoring_keeps_the_same_charging_session(client, user, auth_headers):
+    vid = _create_vehicle(client, user, auth_headers, 'Plug-in')
+    session = ChargingEntry(user_id=user.id, vehicle_id=vid, date=TODAY, location_type='public',
+                            energy_basis='unknown', measurement_point='unknown', charger_type='dc',
+                            cost_basis='billed', billed_total=7, amount=7)
+    db.session.add(session)
+    db.session.commit()
+    original = session.id, session.revision
+    path = f'/api/vehicles/{vid}'
+    for change, url in [(client.delete, path), (client.post, path + '/unarchive')]:
+        assert change(url, headers=auth_headers(user.id)).status_code == 200
+        db.session.expire_all()
+        record = ChargingEntry.query.filter_by(vehicle_id=vid).one()
+        assert (record.id, record.revision) == original
+        assert record.energy_kwh is None and record.amount == record.billed_total == 7
 
 
 def test_hard_delete_removes_entirely(app, client, user, auth_headers):

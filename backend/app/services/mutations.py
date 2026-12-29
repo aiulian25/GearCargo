@@ -85,6 +85,11 @@ def _receipt(user_id, key, fingerprint):
 
 def _conflict(model, user_id, record_id):
     current = model.query.filter_by(id=record_id, user_id=user_id).first() if record_id is not None else None
+    return revision_conflict(current)
+
+
+def revision_conflict(current):
+    """Return the same conflict for an already scoped and locked record."""
     return jsonify({'error': 'This record changed after you opened it. Reload and review before saving.',
                     'code': 'REVISION_CONFLICT', 'current_revision': current.revision if current else None,
                     'current': current.to_dict() if current else None}), 409

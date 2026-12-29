@@ -3,7 +3,7 @@
 named "{App}_{User}_{timestamp}.zip"). Consequently run-now retention pruned
 NOTHING (disk filled) and "Send latest to external" 404'd with "No stored
 backups found." Both now match ANY .zip, consistent with get_backup_status()
-and the scheduler's cleanup_user_backups().
+and the shared rule in services.backup_retention.
 """
 
 import os
@@ -31,7 +31,8 @@ def _write_zip(folder, name, mtime):
 
 def test_retention_prunes_prefixless_backups_beyond_max(app):
     """12 '{App}_{User}_*.zip' files, max_backups=10 → the 2 oldest are pruned."""
-    from app.routes.backup import cleanup_old_backups, get_backup_folder
+    from app.routes.backup import get_backup_folder
+    from app.services.backup_retention import apply_retention
     with app.app_context():
         u = _make_user()
         folder = os.path.join(get_backup_folder(), str(u.id))
@@ -42,8 +43,8 @@ def test_retention_prunes_prefixless_backups_beyond_max(app):
                        base - (12 - i) * 3600)  # distinct mtimes, ascending
 
         # retention_days huge so ONLY the max_backups rule applies (keep 10 newest).
-        deleted = cleanup_old_backups(u.id, max_backups=10, retention_days=3650)
-        assert deleted == 2
+        outcome = apply_retention(u.id, 10, 3650, folder)
+        assert outcome == {'deleted': 2, 'failed': 0}
         remaining = [f for f in os.listdir(folder) if f.endswith(".zip")]
         assert len(remaining) == 10
 

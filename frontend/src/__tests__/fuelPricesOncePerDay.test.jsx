@@ -33,7 +33,7 @@ vi.mock('../services/api', () => {
   return {
     vehicleApi: { getAll: answer({ vehicles: [] }), getRecentTransactions: answer({ transactions: [] }) },
     externalApi: { getFuelPrices: vi.fn(), history: vi.fn() },
-    insuranceApi: { getActive: answer({ policies: [] }), getExpiring: answer({ policies: [] }) },
+    insuranceApi: { getBadges: answer({ badges: [] }) },
     dueApi: { get: answer({ items: [] }) },
   }
 })
@@ -130,7 +130,7 @@ it('a landing within a day shows the kept prices and history without a request o
   await screen.findByText(priceText(KEPT_PRICE))
   await waitFor(() => expect(keptCopy()?.history).toBeTruthy())
   expect(externalApi.getFuelPrices).toHaveBeenCalledWith(
-    'UK', 'United Kingdom', DEVICE_COORDINATES.latitude, DEVICE_COORDINATES.longitude, false)
+    'UK', 'United Kingdom', DEVICE_COORDINATES.latitude, DEVICE_COORDINATES.longitude, false, expect.any(AbortSignal))
   view.unmount()
   vi.clearAllMocks()
   // The saved position lasts ten minutes; without it a request would have to read the device again.
@@ -225,7 +225,7 @@ it.each([
   await screen.findByRole('heading', { name: translations.en.fuelPrices.title })
   expect(screen.queryByText(priceText(KEPT_PRICE))).toBeNull()
   expect(externalApi.getFuelPrices).toHaveBeenCalledTimes(1)
-  expect(externalApi.getFuelPrices).toHaveBeenCalledWith(...request)
+  expect(externalApi.getFuelPrices).toHaveBeenCalledWith(...request, expect.any(AbortSignal))
 })
 
 it('the refresh button asks the server to download again and shows its answer', async () => {
@@ -239,7 +239,7 @@ it('the refresh button asks the server to download again and shows its answer', 
 
   expect(await screen.findByText(priceText(NEW_PRICE))).toBeTruthy()
   expect(externalApi.getFuelPrices).toHaveBeenCalledTimes(1)
-  expect(externalApi.getFuelPrices).toHaveBeenCalledWith('UK', 'United Kingdom', null, null, true)
+  expect(externalApi.getFuelPrices).toHaveBeenCalledWith('UK', 'United Kingdom', null, null, true, expect.any(AbortSignal))
 })
 
 it('an answer replayed from the offline cache is shown once but does not count as fresh', async () => {

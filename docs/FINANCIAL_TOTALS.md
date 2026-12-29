@@ -4,7 +4,7 @@ GC-019 centralizes operating costs in `app.services.expense_ledger`. Vehicle sta
 fleet summary, yearly expense charts, report previews and private/shared PDFs use
 `recorded_expenses_plus_scheduled_insurance`:
 
-- Fuel, service, repair, tax, parking and consumables use their recorded dates.
+- Fuel, charging, service, repair, tax, parking and consumables use their recorded dates.
   Fuel uses `total_price`, falling back to `amount` only when it is null.
 - Insurance is a **scheduled estimate**, not verified payment. Installments start
   on the policy start date and repeat monthly, quarterly, semiannually or annually.
@@ -15,8 +15,8 @@ fleet summary, yearly expense charts, report previews and private/shared PDFs us
   estimates inside their stored coverage interval. No implicit renewal is added.
   Status does not prove payment; historical cancellation timing cannot be recovered
   if the stored end date was not updated.
-- Each amount is converted at the same current rate snapshot and rounded to cents
-  before aggregation. These are display estimates, not historical FX accounts.
+- Each calculation uses one exchange-rate snapshot and rounds individual costs
+  to cents before aggregation. Estimates use the available rates at calculation time.
   Missing/invalid rates or unknown currencies exclude nonzero amounts from the
   numeric subtotal: `converted=false` and `unconverted` disclose this. Zero amounts
   need no FX rate. Per-distance costs and forecasts from incomplete totals are
@@ -43,6 +43,80 @@ Migration `gc019_purchase_currency` adds metadata only: no expense amounts or
 historical purchase currencies are rewritten. Downgrading removes that metadata;
 retain a version-4.3 personal backup before rollback. See USER_BACKUPS.md for
 compatibility with older portable backups.
+
+## Charging costs
+
+Each session adds one [charging expense](CHARGING.md#cost-and-energy-totals).
+The saved amount already includes fees or the final bill. For example,
+20 kWh at £0.25 plus £1.50 contributes £6.50. Replacing it with a
+£6.20 bill changes the subtotal to £6.20. A zero bill overrides the
+estimate too. Neither operation changes fuel volume or fuel spending.
+
+- `entry_counts.charging` includes free and unpriced sessions. Only known,
+  convertible amounts contribute to `totals.charging` and the grand total.
+  Timeline and recent activity retain source currency. Convert and round
+  each foreign amount to cents before adding it to a month or a report.
+- When there are charges or unpriced fuel, `unpriced_count` counts unknown prices separately
+  from exchange-rate gaps. `converted` describes conversion for all categories,
+  while `charging_converted` covers priced charging alone. A free charge needs
+  no exchange rate. `cost_complete` requires both known prices and successful
+  conversions. Monthly rows carry the same completeness information and
+  `charging_count`. Incomplete costs do not support cost-per-distance figures.
+- The expense page subtotal covers only its current records. The period
+  subtotal covers every page. Selected-year and monthly summaries, report
+  previews and PDFs all use the ledger. [Private reports and charts](CHARGING.md#read-a-report-or-chart)
+  separate measured and estimated kWh and show fixed fees by original currency.
+  These fees never increase the stored bill. Shared reports expose financial
+  aggregates and counts, omitting energy, fee details, site names, notes,
+  receipts and session IDs. Weekly and monthly
+  emails retain their existing periods and list charging separately.
+
+An electric-labelled purchase counts once under fuel until the owner confirms
+charging in [review](CHARGING.md#historical-review-and-one-expense). The date,
+currency, receipt and bill stay with that purchase. Even a zero bill overrides
+the amount field. When both fields are missing, `unpriced_fuel_count` identifies
+the fuel portion of `unpriced_count`. The pending quantity contributes to
+neither liquid nor electric efficiency. Correcting the fuel or undoing a
+decision rebuilds affected measurements without repricing the purchase.
+
+## Exchange-rate labels and recovery
+
+A page or report converts through EUR only when two different, known currencies
+and a nonzero amount require it. The first such conversion selects one snapshot
+for the response. The page never waits for the rate provider. A later request
+can use a newer snapshot, even while an earlier page remains open.
+
+| `rate_status` | Meaning at calculation time |
+| --- | --- |
+| `not_needed` | No conversion was necessary. No cache or provider lookup. |
+| `fresh` | The last successful rate fetch was less than 24 hours ago. |
+| `stale` | The last successful fetch was at least 24 hours and less than seven days ago. Use these older rates while a refresh runs. |
+| `fallback` | There is no usable saved snapshot. The app used its built-in estimates. |
+| `missing` | A nonzero amount lacked a currency or rate. The total excludes it. Any remaining conversions are estimates. |
+
+`rates_as_of` is the UTC time the server retrieved the rate snapshot. It can
+be null, including for built-in estimates. It does not date the transaction
+or the provider's quote. A missing rate takes precedence over the other
+labels. A partial provider response is never filled in with built-in estimates.
+`converted` describes completeness. A complete conversion can still be an
+estimate. `fx_applied` indicates that a nonzero amount needed conversion,
+including an attempt that failed. See `unconverted` for excluded amounts where
+the API exposes them. Shared reports disclose the status without source rows.
+Year-to-date, annualized insurance and purchase-inclusive totals carry their
+own labels so an older expense cannot change the current year's warning.
+
+A worker keeps its last successful snapshot locally. Redis shares successful
+snapshots and a 60-second refresh lease across workers. Failure never updates
+the retrieval time. Another conversion can retry after the one-minute cooldown.
+Without Redis, each worker coalesces its own refreshes. The seven-day retention
+limit also applies to the local copy. Only fresh rates can turn non-EUR fuel
+bulletin prices into new price history.
+
+Opening a previously cached private page offline can show the original
+response and its retrieval time, subject to the existing
+[private cache rules](PRIVATE_BROWSER_DATA.md). No browser-side rate history
+or polling is added. Reload online to see updated totals. Shared links require
+a connection.
 
 ## The currency of a record
 

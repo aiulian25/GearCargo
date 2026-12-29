@@ -46,3 +46,23 @@ export function createCurrencyFormatter({ language, currency: defaultCurrency, u
     }
   }
 }
+
+/** A zero subtotal with excluded charges is not evidence of free charging.
+ * A missing rate for fuel, for example, does not affect a charging-only subtotal.
+ */
+export function incompleteCostLabel(t, value, coverage, category) {
+  if (value !== 0 || !coverage) return null
+  const fuel = coverage.unpriced_fuel_count ?? 0
+  if (category === 'fuel') return fuel > 0 ? t('financial.costUnknown') : null
+  const chargingOnly = category === 'charging'
+  if (coverage.unpriced_count > (chargingOnly ? fuel : 0)) return t('financial.costUnknown')
+  const complete = chargingOnly ? coverage.charging_converted : coverage.cost_complete
+  return complete === false ? t('financial.unavailable') : null
+}
+
+export function formatReportTotal(report, key, t, formatCurrency, defaultDecimals) {
+  const value = report.totals?.[key] ?? 0
+  const coverage = ['fuel', 'charging', 'grand_total'].includes(key) ? report : null
+  return incompleteCostLabel(t, value, coverage, key)
+    ?? formatCurrency(value, { currency: report.currency, decimals: report.entry_counts?.charging ? 2 : defaultDecimals })
+}

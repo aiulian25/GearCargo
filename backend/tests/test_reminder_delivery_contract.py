@@ -121,11 +121,12 @@ def test_snoozed_mileage_crossing_stays_silent_until_deadline(app, user, clock, 
     assert r.mileage_notified
 
 
-@pytest.mark.parametrize('preference', ['master', 'push', 'email', 'email_type', 'inactive'])
+@pytest.mark.parametrize('preference', ['master', 'email_switch', 'push', 'email', 'email_type', 'inactive'])
 def test_preferences_do_not_mark_unsent_channels_delivered(app, user, clock, transports, preference):
     vehicle = make_vehicle(user)
     r = make_reminder(user, vehicle_id=vehicle.id, due_mileage=9000)
-    if preference == 'master': user.notifications_enabled = False
+    if preference == 'master': user.alerts_paused = True
+    elif preference == 'email_switch': user.notifications_enabled = False  # FIX-011: e-mail only
     elif preference == 'inactive': user.is_active = False
     elif preference == 'email_type': user.email_reminder_alerts = False
     elif preference == 'push': r.notify_push = False
@@ -138,6 +139,7 @@ def test_preferences_do_not_mark_unsent_channels_delivered(app, user, clock, tra
     db.session.refresh(r)
     assert all(r.notification_state.get('channels', {}).get(channel, {}).get('status') != 'sent' for channel in disabled)
     user.notifications_enabled = user.is_active = user.email_reminder_alerts = True
+    user.alerts_paused = False
     r.notify_push = r.notify_email = True
     db.session.commit()
     check_due_reminders(app)
@@ -354,14 +356,14 @@ def test_migration_preserves_unknown_delivery_and_requires_mileage_choice():
 def test_backup_preserves_channel_outcomes_and_reads_prior_format(app, user, clock, transports):
     from copy import deepcopy
     from app.routes.backup import gather_user_data, import_backup_data
-    from app.services.backup_schema import prepare_backup
+    from app.services.backup_schema import USER_BACKUP_VERSION, prepare_backup
     vehicle = make_vehicle(user)
     r = make_reminder(user, vehicle_id=vehicle.id, due_mileage=15000, repeat_mileage=5000,
                       recurring=True, frequency='monthly', recurrence_anchor_date=date(2028, 1, 31))
     transports[1]['email'] = False
     check_due_reminders(app)
     payload = gather_user_data(user, False)
-    assert payload['version'] == '4.8'
+    assert payload['version'] == USER_BACKUP_VERSION
     portable = payload['reminders'][0]
     assert portable['notification_state']['channels']['push']['status'] == 'sent'
     assert portable['notification_state']['channels']['email']['status'] == 'retry'

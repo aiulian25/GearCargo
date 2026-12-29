@@ -6,7 +6,9 @@ Generates comprehensive vehicle expense reports in PDF format.
 import io
 import os
 import threading
+from calendar import monthrange
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from xml.sax.saxutils import escape
 from dateutil.relativedelta import relativedelta
 from reportlab.lib import colors
@@ -18,12 +20,15 @@ from reportlab.platypus import (
     Image, HRFlowable
 )
 from reportlab.lib.enums import TA_CENTER
+from reportlab.pdfbase.pdfmetrics import stringWidth
 from flask import current_app
 
 from app.models import (
     FuelEntry, ServiceEntry, RepairEntry,
     TaxEntry, ParkingEntry, InsurancePolicy
 )
+from app.services.charging_summary import ChargingSummary
+from app.services.shared_report import report_cost_note
 
 
 # Colors
@@ -99,11 +104,7 @@ def get_period_dates(period, year=None, month=None):
             
     elif period == 'custom' and year and month:
         start_date = datetime(year, month, 1, 0, 0, 0)
-        if month == 12:
-            end_date = datetime(year + 1, 1, 1) - timedelta(days=1)
-        else:
-            end_date = datetime(year, month + 1, 1) - timedelta(days=1)
-        end_date = end_date.replace(hour=23, minute=59, second=59)
+        end_date = datetime(year, month, monthrange(year, month)[1], 23, 59, 59)
         period_label = start_date.strftime('%B %Y')
         
     else:
@@ -119,25 +120,91 @@ def get_period_dates(period, year=None, month=None):
     return start_date, end_date, period_label
 
 
-def get_vehicle_entries(vehicle, start_date, end_date, currency='EUR', rates=None):
+_METER_NAMES = {'charger': 'Charger output', 'supply': 'Supply meter', 'unknown': 'Meter unknown'}
+_CHARGING_WIDTHS = (1, 3, 1.3, 1.25)
+_CHARGING_DETAIL_WIDTH = _CHARGING_WIDTHS[1] * inch - 12  # 6 pt padding on each side
+
+
+def _charge_cell(description, style):
+    # Table strings respect explicit line breaks and are cheap to paginate.
+    # Fall back to escaped rich text only when a source line itself needs wrapping.
+    lines = description.splitlines()
+    widths = [stringWidth(line, style.fontName, style.fontSize) for line in lines]
+    if max(widths) > _CHARGING_DETAIL_WIDTH:
+        return Paragraph(escape(description).replace('\n', '<br/>'), style)
+    if len(lines) > 2 and lines[-2].startswith('Fixed fee'):
+        combined = ' · '.join(lines[-2:])
+        if stringWidth(combined, style.fontName, style.fontSize) <= _CHARGING_DETAIL_WIDTH:
+            lines[-2:] = [combined]
+    return '\n'.join(lines)
+
+
+def _charge_description(entry, row):
+    """Display stored quantities and prices, never recompute a bill from its tariff."""
+    location = {'home': 'Home', 'public': 'Public', 'unknown': 'Location unknown'}[entry.location_type]
+    if entry.energy_kwh is None:
+        energy = 'Energy unknown'
+    else:
+        basis = _METER_NAMES[entry.measurement_point] if entry.energy_basis == 'metered' else 'Estimated'
+        energy = f'{entry.energy_kwh:.3f} kWh ({basis})'
+    code = row.currency or 'unknown currency'
+    lines = [f'{location} · {energy}']
+    if entry.tariff_per_kwh is not None:
+        lines.append(f'Tariff {entry.tariff_per_kwh:.6f} {code}/kWh')
+    if entry.fixed_fee:
+        lines.append(f'Fixed fee {entry.fixed_fee:.2f} {code}')
+    if row.amount is None:
+        lines.append('Cost unknown')
+    else:
+        basis = 'Billed' if entry.cost_basis == 'billed' else 'Calculated'
+        lines.append(f'{basis} {row.amount:.2f} {code}')
+    return '\n'.join(lines)
+
+
+def _charging_totals(summary):
+    """Owner-only energy totals and source fees alongside the separate expense subtotal."""
+    parts = [f'{label} {summary.metered[point]:.3f} kWh' for point, label in _METER_NAMES.items()
+             if point in summary.metered]
+    if summary.estimated:
+        parts.append(f'Estimated {summary.estimated:.3f} kWh')
+    if summary.unknown:
+        parts.append(f'Sessions with unknown energy {summary.unknown}')
+    if summary.fees:
+        fees = ', '.join(f"{item['amount']} {item['currency'] or 'unknown currency'}"
+                         for item in summary.to_dict()['fixed_fees'])
+        parts.append(f'Recorded fixed fees {fees} (for reference only)')
+    return ' · '.join(parts)
+
+
+def get_vehicle_entries(vehicle, start_date, end_date, currency='EUR', rates=None, *, fleet_charging=None):
     """Detailed private rows from the same dated ledger used by JSON totals."""
     from app.services.expense_ledger import CATEGORIES, load_expenses, aggregate, convert
     rows = load_expenses([vehicle.id], start_date, end_date)
-    ledger = aggregate(rows, currency, rates or {}, start_date, end_date)
+    if rates is None:
+        rates = {}
+    ledger = aggregate(rows, currency, rates, start_date, end_date)
     result = {key: [] for key in CATEGORIES}
     result['totals'] = {**ledger['totals'], 'converted': ledger['converted'],
                         'fx_applied': ledger['fx_applied']}
     result['ledger'] = ledger
+    charging = ChargingSummary()
     for row in rows:
         entry = row.source
-        amount = convert(row.amount, row.currency, currency, rates or {})
-        if row.category == 'fuel':
+        amount = convert(row.amount, row.currency, currency, rates) if row.amount is not None else None
+        if row.category == 'fuel' and entry.pending_electric:
+            description = 'Electric label, quantity awaiting review'
+        elif row.category == 'fuel':
             parts = []
             if entry.liters is not None:
                 parts.append(f'{entry.liters:.2f}L')
             if entry.price_per_liter is not None:
                 parts.append(f'{entry.price_per_liter:.2f} {entry.currency or currency}/L')
             description = ' @ '.join(parts) or '-'
+        elif row.category == 'charging':
+            description = _charge_description(entry, row)
+            charging.add(entry)
+            if fleet_charging is not None:
+                fleet_charging.add(entry)
         elif row.category == 'insurance':
             description = f'{entry.provider} - {entry.policy_type or "Policy"} (scheduled estimate)'
         else:
@@ -146,14 +213,18 @@ def get_vehicle_entries(vehicle, start_date, end_date, currency='EUR', rates=Non
                 entry.description or entry.title or row.category)
             if row.category in ('service', 'tax'):
                 description = description.replace('_', ' ')
-        if amount is None:
-            description += f' ({row.amount:.2f} {row.currency or "unknown currency"}; rate unavailable)'
-        elif row.currency != currency and row.amount:
-            description += f' ({row.amount:.2f} {row.currency})'
+        if row.category != 'charging':
+            if amount is None and row.amount is not None:
+                description += f' ({row.amount:.2f} {row.currency or "unknown currency"}; rate unavailable)'
+            elif row.currency != currency and row.amount:
+                description += f' ({row.amount:.2f} {row.currency})'
         odometer = getattr(entry, 'odometer', None)
         result[row.category].append({'date': row.date.strftime('%d/%m/%Y'),
             'description': description, 'amount': float(amount) if amount is not None else None,
-            'odometer': f'{odometer:,} {vehicle.distance_unit or "km"}' if odometer else '-'})
+            'unpriced': row.amount is None,
+            'odometer': f'{odometer:,} {vehicle.distance_unit or ""}'.strip() if odometer is not None else '-'})
+    if result['charging']:
+        result['charging_totals'] = _charging_totals(charging)
     return result
 
 
@@ -174,9 +245,12 @@ def create_header_footer(canvas, doc, report_data):
     canvas.restoreState()
 
 
-def generate_pdf_report(user, vehicles, period, year=None, month=None, language='en'):
+def generate_pdf_report(user, vehicles, period, year=None, month=None):
     """
     Generate a comprehensive PDF report for vehicle expenses.
+
+    The report is in English whatever the account language, and is made of
+    tables and totals; it has no charts.
     
     Args:
         user: Current user object
@@ -184,7 +258,6 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None, language=
         period: Time period ('current_month', 'last_month', '3_months', 'year', 'custom')
         year: Year for 'year' or 'custom' period
         month: Month for 'custom' period
-        language: Language code for translations
     
     Returns:
         BytesIO buffer containing the PDF
@@ -362,23 +435,18 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None, language=
     elements.append(info_table)
     elements.append(Spacer(1, 0.3*inch))
     
-    from app.services.expense_ledger import BASIS_LABEL
+    from app.services.expense_ledger import BASIS_LABEL, CATEGORIES
     from app.utils.timeutils import utc_today
     elements.append(Paragraph(BASIS_LABEL, normal_style))
-    elements.append(Paragraph(f'As of {utc_today().isoformat()}. Current exchange rates are used.', normal_style))
+    elements.append(Paragraph(f'As of {utc_today().isoformat()}.', normal_style))
 
     # ===== VEHICLE SECTIONS =====
-    grand_totals = {
-        'fuel': 0,
-        'service': 0,
-        'repair': 0,
-        'tax': 0,
-        'parking': 0,
-        'insurance': 0,
-        'consumable': 0,
-        'grand_total': 0
-    }
+    grand_totals = dict.fromkeys((*CATEGORIES, 'grand_total'), Decimal(0))
+    has_charging = False
+    fleet_charging = ChargingSummary() if len(vehicles) > 1 else None
+    charging_style = ParagraphStyle('ChargingDetails', parent=normal_style, fontSize=9, leading=11)
     
+    summary_notes = []
     for vehicle in vehicles:
         # Vehicle header
         vehicle_name = vehicle_label(vehicle)
@@ -391,18 +459,23 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None, language=
         elements.append(Paragraph(escape(vehicle_name), vehicle_title_style))
         
         # Get entries for this vehicle
-        entries = get_vehicle_entries(vehicle, start_date, end_date, currency, rates)
+        entries = get_vehicle_entries(vehicle, start_date, end_date, currency, rates, fleet_charging=fleet_charging)
         
-        if not entries['totals']['converted']:
-            elements.append(Paragraph('Partial totals: amounts with unknown currency or unavailable exchange rates are excluded.', normal_style))
+        has_charging |= bool(entries['charging'])
+        note = report_cost_note(entries['ledger']['rate_status'], entries['ledger'].get('unpriced_count', 0))
+        if note:
+            elements.append(Paragraph(note, normal_style))
+            if note not in summary_notes:
+                summary_notes.append(note)
 
         # Add to grand totals
         for key in grand_totals:
-            grand_totals[key] += entries['totals'][key]
+            grand_totals[key] += Decimal(str(entries['totals'][key]))
         
         # Categories to display
         categories = [
             ('fuel', 'Fuel Entries', ['Date', 'Description', 'Odometer', 'Amount']),
+            ('charging', 'Charging', ['Date', 'Description', 'Odometer', 'Amount']),
             ('service', 'Service & Maintenance', ['Date', 'Service Type', 'Odometer', 'Cost']),
             ('repair', 'Repairs', ['Date', 'Description', 'Odometer', 'Cost']),
             ('tax', 'Road Tax', ['Date', 'Tax Type', '-', 'Amount']),
@@ -419,20 +492,33 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None, language=
                 elements.append(Paragraph(cat_title, section_title_style))
                 
                 # Build table data
-                table_data = [['Date', 'Description', 'Odometer', f'Amount ({currency})']]
+                charging = cat_key == 'charging'
+                if charging:
+                    elements.append(Paragraph(escape(entries['charging_totals']), normal_style))
+                    elements.append(Spacer(1, 6))
+                detail = 'Session and original price' if charging else 'Description'
+                table_data = [['Date', detail, 'Odometer', f'Amount ({currency})']]
                 for entry in entries[cat_key]:
+                    description = entry['description']
+                    if charging:
+                        description = _charge_cell(description, charging_style)
+                    elif len(description) > 40:
+                        description = description[:40] + '...'
                     table_data.append([
                         entry['date'],
-                        entry['description'][:40] + '...' if len(entry['description']) > 40 else entry['description'],
+                        description,
                         entry['odometer'],
-                        f"{entry['amount']:,.2f}" if entry['amount'] is not None else "Excluded (FX)"
+                        f"{entry['amount']:,.2f}" if entry['amount'] is not None
+                        else ('Unknown' if entry['unpriced'] else 'Excluded (FX)')
                     ])
                 
                 # Category subtotal
                 table_data.append(['', '', 'Subtotal:', f"{entries['totals'][cat_key]:,.2f}"])
                 
                 # Create table
-                cat_table = Table(table_data, colWidths=[1.1*inch, 3*inch, 1*inch, 1.1*inch], repeatRows=1)
+                widths = _CHARGING_WIDTHS if charging else (1.1, 3, 1, 1.1)
+                padding = 3 if charging else 6
+                cat_table = Table(table_data, colWidths=[w*inch for w in widths], repeatRows=1)
                 cat_table.setStyle(TableStyle([
                     # Header row
                     ('BACKGROUND', (0, 0), (-1, 0), BRAND_COLOR),
@@ -442,6 +528,7 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None, language=
                     
                     # Data rows
                     ('FONT', (0, 1), (-1, -2), 'Helvetica', 9),
+                    ('VALIGN', (0, 1), (-1, -2), 'MIDDLE' if charging else 'BOTTOM'),
                     ('TEXTCOLOR', (0, 1), (-1, -2), TEXT_COLOR),
                     ('ALIGN', (0, 1), (0, -1), 'LEFT'),
                     ('ALIGN', (-1, 1), (-1, -1), 'RIGHT'),
@@ -457,8 +544,8 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None, language=
                     ('LINEBELOW', (0, 0), (-1, 0), 1, BRAND_COLOR),
                     
                     # Padding
-                    ('TOPPADDING', (0, 0), (-1, -1), 6),
-                    ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
+                    ('TOPPADDING', (0, 0), (-1, -1), padding),
+                    ('BOTTOMPADDING', (0, 0), (-1, -1), padding),
                     ('LEFTPADDING', (0, 0), (-1, -1), 6),
                     ('RIGHTPADDING', (0, 0), (-1, -1), 6),
                     
@@ -508,10 +595,16 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None, language=
         ))
         
         elements.append(Paragraph("Summary - All Vehicles", vehicle_title_style))
+        for note in summary_notes:
+            elements.append(Paragraph(note, normal_style))
+        if has_charging:
+            elements.append(Paragraph(escape(_charging_totals(fleet_charging)), normal_style))
+            elements.append(Spacer(1, 6))
         
         summary_data = [
             ['Category', f'Total ({currency})'],
             ['Fuel', f"{grand_totals['fuel']:,.2f}"],
+            *([['Charging', f"{grand_totals['charging']:,.2f}"]] if has_charging else []),
             ['Service & Maintenance', f"{grand_totals['service']:,.2f}"],
             ['Repairs', f"{grand_totals['repair']:,.2f}"],
             ['Road Tax', f"{grand_totals['tax']:,.2f}"],
@@ -685,21 +778,22 @@ def generate_shared_pdf_report(report):
                 paragraph(f'{report.start_date} - {report.end_date}', small),
                 paragraph(f'{report.entry_counts["total"]} entries | {len(report.vehicles)} vehicle(s)', small),
                 paragraph(report.basis_label, small),
-                paragraph(f'As of {report.as_of}. Current exchange rates are used.', small),
+                paragraph(f'As of {report.as_of}.', small),
                 paragraph('Expense totals', heading)]
-    category_titles = {'fuel': 'Fuel', 'service': 'Service', 'repair': 'Repairs',
+    category_titles = {'fuel': 'Fuel', 'charging': 'Charging', 'service': 'Service', 'repair': 'Repairs',
                        'tax': 'Tax', 'parking': 'Parking', 'consumable': 'Consumables', 'insurance': 'Insurance (estimate)'}
     rows = [[paragraph('Category'), paragraph('Entries'), paragraph(f'Amount ({report.currency})')]]
     for key in SHARED_CATEGORIES:
+        if key == 'charging' and not report.entry_counts[key]:
+            continue
         rows.append([paragraph(category_titles[key]), paragraph(report.entry_counts[key]),
                      paragraph(f'{report.totals[key]:,.2f}')])
     rows.append([paragraph('Grand total'), paragraph(report.entry_counts['total']),
                  paragraph(f'{report.totals["grand_total"]:,.2f}')])
     elements.append(table(rows, [doc.width * .47, doc.width * .18, doc.width * .35]))
-    if not report.converted:
-        elements.append(paragraph('Partial totals: amounts with unknown currency or unavailable exchange rates are excluded.', small))
-    elif report.fx_applied:
-        elements.append(paragraph(f'Amounts converted to {report.currency}.', small))
+    note = report_cost_note(report.rate_status, report.unpriced_count)
+    if note:
+        elements.append(paragraph(note, small))
     elements.append(paragraph('Vehicles', heading))
     rows = [[paragraph('Name'), paragraph('Make'), paragraph('Model')]]
     rows.extend([[paragraph(v.name), paragraph(v.make or '-'), paragraph(v.model or '-')]

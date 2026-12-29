@@ -347,16 +347,9 @@ def test_the_route_and_the_importer_share_one_allow_list():
 
 def test_every_valid_service_type_is_known_to_the_health_map():
     """A type the guesser can emit must be resolvable by the health endpoint."""
-    import inspect
+    from app.services.maintenance import SERVICE_TYPE_TO_COMPONENTS
 
-    from app.routes import vehicles as vehicles_route
-
-    source = inspect.getsource(vehicles_route)
-    mapped_block = source.split('SERVICE_TYPE_TO_COMPONENTS = {', 1)[1].split('}', 1)[0]
-
-    for service_type in VALID_SERVICE_TYPES:
-        assert f"'{service_type}'" in mapped_block, (
-            f'{service_type} has no entry in SERVICE_TYPE_TO_COMPONENTS')
+    assert VALID_SERVICE_TYPES <= SERVICE_TYPE_TO_COMPONENTS.keys()
 
 
 def test_battery_rows_still_reach_the_health_check_by_keyword():

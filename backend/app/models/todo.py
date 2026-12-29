@@ -7,6 +7,17 @@ from app.utils.timeutils import utc_naive_now, isoformat_utc
 from app import db
 from app.utils.revisions import next_revision
 
+TASK_OPTIONS_VERSION = 1
+
+
+def task_options(record):
+    """Shared public fields for a todo or a projected inspection task."""
+    return {
+        'estimate_amount': format(record.estimate_amount, '.2f') if record.estimate_amount is not None else None,
+        'estimate_currency': record.estimate_currency,
+        'reminder_enabled': record.reminder_enabled,
+    }
+
 
 class Todo(db.Model):
     """Todo model for vehicle-related tasks."""
@@ -21,10 +32,21 @@ class Todo(db.Model):
     # Content
     title = db.Column(db.String(255), nullable=False)
     description = db.Column(db.Text)
+
+    # Planning only. An explicit zero estimate is different from no estimate.
+    estimate_amount = db.Column(db.Numeric(12, 2))
+    estimate_currency = db.Column(db.String(3), db.CheckConstraint(
+        '(estimate_amount IS NULL AND estimate_currency IS NULL) OR '
+        '(estimate_amount IS NOT NULL AND estimate_amount >= 0 AND estimate_currency IS NOT NULL)',
+        name='ck_todos_estimate'))
     
     # Scheduling
     due_date = db.Column(db.Date)
     priority = db.Column(db.String(10), default='medium')  # low, medium, high
+    reminder_enabled = db.Column(db.Boolean, db.CheckConstraint(
+        'NOT reminder_enabled OR due_date IS NOT NULL', name='ck_todos_reminder_date'),
+        nullable=False, default=False, server_default=db.false())
+    notification_state = db.Column(db.JSON(none_as_null=True))
 
     completed_from_id = db.Column(db.Integer, db.ForeignKey('todos.id', name='fk_todos_completed_from', ondelete='SET NULL'), nullable=True)
 
@@ -46,6 +68,10 @@ class Todo(db.Model):
     created_at = db.Column(db.DateTime, default=utc_naive_now)
     updated_at = db.Column(db.DateTime, default=utc_naive_now, onupdate=utc_naive_now)
     
+    # Deleting the task without its documents detaches them; they stay with the vehicle.
+    documents = db.relationship('Attachment', backref='todo', foreign_keys='Attachment.todo_id',
+                                order_by='Attachment.id')
+
     def __repr__(self):
         return f'<Todo {self.title}>'
     
@@ -85,6 +111,8 @@ class Todo(db.Model):
             'description': self.description,
             'due_date': self.due_date.isoformat() if self.due_date else None,
             'priority': self.priority,
+            'task_options_version': TASK_OPTIONS_VERSION,
+            **task_options(self),
             'recurring': self.recurring,
             'frequency': self.frequency,
             'frequency_value': self.frequency_value,

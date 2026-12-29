@@ -8,93 +8,69 @@ from flask import Blueprint, request, jsonify, current_app
 from sqlalchemy.orm.attributes import flag_modified
 
 from app import db
+from app.models import InspectionResult, Todo
+from app.services import inspections
+from app.services.import_identity import lock_imports
+from app.services.inspections import SEASONAL_CHECKLISTS, valid_month_list
+from app.services.mutations import mutation_endpoint
 from app.routes.auth import token_required
+from app.services.checklist_recommendations import garage_recommendations
+from app.utils.timeutils import utc_today
 
 checklists_bp = Blueprint('checklists', __name__)
 
-# Predefined checklist templates
-SEASONAL_CHECKLISTS = {
-    'winter': {
-        'id': 'winter',
-        'season_months': [10, 11, 12, 1, 2],  # Oct-Feb
-        'items': [
-            'winter_tires',
-            'antifreeze',
-            'battery_check',
-            'heater_defroster',
-            'wiper_blades',
-            'washer_fluid',
-            'emergency_kit',
-            'lights_check',
-        ]
-    },
-    'summer': {
-        'id': 'summer',
-        'season_months': [5, 6, 7, 8, 9],  # May-Sep
-        'items': [
-            'ac_check',
-            'coolant_level',
-            'tire_pressure',
-            'oil_level',
-            'brake_inspection',
-            'spare_tire',
-            'first_aid_kit',
-            'roadside_kit',
-        ]
-    },
-    'pre_purchase': {
-        'id': 'pre_purchase',
-        'season_months': None,  # Always available
-        'items': [
-            'exterior_inspection',
-            'interior_inspection',
-            'engine_check',
-            'test_drive',
-            'history_report',
-            'mechanic_inspection',
-            'documentation_check',
-            'price_negotiation',
-        ]
-    },
-    'state_inspection': {
-        'id': 'state_inspection',
-        'season_months': None,  # User-configurable
-        'items': [
-            'lights_signals',
-            'brakes_test',
-            'tires_condition',
-            'steering_suspension',
-            'exhaust_emissions',
-            'windshield_wipers',
-            'horn_mirrors',
-            'seatbelts_safety',
-        ]
-    }
-}
+
+@checklists_bp.after_request
+def private_inspection(response):
+    if '/inspections/' in request.path:
+        response.headers['Cache-Control'] = 'private, no-store'
+    return response
 
 
-def _valid_month_list(raw):
-    """Coerce arbitrary input into a sorted, de-duped list of month ints 1-12.
+@checklists_bp.errorhandler(inspections.InspectionError)
+def inspection_error(error):
+    return jsonify(error=str(error), code=error.code), error.status
 
-    Returns [] for anything unusable — callers treat [] as "no restriction"
-    (year-round), so bad input can never hide a checklist entirely. Raises
-    ValueError only when an explicit out-of-range month is supplied so the
-    settings route can 400 on it.
-    """
-    if not raw:
-        return []
-    if not isinstance(raw, list):
-        raise ValueError('months must be a list')
-    out = set()
-    for m in raw:
-        try:
-            mi = int(m)
-        except (TypeError, ValueError):
-            raise ValueError('months must be integers')
-        if mi < 1 or mi > 12:
-            raise ValueError('month out of range 1-12')
-        out.add(mi)
-    return sorted(out)
+
+@checklists_bp.get('/<checklist_id>/inspections/<int:vehicle_id>')
+@token_required
+def read_inspection(current_user, checklist_id, vehicle_id):
+    return jsonify(inspections.snapshot(current_user, vehicle_id, checklist_id, utc_today(),
+                                        request.args.get('before')))
+
+
+@checklists_bp.post('/<checklist_id>/inspections/<int:vehicle_id>')
+@token_required
+@mutation_endpoint(InspectionResult)
+def save_inspection(current_user, checklist_id, vehicle_id):
+    return jsonify(inspections.submit(current_user, vehicle_id, checklist_id, utc_today(),
+                                      request.get_json()))
+
+
+@checklists_bp.post('/<checklist_id>/inspections/<int:vehicle_id>/reset')
+@token_required
+@mutation_endpoint(InspectionResult)
+def reset_inspection(current_user, checklist_id, vehicle_id):
+    return jsonify(inspections.submit(current_user, vehicle_id, checklist_id, utc_today(),
+                                      request.get_json(), reset=True))
+
+
+@checklists_bp.post('/<checklist_id>/inspections/<int:vehicle_id>/task')
+@token_required
+@mutation_endpoint(Todo)
+def create_inspection_task(current_user, checklist_id, vehicle_id):
+    receipt = inspections.link_task(current_user, vehicle_id, checklist_id, utc_today(), request.get_json())
+    return jsonify(receipt), 201 if receipt['created'] else 200
+
+
+@checklists_bp.get('/recommendations')
+@token_required
+def get_recommendations(current_user):
+    """Read alert inputs for the signed-in user's active garage."""
+    # Use the same day for expiry countdowns and service offsets, including
+    # when a client reads this snapshot from its offline cache.
+    today = utc_today()
+    return jsonify(as_of=today.isoformat(), vehicles=garage_recommendations(current_user.id, today))
 
 
 @checklists_bp.route('', methods=['GET'])
@@ -108,17 +84,12 @@ def get_checklists(current_user):
         checklist_settings = user_prefs.get('checklist_settings', {})
         
         # Determine current season
-        current_month = datetime.now(timezone.utc).month
+        current_month = utc_today().month
         
         # Build response with progress
         checklists = []
         for key, checklist in SEASONAL_CHECKLISTS.items():
-            # F54 — state_inspection is user-configurable: its season is whatever
-            # months the user picked (empty/unset => year-round, unchanged default).
-            season_months = checklist['season_months']
-            if key == 'state_inspection':
-                season_months = _valid_month_list(
-                    checklist_settings.get('state_inspection_months')) or None
+            season_months = inspections.season_months(key, user_prefs)
 
             # Check if checklist is relevant for current season
             is_seasonal = season_months is not None
@@ -169,12 +140,20 @@ def get_checklists(current_user):
         return jsonify({
             'success': True,
             'checklists': checklists,
+            'inspection_version': inspections.INSPECTION_VERSION,
             'settings': checklist_settings,
         })
         
     except Exception as e:
         current_app.logger.error(f"Failed to get checklists: {e}")
         return jsonify({'error': 'Failed to load checklists'}), 500
+
+
+def _editable_preferences(user):
+    """Serialize account edits with inspection saves and personal restores."""
+    lock_imports(user.id)
+    db.session.refresh(user, attribute_names=['preferences'], with_for_update={'key_share': True})
+    return dict(user.preferences or {})
 
 
 @checklists_bp.route('/<checklist_id>/items/<item_id>', methods=['POST', 'DELETE'])
@@ -185,11 +164,7 @@ def toggle_checklist_item(current_user, checklist_id, item_id):
         if checklist_id not in SEASONAL_CHECKLISTS:
             return jsonify({'error': 'Invalid checklist'}), 400
 
-        # Get current preferences
-        if not current_user.preferences:
-            current_user.preferences = {}
-
-        prefs = dict(current_user.preferences)
+        prefs = _editable_preferences(current_user)
         if 'seasonal_checklists' not in prefs:
             prefs['seasonal_checklists'] = {}
 
@@ -252,12 +227,14 @@ def update_checklist_settings(current_user):
     """
     try:
         data = request.get_json(silent=True) or {}
-        prefs = dict(current_user.preferences or {})
+        if not isinstance(data, dict):
+            return jsonify({'error': 'Expected a JSON object'}), 400
+        prefs = _editable_preferences(current_user)
         settings = dict(prefs.get('checklist_settings', {}))
 
         if 'state_inspection_months' in data:
             try:
-                months = _valid_month_list(data.get('state_inspection_months'))
+                months = valid_month_list(data.get('state_inspection_months'))
             except ValueError as ve:
                 return jsonify({'error': str(ve)}), 400
             settings['state_inspection_months'] = months
@@ -288,7 +265,9 @@ def manage_custom_checklist_item(current_user, checklist_id):
             return jsonify({'error': 'Invalid checklist'}), 400
 
         data = request.get_json(silent=True) or {}
-        prefs = dict(current_user.preferences or {})
+        if not isinstance(data, dict):
+            return jsonify({'error': 'Expected a JSON object'}), 400
+        prefs = _editable_preferences(current_user)
         prefs.setdefault('seasonal_checklists', {})
         prefs['seasonal_checklists'].setdefault(
             checklist_id, {'completed': [], 'dismissed': False})
@@ -296,9 +275,10 @@ def manage_custom_checklist_item(current_user, checklist_id):
         custom_items = list(entry.get('custom_items', []))
 
         if request.method == 'POST':
-            label = (data.get('label') or '').strip()
-            if not label:
+            label = data.get('label')
+            if not inspections.valid_text(label):
                 return jsonify({'error': 'Label is required'}), 400
+            label = label.strip()
             if len(label) > _MAX_CUSTOM_LABEL:
                 return jsonify({'error': f'Label too long (max {_MAX_CUSTOM_LABEL})'}), 400
             if len(custom_items) >= _MAX_CUSTOM_ITEMS:
@@ -307,8 +287,8 @@ def manage_custom_checklist_item(current_user, checklist_id):
             custom_items.append(new_item)
             entry['custom_items'] = custom_items
         else:
-            item_id = (data.get('id') or '').strip()
-            if not item_id:
+            item_id = data.get('id')
+            if not isinstance(item_id, str) or not item_id.startswith('custom_'):
                 return jsonify({'error': 'Item id is required'}), 400
             custom_items = [ci for ci in custom_items if ci.get('id') != item_id]
             entry['custom_items'] = custom_items
@@ -340,10 +320,7 @@ def dismiss_checklist(current_user, checklist_id):
         if checklist_id not in SEASONAL_CHECKLISTS:
             return jsonify({'error': 'Invalid checklist'}), 400
         
-        if not current_user.preferences:
-            current_user.preferences = {}
-        
-        prefs = dict(current_user.preferences)
+        prefs = _editable_preferences(current_user)
         if 'seasonal_checklists' not in prefs:
             prefs['seasonal_checklists'] = {}
         
@@ -354,6 +331,7 @@ def dismiss_checklist(current_user, checklist_id):
         prefs['seasonal_checklists'][checklist_id]['dismissed'] = (request.method == 'POST')
         
         current_user.preferences = prefs
+        flag_modified(current_user, 'preferences')
         db.session.commit()
         
         return jsonify({
@@ -376,20 +354,19 @@ def reset_checklist(current_user, checklist_id):
         if checklist_id not in SEASONAL_CHECKLISTS:
             return jsonify({'error': 'Invalid checklist'}), 400
         
-        if not current_user.preferences:
-            current_user.preferences = {}
-        
-        prefs = dict(current_user.preferences)
+        prefs = _editable_preferences(current_user)
         if 'seasonal_checklists' not in prefs:
             prefs['seasonal_checklists'] = {}
         
         prefs['seasonal_checklists'][checklist_id] = {
             'completed': [],
             'dismissed': False,
-            'last_completed': None
+            'last_completed': None,
+            'custom_items': prefs['seasonal_checklists'].get(checklist_id, {}).get('custom_items', []),
         }
         
         current_user.preferences = prefs
+        flag_modified(current_user, 'preferences')
         db.session.commit()
         
         return jsonify({

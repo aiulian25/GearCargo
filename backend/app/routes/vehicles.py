@@ -9,16 +9,24 @@ import math
 from datetime import datetime, date, timedelta, timezone
 from http import HTTPStatus
 from flask import Blueprint, request, jsonify, current_app
-from sqlalchemy import func, text
+from sqlalchemy import case, func, text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import joinedload, load_only
 
 from app import db
-from app.models import Vehicle, Entry, FuelEntry, ServiceEntry, RepairEntry
-from app.services import currency_review, vehicle_photos
-from app.services.currency import get_rates_cached
+from app.models import Vehicle, Entry, FuelEntry, ServiceEntry, RepairEntry, TaxEntry
+from app.services import currency_review, dashboard_layout, maintenance, timeline_feed, vehicle_photos
+from app.services.maintenance import MAINTENANCE_INTERVALS, effective_intervals as _effective_intervals
+from app.services.maintenance_preview import preview_inputs
+from app.services.maintenance_reminders import lock_vehicle, reconcile_vehicle
+from app.utils.units import distance_unit, distance_unit_locked
+from app.services.checklist_recommendations import next_services
+from app.services.currency import get_rates_cached, rate_metadata
 from app.services.deletion import DeletionConflict
-from app.services.expense_ledger import summarize_expenses, annualized_total, convert, lifetime_cost_per_distance
+from app.services.expense_ledger import (CATEGORIES, summarize_expenses, summarize_vehicle_statistics, convert, money,
+                                         lifetime_cost_per_distance, load_entry_subtypes)
 from app.models.insurance import InsurancePolicy
+from app.models.todo import TASK_OPTIONS_VERSION
 from app.services.warranty import build_vehicle_warranties, warranty_summary
 from app.routes.auth import token_required
 from app.utils.entryparse import (
@@ -75,6 +83,32 @@ def get_vehicles(current_user):
     })
 
 
+@vehicles_bp.route('/maintenance-templates', methods=['GET'])
+@token_required
+def get_maintenance_templates(current_user):
+    """Read-only examples. No vehicle data, edits or automatic selection."""
+    try:
+        return jsonify(maintenance.templates(request.args.get('distance_unit')))
+    except InvalidFieldError as exc:
+        return invalid_field_response(exc)
+
+
+@vehicles_bp.route('/<int:vehicle_id>/maintenance-preview', methods=['GET'])
+@token_required
+def get_maintenance_preview(current_user, vehicle_id):
+    """Read the vehicle's saved thresholds, service history and matching work."""
+    vehicle = db.session.execute(db.select(
+        Vehicle.id, Vehicle.user_id, Vehicle.revision, Vehicle.archived,
+        Vehicle.distance_unit, Vehicle.current_mileage, Vehicle.maintenance_intervals,
+    ).where(Vehicle.user_id == current_user.id, Vehicle.id == vehicle_id)).one_or_none()
+    if vehicle is None:
+        return jsonify({'error': 'Vehicle not found'}), 404
+    if vehicle.archived:
+        return jsonify({'error': 'Restore the vehicle before previewing reminders.',
+                        'code': 'VEHICLE_ARCHIVED'}), 409
+    return jsonify(preview_inputs(vehicle, utc_today()))
+
+
 @vehicles_bp.route('/archived', methods=['GET'])
 @token_required
 def get_archived_vehicles(current_user):
@@ -90,12 +124,13 @@ def get_archived_vehicles(current_user):
     })
 
 
-def _archive_vehicle(vehicle):
+def _archive_vehicle(vehicle, current_user):
     """Pause vehicle activity without changing its obligations or history.
 
     Shared by Archive and soft delete; callers commit. Scheduled jobs and due
     feeds exclude archived vehicles. Cancellation remains an explicit action.
     """
+    dashboard_layout.clear_favourite(current_user, vehicle.id)
     vehicle.archived = True
     vehicle.archived_at = datetime.now(timezone.utc)
 
@@ -116,7 +151,7 @@ def archive_vehicle(current_user, vehicle_id):
     if vehicle.archived:
         return jsonify({'error': 'Vehicle is already archived'}), 400
 
-    _archive_vehicle(vehicle)
+    _archive_vehicle(vehicle, current_user)
     commit_mutation()
 
     return jsonify({
@@ -189,7 +224,11 @@ def create_vehicle(current_user):
             'message_key': 'validation.invalidDate',
         }), 400
 
+    intervals = data.get('maintenance_intervals') or None
+    if intervals:
+        maintenance.require_unit(data.get('distance_unit', 'km'))
     vehicle = Vehicle(
+        maintenance_intervals=intervals,
         user_id=current_user.id,
         name=data['name'],
         make=data.get('make') or None,
@@ -242,17 +281,28 @@ def create_vehicle(current_user):
 @vehicles_bp.route('/<int:vehicle_id>', methods=['GET'])
 @token_required
 def get_vehicle(current_user, vehicle_id):
-    """Get a specific vehicle."""
-    vehicle = Vehicle.query.filter_by(
-        id=vehicle_id,
-        user_id=current_user.id
-    ).first()
-    
+    """Return the full record by default or a read-only summary for ?view=header."""
+    header = request.args.get('view') == 'header'
+    query = Vehicle.query.filter_by(id=vehicle_id, user_id=current_user.id)
+    if header:
+        # A change to the header should never silently add deferred-column reads.
+        query = query.options(load_only(
+            Vehicle.id, Vehicle.revision, Vehicle.name, Vehicle.make, Vehicle.model,
+            Vehicle.year, Vehicle.license_plate, Vehicle.current_mileage,
+            Vehicle.distance_unit, Vehicle.fuel_type, Vehicle.archived, Vehicle.archived_at,
+            raiseload=True,
+        ))
+    vehicle = query.first()
     if not vehicle:
         return jsonify({'error': 'Vehicle not found'}), 404
-    
-    from app.utils.units import distance_unit_locked
+    if header:
+        return jsonify(**vehicle.to_header_dict(), task_options_version=TASK_OPTIONS_VERSION,
+                       charging_writes_enabled=current_app.config['CHARGING_WRITES_ENABLED'])
+
     payload = vehicle.to_dict(include_stats=True)
+    payload['charging_writes_enabled'] = current_app.config['CHARGING_WRITES_ENABLED']
+    payload['task_options_version'] = TASK_OPTIONS_VERSION
+    payload['maintenance_template_version'] = maintenance.TEMPLATE_VERSION
     payload['distance_unit_locked'] = distance_unit_locked(vehicle)
     return jsonify(payload)
 
@@ -271,7 +321,6 @@ def update_vehicle(current_user, vehicle_id):
         return jsonify({'error': 'Vehicle not found'}), 404
     
     data = request.get_json()
-    from app.utils.units import distance_unit, distance_unit_locked
     if ('distance_unit' in data
             and distance_unit(data['distance_unit']) != distance_unit(vehicle.distance_unit)
             and distance_unit_locked(vehicle)):
@@ -300,7 +349,10 @@ def update_vehicle(current_user, vehicle_id):
                         'message_key': 'validation.invalidNumber',
                     }), 400
                 # Allow correcting mileage, but not below highest recorded entry
-                max_recorded = _get_max_recorded_odometer(current_user.id, vehicle_id)
+                # Querying after assigning the name or other fields would
+                # autoflush a partial edit and bump the revision twice.
+                with db.session.no_autoflush:
+                    max_recorded = _get_max_recorded_odometer(current_user.id, vehicle_id)
                 if data[field] < max_recorded:
                     return jsonify({
                         'error': f'Mileage cannot be lower than the highest recorded entry ({max_recorded})',
@@ -330,23 +382,18 @@ def update_vehicle(current_user, vehicle_id):
                 'message_key': 'validation.invalidDate',
             }), 400
 
-    # F31 — per-vehicle wear-interval overrides, strictly validated.
+    # The mutation wrapper validated and normalized the whole sparse map.
+    # Omitting it keeps every threshold, including explicit exclusions.
     if 'maintenance_intervals' in data:
-        raw = data['maintenance_intervals']
-        if raw is None:
-            vehicle.maintenance_intervals = None
-        elif not isinstance(raw, dict):
-            return jsonify({'error': 'maintenance_intervals must be an object'}), 400
-        else:
-            cleaned = {}
-            for key, val in raw.items():
-                if key not in MAINTENANCE_INTERVALS:
-                    return jsonify({'error': f'Unknown maintenance component: {key}'}), 400
-                if (not isinstance(val, (int, float)) or isinstance(val, bool)
-                        or not (0 < val <= 500000)):
-                    return jsonify({'error': f'Invalid interval for {key}: must be a positive number ≤ 500000'}), 400
-                cleaned[key] = int(val)
-            vehicle.maintenance_intervals = cleaned or None
+        intervals = data['maintenance_intervals'] or None
+        if intervals != vehicle.maintenance_intervals:
+            if vehicle.archived:
+                return jsonify({'error': 'Restore the vehicle before editing maintenance intervals.',
+                                'code': 'VEHICLE_ARCHIVED'}), 409
+            if intervals:
+                maintenance.require_unit(vehicle.distance_unit)
+            vehicle.maintenance_intervals = intervals
+            vehicle.health_score = vehicle.health_computed_at = None
 
     try:
         commit_mutation()
@@ -397,7 +444,7 @@ def delete_vehicle(current_user, vehicle_id):
     # Soft delete = archive (F21 — previously set a phantom `is_active`
     # attribute and persisted nothing while claiming "Vehicle deleted").
     if not vehicle.archived:
-        _archive_vehicle(vehicle)
+        _archive_vehicle(vehicle, current_user)
     commit_mutation()
 
     return jsonify({
@@ -450,6 +497,19 @@ def reorder_vehicles(current_user):
     })
 
 
+def _cost_coverage(ledger):
+    # Conversion status cannot tell a waived bill from an unknown price.
+    return {key: ledger[key] for key in ('cost_complete', 'unpriced_count', 'unpriced_fuel_count') if key in ledger}
+
+
+def _history_response(data, *, has_charging):
+    response = jsonify(data)
+    if has_charging:
+        response.headers['Cache-Control'] = 'private, no-store'
+        response.headers['X-GearCargo-Online-Only'] = '1'
+    return response
+
+
 @vehicles_bp.route('/<int:vehicle_id>/stats', methods=['GET'])
 @token_required
 def get_vehicle_stats(current_user, vehicle_id):
@@ -466,11 +526,8 @@ def get_vehicle_stats(current_user, vehicle_id):
 
     display_ccy = (current_user.currency or 'GBP').upper()
     rates = get_rates_cached(current_app._get_current_object())
-    lifetime = summarize_expenses([vehicle_id], display_ccy, rates, end=today)
-    ytd = summarize_expenses([vehicle_id], display_ccy, rates, start=date(today.year, 1, 1), end=today)
-    monthly = summarize_expenses([vehicle_id], display_ccy, rates, start=today.replace(day=1), end=today)
-    insurance_policies = InsurancePolicy.query.filter_by(vehicle_id=vehicle_id).all()
-    annualized = annualized_total(insurance_policies, display_ccy, rates, today)
+    lifetime, ytd, monthly, annualized, insurance_count = summarize_vehicle_statistics(
+        vehicle_id, display_ccy, rates, today)
 
     # ------------------------------------------------------------------
     # AVERAGE FUEL CONSUMPTION (L/100km)
@@ -482,84 +539,35 @@ def get_vehicle_stats(current_user, vehicle_id):
     # Missing full-to-full observations cannot be replaced with partial-fill or
     # consecutive-odometer guesses. Existing caches can be rebuilt explicitly.
 
-    # Next service due — the soonest of: an upcoming reminder, a future-dated
-    # service entry, or a past service's next_due_date pointer.
-    #
-    # R4-07: all three compared a `Date` column against `now` (a *datetime*), so
-    # `(due - now).days` raised TypeError. Three `except Exception: pass`
-    # wrappers hid it, and the partially-assigned state meant the response
-    # carried a date and a title but next_service_days was ALWAYS null. Compare
-    # against `today` (line 449) — same type as the columns.
-    from app.models.reminder import Reminder
-
-    def _service_label(*candidates):
-        """First non-empty label, with type tokens humanized ('oil_change' ->
-        'oil change'), matching how services/due.py labels the same rows.
-
-        Returns None when the entry carries no label of its own: the PWA then
-        renders its OWN localized fallback (alerts.serviceDue, already shipped
-        in en/ro/es) instead of a server-invented English string.
-        """
-        for candidate in candidates:
-            if candidate:
-                return str(candidate).replace('_', ' ')
-        return None
-
-    next_service_candidates = []
-
-    upcoming_reminder = Reminder.query.filter_by(
-        vehicle_id=vehicle_id,
-        completed=False,
-        dismissed=False,
-    ).filter(
-        Reminder.due_date >= today
-    ).order_by(Reminder.due_date.asc()).first()
-    if upcoming_reminder:
-        # A reminder title is the user's own free text — never humanized.
-        next_service_candidates.append((upcoming_reminder.due_date, upcoming_reminder.title))
-
-    future_service = ServiceEntry.query.filter(
-        ServiceEntry.vehicle_id == vehicle_id,
-        ServiceEntry.date >= today,
-    ).order_by(ServiceEntry.date.asc()).first()
-    if future_service:
-        next_service_candidates.append((
-            future_service.date,
-            _service_label(future_service.title, future_service.service_type),
-        ))
-
-    service_with_next_due = ServiceEntry.query.filter(
-        ServiceEntry.vehicle_id == vehicle_id,
-        ServiceEntry.next_due_date.isnot(None),
-        ServiceEntry.next_due_date >= today,
-    ).order_by(ServiceEntry.next_due_date.asc()).first()
-    if service_with_next_due:
-        next_service_candidates.append((
-            service_with_next_due.next_due_date,
-            _service_label(service_with_next_due.title, service_with_next_due.service_type),
-        ))
-
-    next_service = None
-    next_service_title = None
-    next_service_days = None
-    if next_service_candidates:
-        # Ties keep the first source listed (reminder > scheduled > next-due),
-        # matching the original strictly-earlier comparison.
-        due_date, next_service_title = min(next_service_candidates, key=lambda candidate: candidate[0])
-        next_service = due_date.isoformat()
-        next_service_days = (due_date - today).days
+    service = next_services(current_user.id, [vehicle_id], today)[vehicle_id]
 
     return jsonify({
         'vehicle_id': vehicle_id,
         'distance_unit': vehicle.distance_unit or 'km',
         'fuel_economy_unit': 'L/100km',
         **{k: lifetime[k] for k in ('basis', 'basis_label', 'as_of', 'start_date', 'end_date',
-                                    'display_currency', 'converted', 'fx_applied', 'unconverted')},
+                                    'display_currency', 'converted', 'fx_applied', 'unconverted',
+                                    'rate_status', 'rates_as_of')},
+        **_cost_coverage(lifetime),
+        **({
+            'charging_count': lifetime['entry_counts']['charging'],
+            'charging_costs': lifetime['totals']['charging'],
+            'ytd_charging_costs': ytd['totals']['charging'],
+            'ytd_charging_converted': ytd.get('charging_converted', True),
+            'ytd_cost_complete': ytd.get('cost_complete', ytd['converted']),
+            'ytd_unpriced_count': ytd.get('unpriced_count', 0),
+            'ytd_unpriced_fuel_count': ytd.get('unpriced_fuel_count', 0),
+            'month_cost_complete': monthly.get('cost_complete', monthly['converted']),
+            'month_unpriced_count': monthly.get('unpriced_count', 0),
+            'month_unpriced_fuel_count': monthly.get('unpriced_fuel_count', 0),
+        } if lifetime['entry_counts']['charging'] or lifetime.get('unpriced_fuel_count') else {}),
         'totals': lifetime['totals'],
         'recorded_total': lifetime['recorded_total'],
         'insurance_estimate': lifetime['insurance_estimate'],
         'total_costs': lifetime['totals']['grand_total'],
         'ytd_spent': ytd['totals']['grand_total'],
+        'ytd_converted': ytd['converted'], 'ytd_fx_applied': ytd['fx_applied'],
+        'ytd_rate_status': ytd['rate_status'], 'ytd_rates_as_of': ytd['rates_as_of'],
         'costs_this_month': monthly['totals']['grand_total'],
         'monthly_insurance_cost': monthly['insurance_estimate'],
         'fuel_costs': lifetime['totals']['fuel'],
@@ -573,14 +581,14 @@ def get_vehicle_stats(current_user, vehicle_id):
         'insurance_costs': ytd['insurance_estimate'],
         'insurance_annual_cost': annualized['insurance_estimate'],
         'insurance_annual_converted': annualized['converted'],
+        'insurance_annual_rate_status': annualized['rate_status'],
+        'insurance_annual_rates_as_of': annualized['rates_as_of'],
         'service_count': lifetime['entry_counts']['service'],
         'repair_count': lifetime['entry_counts']['repair'],
         'fuel_count': lifetime['entry_counts']['fuel'],
-        'insurance_count': len(insurance_policies),
+        'insurance_count': insurance_count,
         'avg_consumption': float(avg_consumption) if avg_consumption else None,
-        'next_service': next_service,
-        'next_service_title': next_service_title,
-        'next_service_days': next_service_days,
+        **service,
     })
 
 
@@ -591,7 +599,6 @@ def get_expenses_summary(current_user, vehicle_id):
     if not vehicle:
         return jsonify({'error': 'Vehicle not found'}), 404
     from app.services.expense_views import period_bounds, available_years
-    from app.services.expense_ledger import CATEGORIES
     try:
         start, end = period_bounds(request.args.get('year', utc_today().year), request.args.get('month'))
     except (ValueError, TypeError):
@@ -602,6 +609,14 @@ def get_expenses_summary(current_user, vehicle_id):
     ledger['available_years'] = available_years(vehicle.id)
     ledger['categories'] = list(CATEGORIES)
     ledger['available_months'] = [int(row['month'][5:]) for row in ledger['monthly']]
+    if request.args.get('charging_summary') == '1' and ledger['entry_counts']['charging']:
+        # Only charts need the monthly quantities. Avoid loading session rows
+        # or changing the query budget of ordinary expense pages.
+        from app.services.charging_summary import charging_summaries
+        energy = charging_summaries([vehicle.id], start, end)
+        for row in ledger['monthly']:
+            if row['month'] in energy:
+                row['charging_summary'] = energy[row['month']]
     return jsonify(ledger)
 
 
@@ -609,6 +624,7 @@ def get_expenses_summary(current_user, vehicle_id):
 @token_required
 def get_expense_records(current_user, vehicle_id):
     """Filtered source-record pages, separate from complete expense aggregates."""
+    from app.services.charging_efficiency import charging_comparison
     from app.services.expense_views import period_bounds, detail_page
     vehicle = Vehicle.query.filter_by(id=vehicle_id, user_id=current_user.id).first()
     if not vehicle:
@@ -619,12 +635,14 @@ def get_expense_records(current_user, vehicle_id):
         per_page = int(request.args.get('per_page', 20))
         if not 1 <= page <= 2147483647 or not 1 <= per_page <= 100:
             raise ValueError('Invalid page')
+        rates = get_rates_cached(current_app._get_current_object())
         result = detail_page(vehicle, current_user, request.args.get('category', 'fuel'),
-            start, end, page, per_page, request.args.get('scope', 'period'),
-            get_rates_cached(current_app._get_current_object()))
+            start, end, page, per_page, request.args.get('scope', 'period'), rates)
     except (ValueError, TypeError):
         return jsonify({'error': 'Invalid period, category or pagination'}), 400
-    return jsonify(result)
+    if result['category'] == 'charging':
+        result['charging_comparison'] = charging_comparison(vehicle, start, end, result['display_currency'], rates)
+    return _history_response(result, has_charging=result['category'] == 'charging')
 
 
 @vehicles_bp.route('/<int:vehicle_id>/cost-analytics', methods=['GET'])
@@ -683,13 +701,15 @@ def get_cost_analytics(current_user, vehicle_id):
     rates = get_rates_cached(current_app._get_current_object())
     ledger, span, cost_per_distance_lifetime = lifetime_cost_per_distance(vehicle_id, display_ccy, rates, today)
     fx_converted, fx_applied = ledger['converted'], ledger['fx_applied']
-    monthly_cost = {tuple(map(int, row['month'].split('-'))): row['total'] for row in ledger['monthly']}
+    cost_complete = ledger.get('cost_complete', fx_converted)
+    monthly_cost = {row['month']: row for row in ledger['monthly']}
 
     # --- Odometer readings over the vehicle's whole history (for distance deltas).
     odo_points = (
         db.session.query(Entry.date, Entry.odometer)
         .filter(
             Entry.vehicle_id == vehicle_id,
+            Entry.user_id == current_user.id,
             Entry.odometer.isnot(None),
             Entry.odometer > 0,
             Entry.date <= today,
@@ -715,7 +735,8 @@ def get_cost_analytics(current_user, vehicle_id):
 
     series = []
     for (yy, mm) in buckets:
-        cost = round(monthly_cost.get((yy, mm), 0.0), 2)
+        month = monthly_cost.get(month_key(yy, mm), {})
+        cost = round(month.get('total', 0.0), 2)
         cum = max_odo_through(month_end(yy, mm))
         distance = None
         cost_per_distance = None
@@ -723,11 +744,13 @@ def get_cost_analytics(current_user, vehicle_id):
             d = cum - prev_cum
             if d > 0:
                 distance = int(d)
-                cost_per_distance = round(cost / d, 4) if fx_converted else None
+                if month.get('cost_complete', fx_converted):
+                    cost_per_distance = round(cost / d, 4)
         if cum is not None:
             prev_cum = cum if (prev_cum is None or cum > prev_cum) else prev_cum
         series.append({
             'month': month_key(yy, mm),
+            **_cost_coverage(month),
             'cost': cost,
             'distance': distance,
             'cost_per_distance': cost_per_distance,
@@ -749,12 +772,14 @@ def get_cost_analytics(current_user, vehicle_id):
         purchase_currency = vehicle.purchase_price_currency
         converted_purchase = convert(purchase, purchase_currency, display_ccy, rates)
         total_with_purchase = (round(total_cost + float(converted_purchase), 2)
-                               if converted_purchase is not None and fx_converted else None)
+                               if converted_purchase is not None and cost_complete else None)
         ownership = {
             'purchase_price': purchase,
             'purchase_currency': purchase_currency,
             'purchase_price_display': float(converted_purchase) if converted_purchase is not None else None,
             'purchase_converted': converted_purchase is not None,
+            **rate_metadata(rates, converted=fx_converted and converted_purchase is not None,
+                            fx_applied=fx_applied or (bool(purchase) and purchase_currency.upper() != display_ccy)),
             'purchase_date': vehicle.purchase_date.isoformat() if vehicle.purchase_date else None,
             'months_owned': months_owned,
             'total_with_purchase': total_with_purchase,
@@ -772,7 +797,7 @@ def get_cost_analytics(current_user, vehicle_id):
     complete = series[:-1]  # drop current in-progress month
     # Trim leading months with no cost AND no prior history.
     first_nonzero = next((i for i, s in enumerate(complete) if s['cost'] > 0), None)
-    if first_nonzero is not None and fx_converted:
+    if first_nonzero is not None and cost_complete:
         hist = complete[first_nonzero:]
         costs = [s['cost'] for s in hist]
         n = len(costs)
@@ -819,7 +844,10 @@ def get_cost_analytics(current_user, vehicle_id):
         'display_currency': display_ccy,
         'converted': fx_converted,         # False → a rate was unavailable
         'fx_applied': fx_applied,          # True → totals crossed currencies
-        **{k: ledger[k] for k in ('basis', 'basis_label', 'as_of', 'start_date', 'end_date', 'unconverted', 'totals', 'recorded_total', 'insurance_estimate')},
+        **{k: ledger[k] for k in ('basis', 'basis_label', 'as_of', 'start_date', 'end_date',
+                                  'rate_status', 'rates_as_of', 'unconverted', 'totals',
+                                  'recorded_total', 'insurance_estimate')},
+        **_cost_coverage(ledger),
         'series': series,
         'cost_per_distance_lifetime': cost_per_distance_lifetime,
         'total_cost': round(total_cost, 2),
@@ -893,21 +921,26 @@ def _build_forecast(user, vehicles, months=12, today=None):
     window_end = cursor - timedelta(days=1)          # last day of the final bucket
     index = {k: i for i, k in enumerate(keys)}
 
-    buckets = [{'tax': 0.0, 'insurance': 0.0, 'parking': 0.0} for _ in keys]
+    buckets = [{'tax': 0, 'insurance': 0, 'parking': 0} for _ in keys]
+    unconverted = {}
     fx_applied = False
-    converted = True
 
     def add(amount, from_ccy, kind, monthkey):
-        nonlocal fx_applied, converted
+        nonlocal fx_applied
         i = index.get(monthkey)
         if i is None:
             return
+        amount = money(amount)
+        if not amount:
+            return
         conv = convert(amount, from_ccy, display_ccy, rates)
         if conv is None:
-            converted = False
-        else:
-            buckets[i][kind] += float(conv)
-        if amount and (from_ccy or '').upper() != display_ccy:
+            buckets[i][kind] = None
+            code = from_ccy or 'UNKNOWN'
+            unconverted[code] = unconverted.get(code, 0) + amount
+        elif buckets[i][kind] is not None:
+            buckets[i][kind] += conv
+        if from_ccy and from_ccy.upper() != display_ccy:
             fx_applied = True
 
     def _project(entry, kind):
@@ -960,12 +993,12 @@ def _build_forecast(user, vehicles, months=12, today=None):
     out = []
     for i, (yy, mm) in enumerate(keys):
         b = buckets[i]
-        total = round(b['tax'] + b['insurance'] + b['parking'], 2)
+        total = None if None in b.values() else float(sum(b.values()))
         out.append({
             'month': f'{yy:04d}-{mm:02d}',
             'projected': total,
-            'breakdown': {k: round(v, 2) for k, v in b.items()},
-            'over_budget': monthly_budget is not None and total > monthly_budget,
+            'breakdown': {k: float(v) if v is not None else None for k, v in b.items()},
+            'over_budget': None if total is None else monthly_budget is not None and total > monthly_budget,
         })
 
     return {
@@ -973,7 +1006,9 @@ def _build_forecast(user, vehicles, months=12, today=None):
         'display_currency': display_ccy,
         'months': months,
         'monthly_budget': monthly_budget,
-        'converted': converted,      # False → a needed FX rate was unavailable
+        'converted': not unconverted,
+        'unconverted': {k: float(v) for k, v in unconverted.items()},
+        **rate_metadata(rates, converted=not unconverted, fx_applied=fx_applied),
         'fx_applied': fx_applied,    # True → amounts crossed currencies
         'basis': 'forecast_with_monthly_annualized_insurance',
         'buckets': out,
@@ -991,6 +1026,98 @@ def get_vehicle_forecast(current_user, vehicle_id):
     return jsonify(_build_forecast(current_user, [vehicle], months))
 
 
+def _history_amount():
+    # One indexed lookup for a displayed fuel row only. A pending record
+    # may have different stored amounts, and even a zero bill takes priority.
+    from app.models.fuel import pending_electric_label
+    fuel = FuelEntry.__table__.c
+    amount = db.select(case(
+        (pending_electric_label(fuel.fuel_type), func.coalesce(fuel.total_price, Entry.amount)),
+        (fuel.total_price.is_(None), Entry.amount),
+        else_=func.coalesce(Entry.amount, 0),
+    )).where(fuel.id == Entry.id).correlate(Entry).scalar_subquery()
+    return case((Entry.type == 'fuel', amount), else_=Entry.amount).label('amount')
+
+
+def _history_cost(row):
+    if row.type == 'fuel' and row.amount is None:
+        return None
+    if row.type == 'charging':
+        return format(row.amount, 'z.2f') if row.amount is not None else None
+    return float(row.amount) if row.amount else 0
+
+
+@vehicles_bp.route('/<int:vehicle_id>/recent-activity', methods=['GET'])
+@token_required
+def get_recent_activity(current_user, vehicle_id):
+    """Return the ten entry rows shown on vehicle details, including archived vehicles."""
+    owner_id = current_user.id
+    vehicle = db.select(Vehicle.id).where(Vehicle.id == vehicle_id, Vehicle.user_id == owner_id)
+    if db.session.scalar(vehicle) is None:
+        return jsonify({'error': 'Vehicle not found'}), 404
+
+    # Project only displayed values, without serializing models and loading
+    # entire subtype records for each row.
+    recent = (
+        db.select(
+            Entry.id, Entry.date, Entry.type,
+            func.coalesce(func.nullif(Entry.description, ''), Entry.title, '').label('description'),
+            _history_amount(), Entry.currency,
+        )
+        .where(Entry.user_id == owner_id, Entry.vehicle_id == vehicle_id)
+        .order_by(Entry.date.desc(), Entry.id.desc())
+        .limit(10)
+    )
+    entries = [{
+        'id': row.id,
+        'date': row.date.isoformat(),
+        'type': row.type,
+        'description': row.description,
+        'cost': _history_cost(row),
+        'currency': row.currency,
+    } for row in db.session.execute(recent)]
+    return _history_response({'entries': entries}, has_charging=any(e['type'] == 'charging' for e in entries))
+
+
+def _timeline_policy_item(policy):
+    premium = float(policy.premium or 0)
+    return {
+        'id': policy.id,
+        'type': 'insurance',
+        'title': policy.provider,
+        'description': f"{policy.provider} - {policy.policy_number or 'Policy'}",
+        'amount': premium,
+        'cost': premium,
+        'currency': policy.currency,
+        'annual_cost': policy.annualized_premium,
+        'payment_frequency': policy.payment_frequency or 'annual',
+        'date': policy.start_date.isoformat() if policy.start_date else None,
+        'vehicle_id': policy.vehicle_id,
+        'created_at': isoformat_utc(policy.created_at) if policy.created_at else None,
+        'policy_type': policy.policy_type,
+        'status': policy.status,
+    }
+
+
+def _timeline_focus(entry_type, record_id, vehicle_id, user_id):
+    """The one record a timeline link names, as a timeline row, or None when it is not this vehicle's.
+
+    The type decides the table: the same number can be an expense, a policy, a
+    reminder and a to-do. 'all' means an expense of any type.
+    """
+    owned = dict(id=record_id, vehicle_id=vehicle_id, user_id=user_id)
+    if entry_type == 'insurance':
+        policy = InsurancePolicy.query.filter_by(**owned).first()
+        return _timeline_policy_item(policy) if policy else None
+    if entry_type in timeline_feed.TASK_MODELS:
+        task = timeline_feed.TASK_MODELS[entry_type].query.filter_by(**owned).first()
+        return timeline_feed.task_item(entry_type, task) if task else None
+    entry = Entry.query.filter_by(**owned).options(load_entry_subtypes()).first()
+    if entry is None or entry_type not in ('all', entry.type):
+        return None
+    return entry.to_dict(include_attachments=False)
+
+
 @vehicles_bp.route('/<int:vehicle_id>/timeline', methods=['GET'])
 @token_required
 def get_vehicle_timeline(current_user, vehicle_id):
@@ -999,8 +1126,8 @@ def get_vehicle_timeline(current_user, vehicle_id):
     Query params:
       page      – 1-based page number (default 1)
       per_page  – items per page, 10–200 (default 50)
-      type      – entry type filter: all | fuel | service | repair | tax |
-                  parking | reminder | todo | insurance (default all)
+      type      – entry type filter: all | fuel | charging | service | repair | tax |
+                  parking | consumable | reminder | todo | insurance (default all)
     """
     vehicle = Vehicle.query.filter_by(
         id=vehicle_id,
@@ -1013,96 +1140,73 @@ def get_vehicle_timeline(current_user, vehicle_id):
     page = max(1, request.args.get('page', 1, type=int))
     per_page = min(max(10, request.args.get('per_page', 50, type=int)), 200)
 
-    _VALID_TYPES = {
-        'all', 'fuel', 'service', 'repair', 'tax',
-        'parking', 'consumable', 'reminder', 'todo', 'insurance',
-    }
+    _VALID_TYPES = {'all', *CATEGORIES, 'reminder', 'todo'}
     entry_type = request.args.get('type', 'all').strip().lower()
     if entry_type not in _VALID_TYPES:
         entry_type = 'all'
 
-    include_insurance = entry_type in ('all', 'insurance')
-
-    # ------------------------------------------------------------------
-    # Insurance policies — always a small set (< ~20 per vehicle).
-    # Safe to fetch all without risk of OOM.
-    # ------------------------------------------------------------------
+    offset = (page - 1) * per_page
     insurance_items = []
-    insurance_total = 0
-    if include_insurance:
-        try:
-            from app.models.insurance import InsurancePolicy
-            ins_query = InsurancePolicy.query.filter_by(vehicle_id=vehicle_id)
-            insurance_total = ins_query.count()
-            # Only include insurance records on page 1 to avoid duplicating
-            # them across pages. (They're interleaved by date in the merge.)
-            if page == 1:
-                for policy in ins_query.order_by(InsurancePolicy.start_date.desc()).all():
-                    premium   = float(policy.premium or 0)
-                    frequency = policy.payment_frequency or 'annual'
-                    # F12: single-source annualization (premium × frequency).
-                    annual_cost = policy.annualized_premium
-                    insurance_items.append({
-                        'id':               policy.id,
-                        'type':             'insurance',
-                        'title':            policy.provider,
-                        'description':      f"{policy.provider} - {policy.policy_number or 'Policy'}",
-                        'amount':           premium,
-                        'cost':             premium,
-                        'currency':         policy.currency,
-                        'annual_cost':      annual_cost,
-                        'payment_frequency': frequency,
-                        'date':             policy.start_date.isoformat() if policy.start_date else None,
-                        'vehicle_id':       policy.vehicle_id,
-                        'created_at':       isoformat_utc(policy.created_at) if policy.created_at else None,
-                        'policy_type':      policy.policy_type,
-                        'status':           policy.status,
-                    })
-        except Exception:
-            pass
-
-    # ------------------------------------------------------------------
-    # Entries — DB-level count + paginated fetch. No .all(), no OOM.
-    # ------------------------------------------------------------------
-    entry_total = 0
-    result_items = []
+    insurance_total = charging_count = 0
+    if entry_type in ('all', 'insurance'):
+        policies = InsurancePolicy.query.filter_by(vehicle_id=vehicle_id, user_id=current_user.id)
+        newest_first = policies.order_by(InsurancePolicy.start_date.desc())
+        if entry_type == 'insurance':
+            insurance_total = policies.count()
+            # Page the policies themselves, including when start dates tie.
+            insurance_items = [_timeline_policy_item(policy) for policy in
+                               newest_first.order_by(InsurancePolicy.id.desc()).offset(offset).limit(per_page)]
+        elif page == 1:
+            # The first page of the combined feed carries every policy, so the list is the count.
+            insurance_items = [_timeline_policy_item(policy) for policy in newest_first]
+            insurance_total = len(insurance_items)
+        else:
+            insurance_total = policies.count()
 
     if entry_type == 'insurance':
-        # Pure insurance view — paginate the small in-memory list.
-        insurance_items.sort(key=lambda x: x.get('date') or '', reverse=True)
-        start = (page - 1) * per_page
-        result_items = insurance_items[start:start + per_page]
-        total = insurance_total
-        nav_total = insurance_total   # insurance is what we paginate here
-
+        result_items = insurance_items
+        total = nav_total = insurance_total
+    elif entry_type in timeline_feed.TASK_MODELS:
+        # Reminders and to-dos are their own tables, not expense types.
+        result_items, total = timeline_feed.task_page(entry_type, vehicle_id, current_user.id, offset, per_page)
+        nav_total = total
     else:
-        eq = Entry.query.filter_by(vehicle_id=vehicle_id)
-        if entry_type != 'all':
-            eq = eq.filter(Entry.type == entry_type)
-
-        entry_total = eq.count()
-
-        # M2: paginate ENTRIES ONLY — plain offset/limit, no insurance splicing.
-        # The old buffer/offset arithmetic (db_offset = (page-1)*per_page -
-        # insurance_total) both dropped policies that sorted past page 1's cut
-        # and re-served page-1 entries on later pages. Insurance is a small
-        # (< ~20) set delivered whole on page 1 (below) and merged client-side,
-        # so it can never displace or duplicate an entry row again.
-        entries_raw = (
-            eq
-            .order_by(Entry.date.desc(), Entry.id.desc())
-            .offset((page - 1) * per_page)
-            .limit(per_page)
-            .all()
+        eq = Entry.query.filter_by(vehicle_id=vehicle_id, user_id=current_user.id)
+        # Batch only the selected page. Tax serialization also includes the
+        # linked policy's document even when entry attachments are omitted.
+        page_entries = eq.options(
+            load_entry_subtypes(),
+            joinedload(TaxEntry.insurance_policy).joinedload(InsurancePolicy.document),
         )
-        result_items = [e.to_dict(include_attachments=False) for e in entries_raw]
+        if entry_type == 'all':
+            # Charges outside this page count towards the filter, in the same read as the totals.
+            listed_total, charging_count = timeline_feed.feed_totals(vehicle_id, current_user.id)
+            # One order over expenses and tasks, so a page never repeats or skips a row.
+            keys = timeline_feed.combined_keys(vehicle_id, current_user.id, offset, per_page)
+            entry_ids = [row_id for kind, row_id in keys if kind == timeline_feed.ENTRY_KIND]
+            rows = timeline_feed.tasks_by_key(keys)
+            rows.update({(timeline_feed.ENTRY_KIND, e.id): e.to_dict(include_attachments=False)
+                         for e in page_entries.filter(Entry.id.in_(entry_ids))})
+            # A row deleted between the two reads is simply absent from this page.
+            result_items = [rows[key] for key in keys if key in rows]
+        else:
+            eq = eq.filter(Entry.type == entry_type)
+            listed_total = eq.count()
+            entries_raw = (
+                page_entries.filter(Entry.type == entry_type)
+                .order_by(Entry.date.desc(), Entry.id.desc())
+                .offset(offset)
+                .limit(per_page)
+                .all()
+            )
+            result_items = [e.to_dict(include_attachments=False) for e in entries_raw]
 
         # Displayed count includes policies (they render in the same feed), but
-        # page navigation tracks ENTRIES only: every policy already ships on
+        # page navigation tracks the paged rows only: every policy already ships on
         # page 1, so has_next/pages must not count them or the client would be
-        # told to fetch an entry page that doesn't exist.
-        total = entry_total + insurance_total
-        nav_total = entry_total
+        # told to fetch a page that doesn't exist.
+        total = listed_total + insurance_total
+        nav_total = listed_total
 
     pages = max(1, (nav_total + per_page - 1) // per_page)
 
@@ -1120,8 +1224,17 @@ def get_vehicle_timeline(current_user, vehicle_id):
     # splicing. Absent on later pages and on filtered views (M2).
     if entry_type == 'all' and page == 1:
         response['insurance'] = insurance_items
-
-    return jsonify(response)
+    # A link to one record (?focus=) is answered with that record itself on the
+    # first page, wherever it sits in the history, or with the fact that it is gone.
+    focus_id = request.args.get('focus', type=int)
+    if page == 1 and focus_id is not None and focus_id > 0:
+        focused = _timeline_focus(entry_type, focus_id, vehicle_id, current_user.id)
+        response['focus'] = {'found': focused is not None, 'entry': focused}
+    if charging_count:
+        response['charging_count'] = charging_count
+    # Inspect the actual page. A concurrent insert can follow the count query.
+    has_charging = entry_type == 'charging' or any(row['type'] == 'charging' for row in result_items)
+    return _history_response(response, has_charging=has_charging)
 
 
 @vehicles_bp.route('/<int:vehicle_id>/mileage', methods=['POST'])
@@ -1202,8 +1315,8 @@ def resolve_currency_review(current_user):
 def get_recent_transactions(current_user):
     """Most recent cost-bearing transactions across the user's whole fleet.
 
-    Merges the polymorphic Entry table (fuel / service / repair / tax / parking /
-    consumable) with insurance policies, newest-first, capped to `limit`. Every
+    Merges recorded expenses (including charging) with insurance policies,
+    newest-first, capped to `limit`. Every
     item is enriched with its vehicle name so the dashboard can label and deep-link
     each row to the vehicle timeline. Ownership is enforced by scoping to the
     current user's vehicles — a user can never see another user's entries.
@@ -1225,40 +1338,39 @@ def get_recent_transactions(current_user):
     vehicle_ids = list(vehicle_names.keys())
 
     # Only cost-bearing entry types are "transactions" (reminders/todos excluded).
-    _TX_TYPES = ('fuel', 'service', 'repair', 'tax', 'parking', 'consumable')
+    _TX_TYPES = CATEGORIES[:-1]  # Insurance records come from policies below.
 
     # "Recent" = already happened. Exclude future-dated entries (e.g. a scheduled
     # MOT/inspection logged for next year) — those belong in reminders/upcoming,
     # not the recent-spending feed.
-    today = datetime.now(timezone.utc).date()
+    today = utc_today()
 
     def _iso(d):
         return d.isoformat() if d else None
 
     items = []
 
-    # --- Entry-table transactions (single query, DB-ordered, bounded) ---
+    # Share the compact cost projection with the preview.
     entries = (
-        Entry.query
-        .filter(Entry.vehicle_id.in_(vehicle_ids), Entry.type.in_(_TX_TYPES),
-                Entry.date <= today)
+        db.select(Entry.id, Entry.type, Entry.title, Entry.description, _history_amount(),
+                  Entry.currency, Entry.date, Entry.created_at, Entry.vehicle_id)
+        .where(Entry.user_id == current_user.id, Entry.vehicle_id.in_(vehicle_ids),
+               Entry.type.in_(_TX_TYPES), Entry.date <= today)
         .order_by(Entry.date.desc(), Entry.id.desc())
         .limit(limit)
-        .all()
     )
-    for e in entries:
-        d = e.to_dict(include_attachments=False)
+    for row in db.session.execute(entries):
         items.append({
-            'id':           d.get('id'),
-            'type':         d.get('type'),
-            'title':        d.get('title'),
-            'description':  d.get('description') or d.get('title'),
-            'cost':         d.get('cost') if d.get('cost') is not None else d.get('amount'),
-            'currency':     d.get('currency'),
-            'date':         d.get('date'),
-            'created_at':   d.get('created_at'),
-            'vehicle_id':   d.get('vehicle_id'),
-            'vehicle_name': vehicle_names.get(d.get('vehicle_id'), 'Vehicle'),
+            'id': row.id,
+            'type': row.type,
+            'title': row.title,
+            'description': row.description or row.title,
+            'cost': _history_cost(row),
+            'currency': row.currency,
+            'date': row.date.isoformat(),
+            'created_at': isoformat_utc(row.created_at),
+            'vehicle_id': row.vehicle_id,
+            'vehicle_name': vehicle_names[row.vehicle_id],
         })
 
     # --- Insurance (separate model) merged into the same feed ---
@@ -1299,7 +1411,9 @@ def get_recent_transactions(current_user):
         reverse=True,
     )
 
-    return jsonify({'transactions': items[:limit]})
+    transactions = items[:limit]
+    return _history_response({'transactions': transactions},
+                             has_charging=any(row['type'] == 'charging' for row in transactions))
 
 
 @vehicles_bp.route('/summary', methods=['GET'])
@@ -1318,15 +1432,19 @@ def get_vehicles_summary(current_user):
     rates = get_rates_cached(current_app._get_current_object())
     ledger = summarize_expenses(vehicle_ids, display_ccy, rates)
     total_fuel = float(db.session.query(func.coalesce(func.sum(FuelEntry.liters), 0))
-        .filter(FuelEntry.vehicle_id.in_(vehicle_ids), FuelEntry.date <= utc_today()).scalar() or 0)
+        .filter(FuelEntry.vehicle_id.in_(vehicle_ids), FuelEntry.user_id == current_user.id,
+                ~FuelEntry.pending_electric, FuelEntry.date <= utc_today()).scalar() or 0)
 
     return jsonify({
         'vehicle_count': len(vehicles),
+        **_cost_coverage(ledger),
         'total_cost': ledger['totals']['grand_total'],
         'total_fuel_volume': round(total_fuel, 2),
         'currency': display_ccy,           # kept for backward compatibility
         'display_currency': display_ccy,
-        **{k: ledger[k] for k in ('basis', 'basis_label', 'as_of', 'start_date', 'end_date', 'converted', 'fx_applied', 'unconverted', 'totals', 'recorded_total', 'insurance_estimate')},
+        **{k: ledger[k] for k in ('basis', 'basis_label', 'as_of', 'start_date', 'end_date',
+                                  'converted', 'fx_applied', 'rate_status', 'rates_as_of',
+                                  'unconverted', 'totals', 'recorded_total', 'insurance_estimate')},
         'vehicles': [v.to_dict() for v in vehicles],
     })
 
@@ -1412,7 +1530,8 @@ def upload_vehicle_photo(current_user, vehicle_id):
     from app.utils import sign_upload_url
     return jsonify({
         'message': 'Photo uploaded successfully',
-        'photo_url': sign_upload_url(vehicle.photo)
+        'photo_url': sign_upload_url(vehicle.photo),
+        'photo_thumbnails': vehicle_photos.signed_thumbnails(vehicle.photo)
     })
 
 
@@ -1464,50 +1583,6 @@ BENCHMARK_EFFICIENCY = {
 }
 
 
-# Standard maintenance intervals in KM (F31 — defaults; per-vehicle overrides
-# live in Vehicle.maintenance_intervals, in the vehicle's own distance unit).
-MAINTENANCE_INTERVALS = {
-    'oil_change': 10000,
-    'air_filter': 20000,
-    'cabin_filter': 25000,
-    'brake_pads': 50000,
-    'brake_fluid': 40000,
-    'transmission_fluid': 60000,
-    'coolant': 50000,
-    'spark_plugs': 40000,
-    'timing_belt': 100000,
-    'tires': 50000,
-    'battery': 50000,  # Or 4-5 years
-}
-
-_MILES_PER_KM = 0.621371
-
-
-def _effective_intervals(vehicle):
-    """Wear thresholds for one vehicle, in ITS OWN distance unit (F31).
-
-    Starts from the km defaults (converted ×0.621, rounded to the nearest 500,
-    for miles vehicles), then overlays the vehicle's stored overrides. Stored
-    JSON is never trusted: only known component keys with positive numeric
-    values ≤ 500000 are applied.
-    """
-    is_miles = (vehicle.distance_unit or 'km').lower().startswith('mi')
-    intervals = {}
-    for key, km in MAINTENANCE_INTERVALS.items():
-        if is_miles:
-            intervals[key] = max(500, int(round(km * _MILES_PER_KM / 500.0)) * 500)
-        else:
-            intervals[key] = km
-    overrides = vehicle.maintenance_intervals
-    if isinstance(overrides, dict):
-        for key, val in overrides.items():
-            if (key in MAINTENANCE_INTERVALS
-                    and isinstance(val, (int, float)) and not isinstance(val, bool)
-                    and 0 < val <= 500000):
-                intervals[key] = int(val)
-    return intervals
-
-
 @vehicles_bp.route('/<int:vehicle_id>/health', methods=['GET'])
 @token_required
 def get_vehicle_health(current_user, vehicle_id):
@@ -1522,6 +1597,8 @@ def get_vehicle_health(current_user, vehicle_id):
     
     if not vehicle:
         return jsonify({'error': 'Vehicle not found'}), 404
+
+    source_revision = vehicle.revision
     
     now = datetime.now(timezone.utc)
     today = now.date()
@@ -1532,15 +1609,17 @@ def get_vehicle_health(current_user, vehicle_id):
     # ------------------------------------------------------------------
     # All-time scalar aggregates — zero rows fetched into Python memory
     # ------------------------------------------------------------------
+    fuel_scope = (FuelEntry.vehicle_id == vehicle_id, FuelEntry.user_id == current_user.id)
+    liquid_scope = (*fuel_scope, ~FuelEntry.pending_electric)
     total_liters_all_time = float(
         db.session.query(func.coalesce(func.sum(FuelEntry.liters), 0))
-        .filter(FuelEntry.vehicle_id == vehicle_id)
+        .filter(*liquid_scope)
         .scalar()
     )
     ytd_liters = float(
         db.session.query(func.coalesce(func.sum(FuelEntry.liters), 0))
         .filter(
-            FuelEntry.vehicle_id == vehicle_id,
+            *liquid_scope,
             extract('year', FuelEntry.date) == current_year,
         )
         .scalar()
@@ -1548,19 +1627,19 @@ def get_vehicle_health(current_user, vehicle_id):
     yearly_liters = float(
         db.session.query(func.coalesce(func.sum(FuelEntry.liters), 0))
         .filter(
-            FuelEntry.vehicle_id == vehicle_id,
+            *liquid_scope,
             FuelEntry.date >= one_year_ago.date(),
         )
         .scalar()
     )
     from app.services.fuel_efficiency import weighted_efficiency_query, weighted_efficiency
     from app.utils.units import distance_to_km
-    avg_efficiency = weighted_efficiency_query(FuelEntry.vehicle_id == vehicle_id)
+    avg_efficiency = weighted_efficiency_query(*fuel_scope)
 
     total_distance = float(
         db.session.query(func.coalesce(func.sum(FuelEntry.trip_distance), 0))
         .filter(
-            FuelEntry.vehicle_id == vehicle_id,
+            *liquid_scope,
             FuelEntry.trip_distance.isnot(None),
         )
         .scalar()
@@ -1573,14 +1652,14 @@ def get_vehicle_health(current_user, vehicle_id):
     # Last-12-months fuel: for monthly CO2 / cost breakdown
     fuel_year_entries = (
         FuelEntry.query
-        .filter(FuelEntry.vehicle_id == vehicle_id, FuelEntry.date >= one_year_ago.date())
+        .filter(*fuel_scope, FuelEntry.date >= one_year_ago.date())
         .order_by(FuelEntry.date.desc())
         .all()
     )
     # Most-recent 20 fuel entries: for efficiency trend analysis
     fuel_top20 = (
         FuelEntry.query
-        .filter_by(vehicle_id=vehicle_id)
+        .filter(*liquid_scope)
         .order_by(FuelEntry.date.desc())
         .limit(20)
         .all()
@@ -1631,7 +1710,7 @@ def get_vehicle_health(current_user, vehicle_id):
     # Monthly breakdown for chart (last 12 months) — bounded fetch
     monthly_emissions = {}
     for e in fuel_year_entries:
-        if e.date:
+        if e.date and not e.pending_electric:
             key = e.date.strftime('%Y-%m')
             liters = float(e.liters or 0)
             monthly_emissions[key] = monthly_emissions.get(key, 0) + (liters * emission_factor)
@@ -1788,7 +1867,7 @@ def get_vehicle_health(current_user, vehicle_id):
     # vehicles; user overrides overlaid). current_mileage is in the vehicle's
     # unit, so wear = distance_since / interval is now unit-consistent.
     effective_intervals = _effective_intervals(vehicle)
-    vehicle_unit = vehicle.distance_unit or 'km'
+    vehicle_unit = distance_unit(vehicle.distance_unit)
 
     # Service keywords to detect
     SERVICE_KEYWORDS = {
@@ -1835,23 +1914,6 @@ def get_vehicle_health(current_user, vehicle_id):
         'other': [],
     }
     
-    # Map service types to component health keys (for direct matching)
-    SERVICE_TYPE_TO_COMPONENTS = {
-        'oil_change': ['oil_change'],
-        'tire_rotation': ['tires'],
-        'brake_service': ['brake_pads', 'brake_fluid'],
-        'air_filter': ['air_filter'],
-        'cabin_filter': ['cabin_filter'],
-        'spark_plugs': ['spark_plugs'],
-        'transmission': ['transmission_fluid'],
-        'coolant': ['coolant'],
-        'timing_belt': ['timing_belt'],
-        'inspection': [],
-        'full_service': ['oil_change', 'air_filter', 'cabin_filter', 'brake_pads', 'brake_fluid',
-                         'transmission_fluid', 'coolant', 'spark_plugs', 'tires', 'battery'],
-        'other': [],
-    }
-    
     for component, interval in effective_intervals.items():
         keywords = SERVICE_KEYWORDS.get(component, [])
         
@@ -1863,7 +1925,7 @@ def get_vehicle_health(current_user, vehicle_id):
             s_types = s.service_types or ([s.service_type] if s.service_type else [])
             matched = False
             for stype in s_types:
-                if component in SERVICE_TYPE_TO_COMPONENTS.get(stype, []):
+                if component in maintenance.SERVICE_TYPE_TO_COMPONENTS.get(stype, []):
                     matched = True
                     break
             
@@ -1933,25 +1995,37 @@ def get_vehicle_health(current_user, vehicle_id):
     # ============================================
     
     # The Charts page's lifetime figure, in the vehicle's own unit, so the two pages agree.
-    ledger, distance_span, cost_per_distance = lifetime_cost_per_distance(
-        vehicle_id, (current_user.currency or 'GBP').upper(), get_rates_cached(current_app._get_current_object()), today)
+    display_ccy = (current_user.currency or 'GBP').upper()
+    rates = get_rates_cached(current_app._get_current_object())
+    ledger, distance_span, cost_per_distance = lifetime_cost_per_distance(vehicle_id, display_ccy, rates, today)
     km_per_unit = distance_to_km(1, vehicle.distance_unit)
-    cost_per_km = round(cost_per_distance / float(km_per_unit), 4) if cost_per_distance and km_per_unit else None
+    cost_per_km = (round(cost_per_distance / float(km_per_unit), 4)
+                   if cost_per_distance is not None and km_per_unit else None)
 
-    # Monthly cost trend — bounded to last 12 months
+    # The monthly running-cost trend excludes policies. Read only the
+    # additional price columns for charging vehicles within the same window.
     monthly_costs = {}
-    for e in fuel_year_entries:
-        if e.date:
-            key = e.date.strftime('%Y-%m')
-            monthly_costs[key] = monthly_costs.get(key, 0) + float(e.total_price or 0)
-    for e in service_entries:
-        if e.date and e.date >= one_year_ago.date() and e.date <= today:
-            key = e.date.strftime('%Y-%m')
-            monthly_costs[key] = monthly_costs.get(key, 0) + float(e.amount or 0)
-    for e in repair_entries:
-        if e.date and e.date >= one_year_ago.date():
-            key = e.date.strftime('%Y-%m')
-            monthly_costs[key] = monthly_costs.get(key, 0) + float(e.amount or 0)
+
+    def add_cost(day, value):
+        key = day.strftime('%Y-%m')
+        if value is None:
+            monthly_costs[key] = None
+        elif monthly_costs.get(key, 0) is not None:
+            monthly_costs[key] = monthly_costs.get(key, 0) + value
+
+    for entries in (fuel_year_entries, service_entries, repair_entries):
+        for e in entries:
+            if not e.date or not one_year_ago.date() <= e.date <= today:
+                continue
+            amount = e.total_price if isinstance(e, FuelEntry) and e.total_price is not None else e.amount
+            value = None if amount is None and isinstance(e, FuelEntry) else convert(amount, e.currency, display_ccy, rates)
+            add_cost(e.date, value)
+    if ledger['entry_counts']['charging']:
+        charges = db.select(Entry.date, Entry.amount, Entry.currency).where(
+            Entry.vehicle_id == vehicle_id, Entry.user_id == current_user.id,
+            Entry.type == 'charging', Entry.date.between(one_year_ago.date(), today))
+        for day, amount, source in db.session.execute(charges):
+            add_cost(day, None if amount is None else convert(amount, source, display_ccy, rates))
     
     # ============================================
     # OVERALL HEALTH SCORE
@@ -1962,12 +2036,17 @@ def get_vehicle_health(current_user, vehicle_id):
     due_soon_components = sum(1 for c in component_status.values() if c['status'] == 'due_soon')
     component_health = max(0, 100 - (overdue_components * 15) - (due_soon_components * 5))
     
-    # Calculate overall score
-    overall_score = int(
-        (maintenance_score * 0.35) +
-        (component_health * 0.35) +
-        (eco_score * 0.3)
-    )
+    # Missing units and an entirely disabled schedule provide no wear score.
+    # In that case keep the relative weights of the other two measurements.
+    if component_status:
+        overall_score = int(
+            (maintenance_score * 0.35) +
+            (component_health * 0.35) +
+            (eco_score * 0.3)
+        )
+    else:
+        component_health = None
+        overall_score = (maintenance_score * 35 + eco_score * 30) // 65
     
     # Determine health status
     if overall_score >= 80:
@@ -2058,11 +2137,23 @@ def get_vehicle_health(current_user, vehicle_id):
     # computation. View-driven refresh; a write failure must NEVER break the
     # health read.
     try:
-        vehicle.maintenance_score = maintenance_score
-        vehicle.cost_per_km = cost_per_km
-        vehicle.avg_fuel_efficiency = avg_efficiency
-        vehicle.health_score = overall_score
-        vehicle.health_computed_at = datetime.now(timezone.utc)
+        # A cache refresh must neither invalidate an open edit nor overwrite
+        # the cache after a newer edit changed the underlying intervals.
+        db.session.execute(
+            db.update(Vehicle)
+            .where(Vehicle.id == vehicle_id, Vehicle.user_id == current_user.id,
+                   Vehicle.revision == source_revision)
+            .values(
+                maintenance_score=maintenance_score,
+                # This legacy cache has no exchange rate label or timestamp.
+                cost_per_km=None if ledger['fx_applied'] else cost_per_km,
+                avg_fuel_efficiency=avg_efficiency,
+                health_score=overall_score,
+                health_computed_at=datetime.now(timezone.utc),
+                updated_at=Vehicle.updated_at,
+            )
+            .execution_options(synchronize_session=False)
+        )
         db.session.commit()
     except Exception as e:
         db.session.rollback()
@@ -2090,11 +2181,14 @@ def get_vehicle_health(current_user, vehicle_id):
         },
         'components': component_status,
         'cost_efficiency': {
+            **_cost_coverage(ledger),
+            **{k: ledger[k] for k in ('display_currency', 'converted', 'fx_applied', 'unconverted',
+                                      'rate_status', 'rates_as_of')},
             'total_costs': round(ledger['totals']['grand_total'], 2),
             'total_distance': distance_span if distance_span > 0 else None,
-            'distance_unit': vehicle.distance_unit or 'km',
+            'distance_unit': vehicle_unit,
             'cost_per_distance': cost_per_distance,
-            'monthly_costs': monthly_costs,
+            'monthly_costs': {k: float(v) if v is not None else None for k, v in monthly_costs.items()},
         },
         'vehicle_info': {
             'age_years': vehicle_age_years,
@@ -2103,7 +2197,7 @@ def get_vehicle_health(current_user, vehicle_id):
             'warranty_status': warranty_status,
             'warranty_count': warranty_count,
             'warranty_nearest_days_left': warranty_nearest_days_left,
-            'distance_unit': vehicle.distance_unit or 'km',
+            'distance_unit': vehicle_unit,
         },
         'recommended_actions': recommended_actions[:10],  # Top 10
     })
@@ -2143,10 +2237,9 @@ def complete_health_action(current_user, vehicle_id):
     Mileage is optional — when provided it is stored as the odometer reading
     and, if higher than the vehicle's current mileage, updates it.
     """
-    vehicle = Vehicle.query.filter_by(
-        id=vehicle_id,
-        user_id=current_user.id
-    ).first()
+    vehicle = lock_vehicle(current_user.id, vehicle_id)
+    if vehicle and vehicle.archived:
+        return jsonify(error='Restore this vehicle before logging work.', code='VEHICLE_ARCHIVED'), 409
     if not vehicle:
         return jsonify({'error': 'Vehicle not found'}), 404
 
@@ -2179,6 +2272,10 @@ def complete_health_action(current_user, vehicle_id):
 
     if component not in _COMPONENT_MAP:
         return jsonify({'error': 'Invalid component'}), 400
+
+    if component in MAINTENANCE_INTERVALS and component not in _effective_intervals(vehicle):
+        return jsonify({'error': 'This component has no active maintenance interval.',
+                        'code': 'MAINTENANCE_UNAVAILABLE'}), 409
 
     service_type, title = _COMPONENT_MAP[component]
 
@@ -2220,6 +2317,8 @@ def complete_health_action(current_user, vehicle_id):
         vehicle.current_mileage = odometer
 
     try:
+        db.session.flush()
+        reconcile_vehicle(vehicle, today)
         db.session.commit()
     except Exception:
         db.session.rollback()

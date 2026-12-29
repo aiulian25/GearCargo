@@ -185,6 +185,32 @@ ADMIN_DOMAIN=admin.yourdomain.com
 USER_DOMAIN=car.yourdomain.com
 ```
 
+Those two lines alone are not enough. The browser must also be allowed to sign in from each address, and by
+default only `APP_URL` is. A complete two-address configuration:
+
+<!-- split-host-example -->
+```env
+APP_URL=https://admin.yourdomain.com
+ADMIN_DOMAIN=admin.yourdomain.com
+USER_DOMAIN=car.yourdomain.com
+CSRF_TRUSTED_ORIGINS=https://admin.yourdomain.com,https://car.yourdomain.com
+CORS_ORIGINS=https://admin.yourdomain.com,https://car.yourdomain.com
+TRUSTED_PROXY_COUNT=1
+```
+
+- `CSRF_TRUSTED_ORIGINS` lists every address people open in the browser, exactly: scheme, hostname and the
+  port if it is not the default. An address missing from it is refused at the sign-in page ("Request
+  verification failed"). See [docs/COOKIE_CSRF.md](docs/COOKIE_CSRF.md).
+- `CORS_ORIGINS` is a separate setting with a separate purpose; list the same addresses there.
+- `TRUSTED_PROXY_COUNT` (or `TRUSTED_PROXIES`) names your reverse proxy, which tells GearCargo which address
+  was used ([§9](#9-reverse-proxy-setup)).
+- **Passkeys belong to one address: the first one in `CSRF_TRUSTED_ORIGINS`** (here the admin address). Two
+  allowed addresses do not make two passkey sites. On the other address people sign in with their password
+  and, if they turned it on, their two-factor code.
+- On a running installation, keep the first address and the order as they are. Changing the first address
+  makes existing passkeys unusable there; each person then has to sign in another way and add a passkey
+  again, so make sure another sign-in method works before such a change.
+
 With this configured:
 - **Admins can only log in** on the admin domain
 - **Regular users can only log in** on the user domain
@@ -321,8 +347,10 @@ Set these in `.env` before the first start:
 ```env
 ADMIN_EMAIL=admin@yourdomain.com
 ADMIN_USERNAME=admin
-ADMIN_PASSWORD=YourStrongPassword123!
+ADMIN_PASSWORD=a-temporary-password-of-12-or-more-characters
 ```
+
+Both Compose files pass these values to the container. The account is created once, at a start that finds no account in the database, and has to change the password at its first sign-in. A password shorter than 12 characters creates no account (the log says so). Leaving the values out keeps Option B.
 
 > **Security:** Remove `ADMIN_PASSWORD` from `.env` after the first successful login. The account is already created in the database — the env var is no longer needed.
 
@@ -528,6 +556,8 @@ docker compose logs -f gearcargo
 use its tag (for example `ghcr.io/aiulian25/gearcargo:1.11.1`) in `docker-compose.yml`.
 
 The entrypoint automatically applies database schema updates on every startup, so changes land seamlessly.
+
+The image has one entrypoint, `/usr/local/bin/gearcargo-entrypoint.sh`, which starts the supervised services (migrations first, then the web server). The older standalone script `/app/docker-entrypoint.sh` is no longer in the image. A deployment that overrides `entrypoint:` or `command:` to call it must drop the override; nothing in the supplied Compose files uses it.
 
 When updates are pending on an existing database, it first writes a dump of it to
 `volumes/backups/pre-migration/pre-migration-<UTC time>-<previous revision>.dump` (PostgreSQL custom
@@ -758,7 +788,7 @@ Every environment variable the application reads, with its default value:
 | `APP_URL` | `http://localhost:5000` | Public URL (used in emails, CORS) |
 | `APP_PORT` | `5000` | Host port mapping |
 | `FLASK_ENV` | `production` | Flask environment |
-| `DEFAULT_THEME` | `dark` | UI theme (`dark` or `light`) |
+| `DEFAULT_THEME` | `dark` | Theme a new account starts with (`dark` or `light`; anything else means `dark`). Existing accounts keep theirs |
 | **Secrets** | | |
 | `SECRET_KEY` | *(must set)* | Flask session signing key |
 | `JWT_SECRET_KEY` | *(must set)* | JWT token signing key |
@@ -792,8 +822,8 @@ Every environment variable the application reads, with its default value:
 | `UPDATE_CHECK_REPO` | `aiulian25/GearCargo` | Repo to check releases for |
 | **Admin Bootstrap** | | |
 | `ADMIN_EMAIL` | *(empty)* | Auto-create admin with this email |
-| `ADMIN_USERNAME` | *(empty)* | Admin username |
-| `ADMIN_PASSWORD` | *(empty)* | Admin password (remove after first login) |
+| `ADMIN_USERNAME` | `admin` | Admin username |
+| `ADMIN_PASSWORD` | *(empty)* | Temporary admin password, 12 characters or more (remove after first login) |
 | **Docker** | | |
 | `GUNICORN_WORKERS` | `(CPU × 2) + 1` | Number of web server workers |
 
@@ -863,15 +893,65 @@ in the log); `DATABASE_URL` stays as it is.
 
 ### 15.2 Dual-mode (external database / Redis)
 
-The same image also works with an **external** PostgreSQL or Redis. Point the URL
-at an off-box host and the matching embedded server stays dormant automatically:
+The same image also works with an **external** PostgreSQL or Redis. When the container
+receives a URL whose host is not the container itself, the matching embedded server stays
+dormant automatically.
+
+**Putting these URLs in `.env` is not enough.** The supplied Compose files build the three
+URLs themselves and always point them at the embedded servers, so a `DATABASE_URL` or
+`REDIS_URL` line in `.env` never reaches the container. Opt in with a second Compose file
+that replaces them. Create only the file (or files) for the store you are moving.
+
+`docker-compose.external-db.yml`, for an external PostgreSQL:
+
+<!-- external-db-override -->
+```yaml
+services:
+  gearcargo:
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
+```
+
+`docker-compose.external-redis.yml`, for an external Redis. GearCargo uses two Redis
+databases, so both URLs are needed (the same server, databases 0 and 1):
+
+<!-- external-redis-override -->
+```yaml
+services:
+  gearcargo:
+    environment:
+      REDIS_URL: ${REDIS_URL:?set REDIS_URL in .env}
+      RATELIMIT_STORAGE_URL: ${RATELIMIT_STORAGE_URL:?set RATELIMIT_STORAGE_URL in .env}
+```
+
+Then set the values in `.env`:
 
 ```env
 DATABASE_URL=postgresql://user:pass@db.internal:5432/gearcargo
 REDIS_URL=redis://:pass@redis.internal:6379/0
+RATELIMIT_STORAGE_URL=redis://:pass@redis.internal:6379/1
 ```
 
-You can also force it explicitly with `EMBEDDED_DB=false` / `EMBEDDED_REDIS=false`.
+and name the files on every `docker compose` command, the standard file first:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.external-db.yml -f docker-compose.external-redis.yml up -d
+```
+
+Before the first start, check where the container will connect. This prints the three
+URLs with their passwords hidden:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.external-db.yml -f docker-compose.external-redis.yml config | grep -E '(DATABASE|REDIS|RATELIMIT_STORAGE)_URL' | sed -E 's#//[^@/]*@#//***@#'
+```
+
+Without the extra files nothing changes: the embedded servers are used, as before.
+Choosing another store does not move data. An installation started on a new, empty
+database shows no accounts, records or passkeys: restore a system backup into the new
+database first, and keep the same `ENCRYPTION_KEY` and secrets. Sessions, sign-in
+challenges and rate-limit counters live in Redis and simply start again.
+
+You can also force the mode explicitly with `EMBEDDED_DB=false` / `EMBEDDED_REDIS=false`.
 Give the app an ordinary role that owns its database, with `CREATEDB` for system
 restore; it needs no superuser rights. The external server must be PostgreSQL 16, the
 version the image bundles and tests: the image's `pg_dump` 16 cannot dump a newer server,

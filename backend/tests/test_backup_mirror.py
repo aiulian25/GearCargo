@@ -254,7 +254,7 @@ def test_a_backup_folder_the_application_cannot_read_is_reported_not_skipped(app
 def test_administrators_are_told_once_after_a_day_of_failures(app, mirror, user, clock, sent_pushes):
     """GC-119. The ordinary account, the muted and the deactivated administrator hear nothing."""
     operator = _administrator()
-    _administrator('muted', notifications_enabled=False)
+    _administrator('muted', alerts_paused=True)
     _administrator('departed', is_active=False)
     (mirror / MIRROR_MARKER_NAME).unlink()
 

@@ -83,6 +83,20 @@ so changes in rendered subjects do not turn a retry into another delivery.
 Reminder push/email delivery retains its existing per-channel occurrence
 receipts. Calendar delivery retains its own durable outbox and reconciliation.
 
+The hourly `check_reminders` date pass also handles [opted-in tasks](VEHICLE_INSPECTIONS.md#estimates-and-reminders).
+It checks the owner's local day, account status, notification preferences,
+task state, current dismissal and vehicle archive status before sending.
+The email channel also requires reminder emails and server mail to be on.
+The task holds its own per-date, per-channel receipts. This avoids a second
+reminder or queued delivery. The transport receives no estimate or private
+task description. A vehicle task push opens the task editor.
+
+Accepted channels stay silent through retries and reopening on the same date.
+An unsuccessful channel backs off independently. A delivery claim expires
+after 30 minutes. A crash after provider acceptance but before recording
+that outcome can still lead to a repeat. Providers cannot recall a message
+already sent when the user cancels.
+
 Generator flags and report timestamps mean accepted into the durable queue;
 transport delivery is tracked separately. Disabled accounts and changed email
 destinations cancel pending effects. Delivery also rechecks report opt-outs and

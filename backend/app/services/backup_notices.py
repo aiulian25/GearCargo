@@ -68,7 +68,7 @@ def _best_effort(notify):
 
 
 def _send(user, notice):
-    if not user.notifications_enabled:
+    if user.alerts_paused:
         return
     from app.routes.push import send_push_to_user
     texts = NOTICE_TEXT[notice]

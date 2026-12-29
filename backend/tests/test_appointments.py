@@ -114,7 +114,9 @@ def test_reschedule_single_calendar_uid_and_cancel_reminders(app, client, user, 
 def test_completion_links_cost_once_and_resolves_only_selected_work(client, user, car, auth_headers):
     from app.models import AppointmentExpense
     service = ServiceEntry(user_id=user.id, vehicle_id=car.id, date=date(2026, 1, 1), amount=100, currency='GBP', service_type='inspection', title='Invoice')
-    task = Todo(user_id=user.id, vehicle_id=car.id, title='Check brakes', due_date=date(2026, 1, 1), recurring=True, frequency='monthly', frequency_value=1)
+    task = Todo(user_id=user.id, vehicle_id=car.id, title='Check brakes', due_date=date(2026, 1, 1),
+                recurring=True, frequency='monthly', frequency_value=1, reminder_enabled=True,
+                estimate_amount=75, estimate_currency='EUR')
     other = Todo(user_id=user.id, vehicle_id=car.id, title='Check coolant')
     db.session.add_all([service, task, other]); db.session.commit()
     record = ready(client, user, car, auth_headers, tasks=[{'title': task.title, 'todo_id': task.id}, {'title': other.title, 'todo_id': other.id}])
@@ -126,7 +128,10 @@ def test_completion_links_cost_once_and_resolves_only_selected_work(client, user
     assert response.json['status'] == 'completed' and response.json['pickup_at']
     assert AppointmentExpense.query.count() == ServiceEntry.query.count() == 1
     assert db.session.get(Todo, task.id).completed and not db.session.get(Todo, other.id).completed
-    assert Todo.query.filter_by(completed_from_id=task.id).one().due_date == date(2026, 2, 1)
+    successor = Todo.query.filter_by(completed_from_id=task.id).one()
+    assert successor.due_date == date(2026, 2, 1) and successor.reminder_enabled
+    assert successor.estimate_amount == 75 and successor.estimate_currency == 'EUR'
+    assert successor.notification_state is None
     next_visit = ready(client, user, car, auth_headers)
     assert action(client, user, auth_headers, next_visit, 'complete', {'entry_ids': [service.id]}).status_code == 400
 
@@ -150,7 +155,7 @@ def test_stale_work_rejects_whole_completion_and_owner_boundaries(client, user, 
 def test_work_and_backup_roundtrip_remaps_every_link(app, client, user, car, auth_headers, tmp_path, monkeypatch):
     from app.models import Appointment, AppointmentTask, AppointmentExpense, Attachment
     from app.routes import backup
-    from app.services.backup_schema import prepare_backup, BackupSchemaError
+    from app.services.backup_schema import USER_BACKUP_VERSION, prepare_backup, BackupSchemaError
     monkeypatch.setattr(backup, 'get_uploads_folder', lambda: str(tmp_path/'photos'))
     task = Todo(user_id=user.id, vehicle_id=car.id, title='Due task', due_date=date(2020, 1, 1))
     entry = RepairEntry(user_id=user.id, vehicle_id=car.id, title='Repair', date=date(2026, 1, 1), amount=230, currency='EUR', repair_type='brakes')
@@ -163,7 +168,7 @@ def test_work_and_backup_roundtrip_remaps_every_link(app, client, user, car, aut
     receipt = tmp_path/'receipt.txt'; receipt.write_text('synthetic receipt')
     db.session.add(Attachment(user_id=user.id, vehicle_id=car.id, entry_id=entry.id, filename='receipt.txt', original_filename='receipt.txt', filepath=str(receipt), file_type='text/plain', file_size=17)); db.session.commit()
     archive, payload = backup.create_backup_zip(user)
-    assert payload['version'] == '4.8' and len(payload['appointment_expenses']) == 1
+    assert payload['version'] == USER_BACKUP_VERSION and len(payload['appointment_expenses']) == 1
     damaged = copy.deepcopy(payload); damaged['appointments'][0]['end_at'] = damaged['appointments'][0]['start_at']
     with pytest.raises(BackupSchemaError): prepare_backup(damaged)
     target = User(username='visit-restore', email='visit-restore@example.invalid'); target.set_password('Test123456!')

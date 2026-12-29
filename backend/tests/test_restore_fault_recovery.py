@@ -412,6 +412,7 @@ def test_system_sql_failure_restores_previous_database_and_both_directories(app,
 @pytest.mark.skipif(os.environ.get('GC_RESTORE_POSTGRES_TESTS') != '1', reason='requires disposable PostgreSQL and CLI tools')
 @pytest.mark.parametrize('fault', [None, 'before_db_write', 'after_commit'])
 def test_real_postgres_system_restore(app, user, tmp_path, monkeypatch, fault):
+    from PIL import Image
     from app.routes import backup
     assert db.engine.dialect.name == 'postgresql'
     roots = [tmp_path / 'pg-attachments', tmp_path / 'pg-uploads']
@@ -419,8 +420,14 @@ def test_real_postgres_system_restore(app, user, tmp_path, monkeypatch, fault):
         root.mkdir(); (root / 'receipt.txt').write_bytes(b'backup media')
     monkeypatch.setattr(backup, 'get_attachment_folder', lambda: str(roots[0]))
     monkeypatch.setattr(backup, 'get_uploads_folder', lambda: str(roots[1]))
-    car = Vehicle(user_id=user.id, name='backup database')
+    photos = roots[1] / 'vehicles'
+    photos.mkdir()
+    Image.new('RGB', (800, 400), 'green').save(photos / 'car.jpg')
+    original = (photos / 'car.jpg').read_bytes()
+    car = Vehicle(user_id=user.id, name='backup database', photo='/uploads/vehicles/car.jpg')
     db.session.add(car); db.session.commit(); car_id = car.id
+    assert app.test_cli_runner().invoke(args=['backfill-vehicle-thumbnails']).exit_code == 0
+    assert set(car.to_dict()['photo_thumbnails']) == {'128', '640'}
     archive, _, _, _ = backup.create_system_backup_archive(user)
     car.name = 'prior database'; db.session.commit()
     for root in roots:
@@ -437,7 +444,13 @@ def test_real_postgres_system_restore(app, user, tmp_path, monkeypatch, fault):
         assert backup.restore_system_backup_archive(archive)['recovery']['state'] == 'completed'
     db.session.remove()
     restored = fault != 'before_db_write'
-    assert db.session.get(Vehicle, car_id).name == ('backup database' if restored else 'prior database')
+    car = db.session.get(Vehicle, car_id)
+    assert car.name == ('backup database' if restored else 'prior database')
+    assert (photos / 'car.jpg').read_bytes() == original
+    # A rolled-back directory swap retains previews. A restored archive only carries originals.
+    assert set(car.to_dict()['photo_thumbnails']) == (set() if restored else {'128', '640'})
+    assert app.test_cli_runner().invoke(args=['backfill-vehicle-thumbnails']).exit_code == 0
+    assert set(car.to_dict()['photo_thumbnails']) == {'128', '640'}
     assert all((root / 'receipt.txt').read_bytes() == (b'backup media' if restored else b'prior media') for root in roots)
     with db.engine.connect() as connection:
         assert not connection.execute(tx.text("SELECT datname FROM pg_database WHERE datname LIKE 'gc_restore_%'")).all()

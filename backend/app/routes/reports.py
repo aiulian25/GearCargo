@@ -54,11 +54,23 @@ def _resolve_report_vehicles(user, vehicle_ids):
             .order_by(Vehicle.created_at).all())
 
 
-def _report_summary(user, vehicles, period, year, month):
+def _report_dates(data, period):
+    """Apply the same period fields to the preview, private PDF and share."""
+    year = parse_optional_int(data.get('year'), 'Year must be a number', limits=(1, 9999))
+    month = parse_optional_int(data.get('month'), 'Month must be a number')
+    if period == 'custom':
+        if year is None or month is None:
+            raise InvalidFieldError('validation.required', 'Year and month required for custom period')
+        if not 1 <= month <= 12:
+            raise InvalidFieldError('validation.invalidNumber', 'Month must be between 1 and 12', 'month')
+    return year, month
+
+
+def _report_summary(user, vehicles, period, year, month, *, private=False):
     """Aggregate expense totals/counts for a set of vehicles + period.
 
     Shared by the authenticated preview and the public shared-report view so the
-    numbers are always identical. Returns only aggregate, non-sensitive data.
+    financial totals are always identical. Only the owner gets energy and fees.
     """
     from app.services.expense_ledger import summarize_expenses
     from app.services.currency import get_rates_cached
@@ -67,17 +79,22 @@ def _report_summary(user, vehicles, period, year, month):
     currency = (getattr(user, 'currency', None) or 'GBP').upper()
     rates = get_rates_cached(current_app._get_current_object())
 
-    ledger = summarize_expenses([v.id for v in vehicles], currency, rates, start_date, end_date)
-
-    return {
+    ids = [v.id for v in vehicles]
+    ledger = summarize_expenses(ids, currency, rates, start_date, end_date)
+    summary = {
         **{k: ledger[k] for k in ('basis', 'basis_label', 'as_of', 'start_date', 'end_date',
             'entry_counts', 'totals', 'currency', 'display_currency', 'converted', 'fx_applied',
-            'unconverted', 'recorded_total', 'insurance_estimate')},
+            'rate_status', 'rates_as_of', 'unconverted', 'recorded_total', 'insurance_estimate')},
+        **{k: ledger[k] for k in ('unpriced_count', 'unpriced_fuel_count', 'cost_complete', 'charging_converted') if k in ledger},
         'period_label': period_label,
         'vehicle_count': len(vehicles),
         'vehicles': [{'name': v.name or f'{v.make} {v.model}'.strip(),
                       'make': v.make, 'model': v.model} for v in vehicles],
     }
+    if private and ledger['entry_counts']['charging']:
+        from app.services.charging_summary import charging_summary
+        summary['charging_summary'] = charging_summary(ids, start_date, end_date)
+    return summary
 
 
 @reports_bp.route('/generate', methods=['POST'])
@@ -100,8 +117,6 @@ def generate_report(current_user):
         # Get vehicle selection
         vehicle_ids = data.get('vehicle_ids', 'all')
         period = data.get('period', 'current_month')
-        year = data.get('year')
-        month = data.get('month')
         
         # R4-31: one resolver for every report path. The inline copy this
         # replaces passed raw ids straight into `.in_()` and duplicated the
@@ -112,32 +127,16 @@ def generate_report(current_user):
         if not vehicles:
             return jsonify({'error': 'No vehicles found'}), 404
         
-        # Validate period
-        valid_periods = ['current_month', 'last_month', '3_months', 'year', 'custom']
-        if period not in valid_periods:
+        if period not in VALID_PERIODS:
             period = 'current_month'
-        
-        # R4-31: coerce before comparing — `month < 1` raised TypeError on the
-        # string a form submits, and the range check never ran.
         try:
-            year = parse_optional_int(year, 'Year must be a number')
-            month = parse_optional_int(month, 'Month must be a number')
+            year, month = _report_dates(data, period)
         except InvalidFieldError as invalid:
             payload, status = invalid_field_response(invalid)
             return jsonify(payload), status
 
-        # Validate year and month for custom period
-        if period == 'custom':
-            if not year or not month:
-                return jsonify({'error': 'Year and month required for custom period'}), 400
-            if month < 1 or month > 12:
-                return jsonify({'error': 'Month must be between 1 and 12'}), 400
-        
         if period == 'year' and not year:
             year = datetime.now(timezone.utc).year
-        
-        # Get language from user preferences
-        language = getattr(current_user, 'language', 'en') or 'en'
         
         # Generate PDF
         current_app.logger.info(f"Generating PDF report for user {current_user.id}, vehicles: {[v.id for v in vehicles]}, period: {period}")
@@ -148,7 +147,6 @@ def generate_report(current_user):
             period=period,
             year=year,
             month=month,
-            language=language
         )
         
         # Generate filename
@@ -180,8 +178,6 @@ def preview_report_info(current_user):
 
         vehicle_ids = data.get('vehicle_ids', 'all')
         period = data.get('period', 'current_month')
-        year = data.get('year')
-        month = data.get('month')
 
         # L9: reuse the shared resolver + summary (same numbers as the public
         # shared-report view) instead of a divergent inline copy.
@@ -189,7 +185,12 @@ def preview_report_info(current_user):
         if not vehicles:
             return jsonify({'error': 'No vehicles found'}), 404
 
-        summary = _report_summary(current_user, vehicles, period, year, month)
+        try:
+            year, month = _report_dates(data, period)
+        except InvalidFieldError as invalid:
+            payload, status = invalid_field_response(invalid)
+            return jsonify(payload), status
+        summary = _report_summary(current_user, vehicles, period, year, month, private=True)
 
         # The authenticated preview additionally exposes each vehicle's id (the
         # public shared view deliberately omits it). _report_summary builds its
@@ -264,10 +265,11 @@ def create_report_share(current_user):
     if period not in VALID_PERIODS:
         return jsonify({'error': 'Invalid period'}), 400
 
-    year = data.get('year')
-    month = data.get('month')
-    if period == 'custom' and (not year or not month or month < 1 or month > 12):
-        return jsonify({'error': 'Year and valid month required for custom period'}), 400
+    try:
+        year, month = _report_dates(data, period)
+    except InvalidFieldError as invalid:
+        payload, status = invalid_field_response(invalid)
+        return jsonify(payload), status
 
     # Normalise + ownership-validate the vehicle selection up front.
     raw_ids = data.get('vehicle_ids', 'all')

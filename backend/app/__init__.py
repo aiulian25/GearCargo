@@ -465,6 +465,8 @@ def create_app(config_class=None, *, process_role=None):
     init_restore_coordination(app, presents_valid_access_token)
     from app.services.deletion import init_deletion_cleanup
     init_deletion_cleanup(app)
+    from app.services.vehicle_photos import backfill_vehicle_thumbnails
+    app.cli.add_command(backfill_vehicle_thumbnails)
 
     # ------------------------------------------------------------------
     # S11 / audit M-12: refuse a body larger than its route takes before anything reads it.
@@ -804,7 +806,8 @@ def create_app(config_class=None, *, process_role=None):
             return jsonify({'error': 'File not found'}), 404
 
         # send_from_directory uses safe_join (rejects traversal / absolute paths).
-        uploads_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'uploads')
+        from app.routes.backup import get_uploads_folder
+        uploads_path = get_uploads_folder()
         full_path = os.path.join(uploads_path, filename)
         if not os.path.isfile(full_path):
             return jsonify({'error': 'File not found'}), 404

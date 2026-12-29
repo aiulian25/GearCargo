@@ -323,7 +323,9 @@ def test_scheduled_backup_retry_keeps_one_archive_and_external_intent(app, user,
     from app.utils.timeutils import utc_naive_now
     now = utc_naive_now()
     schedule = BackupSchedule(user_id=user.id, enabled=True, frequency='weekly', day_of_week=now.weekday(),
-        hour=now.hour, notify_on_success=True)
+        hour=now.hour, notify_on_success=True, external_enabled=True)
+    # FIX-006: only a schedule with an enabled destination records an external delivery.
+    schedule.set_external_destinations([{'id': 'nas', 'name': 'NAS', 'enabled': True, 'external_url': 'https://nas.example.invalid/dav'}])
     db.session.add(schedule); db.session.commit()
     monkeypatch.setattr('app.routes.backup.send_to_all_external_destinations',
         lambda *args, **kwargs: pytest.fail('Scheduled generation contacted an external destination'))

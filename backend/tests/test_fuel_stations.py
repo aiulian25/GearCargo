@@ -115,3 +115,64 @@ def test_station_address_in_entry_json(app, client, user, auth_headers):
     entries = client.get(f'/api/fuel?vehicle_id={vid}',
                          headers=auth_headers(user.id)).get_json()['entries']
     assert entries[0]['station_address'] == '1 High Street'
+
+
+# FIX-023: a station's prices are only compared within one recorded currency.
+def _mk_priced_fill(user_id, vehicle_id, days_ago, station, price, currency):
+    _mk_fill(user_id, vehicle_id, days_ago, station, price)
+    db.session.flush()
+    latest = FuelEntry.query.order_by(FuelEntry.id.desc()).first()
+    latest.currency = currency
+
+
+def _stations(client, auth_headers, user, vehicle_id):
+    response = client.get(f'/api/fuel/stations?vehicle_id={vehicle_id}', headers=auth_headers(user.id))
+    assert response.status_code == 200
+    return response.get_json()['stations']
+
+
+def test_one_station_in_two_currencies_is_never_blended(app, client, user, auth_headers):
+    with app.app_context():
+        vehicle = _mk_vehicle(user.id)
+        _mk_priced_fill(user.id, vehicle.id, 20, 'Border Stop', 1.00, 'GBP')
+        _mk_priced_fill(user.id, vehicle.id, 5, 'Border Stop', 2.00, 'EUR')
+        db.session.commit()
+        vehicle_id = vehicle.id
+
+    groups = {item['currency']: item for item in _stations(client, auth_headers, user, vehicle_id)}
+    assert set(groups) == {'GBP', 'EUR'}
+    pounds, euros = groups['GBP'], groups['EUR']
+    assert (pounds['name'], pounds['fills'], pounds['avg_price'], pounds['last_price']) == ('Border Stop', 1, 1.0, 1.0)
+    assert (euros['fills'], euros['avg_price'], euros['last_price']) == (1, 2.0, 2.0)
+    # The benchmark is in pounds: only the pound group is compared with it.
+    assert pounds['delta_vs_national_pct'] == -33.3
+    assert 'delta_vs_national_pct' not in euros
+
+
+def test_a_fill_with_no_recorded_currency_is_listed_but_not_compared(app, client, user, auth_headers):
+    with app.app_context():
+        vehicle = _mk_vehicle(user.id)
+        _mk_priced_fill(user.id, vehicle.id, 9, 'Old Import', 1.20, None)
+        _mk_priced_fill(user.id, vehicle.id, 8, 'Old Import', 1.40, None)
+        _mk_priced_fill(user.id, vehicle.id, 3, 'Old Import', 1.60, 'GBP')
+        db.session.commit()
+        vehicle_id = vehicle.id
+
+    groups = {item['currency']: item for item in _stations(client, auth_headers, user, vehicle_id)}
+    assert set(groups) == {None, 'GBP'}
+    assert (groups[None]['fills'], groups[None]['avg_price'], groups[None]['last_price']) == (2, 1.3, 1.4)
+    assert 'delta_vs_national_pct' not in groups[None]
+    assert groups['GBP']['delta_vs_national_pct'] == 6.7
+
+
+def test_one_currency_keeps_its_figures_and_names_the_currency(app, client, user, auth_headers):
+    with app.app_context():
+        vehicle = _mk_vehicle(user.id)
+        _mk_priced_fill(user.id, vehicle.id, 30, 'Shell High St', 1.60, 'GBP')
+        _mk_priced_fill(user.id, vehicle.id, 10, 'Shell High St', 1.50, 'GBP')
+        db.session.commit()
+        vehicle_id = vehicle.id
+
+    assert _stations(client, auth_headers, user, vehicle_id) == [{
+        'name': 'Shell High St', 'currency': 'GBP', 'fills': 2, 'avg_price': 1.55, 'last_price': 1.5,
+        'last_date': (TODAY - timedelta(days=10)).isoformat(), 'delta_vs_national_pct': 3.3}]

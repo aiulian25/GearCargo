@@ -52,6 +52,20 @@ export function kmToMiles(km) {
   return value / KM_PER_MILE
 }
 
+const KM_PER_100_KM = 100
+
+// Distance one full tank covers, in the vehicle's own unit. Consumption is
+// stored as L/100 km whatever the vehicle's unit, so miles are converted here.
+export function tankRange(capacityLiters, lPer100Km, distanceUnit) {
+  const capacity = Number(capacityLiters)
+  const consumption = Number(lPer100Km)
+  if (!(capacity > 0) || !(consumption > 0)) {
+    return null
+  }
+  const kilometres = (capacity / consumption) * KM_PER_100_KM
+  return normalizeDistanceUnit(distanceUnit) === 'miles' ? kmToMiles(kilometres) : kilometres
+}
+
 export function milesToKm(miles) {
   const value = Number(miles)
   if (!Number.isFinite(value)) {

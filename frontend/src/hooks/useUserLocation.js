@@ -15,12 +15,6 @@ function readConsent() {
   return deferralActive ? LOCATION_CONSENT_DEFERRED : null
 }
 
-function savedLocation(user) {
-  const hasCoordinates = user.location_lat && user.location_lon
-  if (!hasCoordinates) return FALLBACK_LOCATION
-  return { lat: user.location_lat, lon: user.location_lon }
-}
-
 function cachedLocation(identity) {
   try {
     const cached = JSON.parse(localStorage.getItem(LOCATION_CACHE_STORAGE_KEY))
@@ -49,6 +43,8 @@ export function useUserLocation(user, enabled = true) {
   const [userLocation, setUserLocation] = useState(null)
   const [positionFailed, setPositionFailed] = useState(false)
   const autoDetect = user?.location_auto_detect !== false
+  const lat = user?.location_lat
+  const lon = user?.location_lon
   const deviceLocationAvailable = 'geolocation' in navigator && window.isSecureContext
   const wantsDevicePosition = autoDetect && deviceLocationAvailable
   // Also offered while the dialog is open, so focus can go back to the button that reopened it.
@@ -61,7 +57,14 @@ export function useUserLocation(user, enabled = true) {
       return
     }
     if (!autoDetect) {
-      setUserLocation(savedLocation(user))
+      setUserLocation(lat && lon ? { lat, lon } : FALLBACK_LOCATION)
+      return
+    }
+    // Recheck before every lookup. The choice may have changed in another
+    // tab, or a deferral expired, while the widget was hidden.
+    const currentConsent = readConsent()
+    if (consent !== currentConsent) {
+      setConsent(currentConsent)
       return
     }
     if (!deviceLocationAvailable || consent === LOCATION_CONSENT_DEFERRED) {
@@ -80,6 +83,7 @@ export function useUserLocation(user, enabled = true) {
     let cancelled = false
     navigator.geolocation.getCurrentPosition(
       async (position) => {
+        if (cancelled) return
         try { await requireCurrentIdentity(identity) } catch { return }
         if (cancelled || !sameIdentity(identity, getBoundIdentity())) return
         const location = { lat: position.coords.latitude, lon: position.coords.longitude }
@@ -96,7 +100,7 @@ export function useUserLocation(user, enabled = true) {
       GEOLOCATION_OPTIONS,
     )
     return () => { cancelled = true }
-  }, [autoDetect, consent, deviceLocationAvailable, enabled, user])
+  }, [autoDetect, consent, deviceLocationAvailable, enabled, lat, lon])
 
   // Each choice removes the other's key, so the latest one wins even when another tab made the earlier one.
   const allowLocation = useCallback(() => {

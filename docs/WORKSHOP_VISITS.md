@@ -12,6 +12,13 @@ and dismissals. Other obligation types remain in their existing screens. Custom
 checklist items can be checked during preparation; linked work is resolved only
 when explicitly selected at completion.
 
+You can also start from a saved vehicle task or an
+[inspection finding](VEHICLE_INSPECTIONS.md#workshop-follow-up). Choose
+**Plan workshop visit** to open a draft for that vehicle with the open
+task selected, even without a due date. You can remove the selection
+or change the visit title without editing the original task. Opening the
+draft saves nothing. No notes, reminders or estimated costs are copied.
+
 After arranging the visit externally, choose **Mark confirmed** and acknowledge
 that you have agreed the time with the workshop. Changing the time, time zone or
 workshop returns the visit to requested and requires confirmation again. Choose
@@ -39,6 +46,13 @@ Completed/cancelled visits are history, not editable bookings. Archived vehicles
 are read-only and their automated activity is paused. Cancellation leaves work
 and expenses unchanged. Permanent vehicle/account deletion includes all workshop
 records; deleting an expense removes its visit link, not the visit history.
+
+Expand **Related visits** on a task to check its outcome on each visit.
+Completed visits show the service and repair records linked to the visit
+as a whole, with links to their current receipts. Removing a receipt or
+expense updates the next read. The expense picker loads available records
+when you choose **Complete visit**. If the read fails, retry before making
+a selection. Expenses already used on another visit stay out of the picker.
 
 ## Time zones, calendar and offline use
 
@@ -79,3 +93,21 @@ The owner API is `/api/appointments`: list/create, `/<id>` get/update,
 `/dropoff`, `/complete` for explicit transitions. Writes use existing mutation
 receipts; edits/transitions use the appointment revision. Contacts remain
 owner-scoped and are omitted from external calendar payloads.
+
+## Task links and rollout
+
+Deploy the API before the web client and worker. A vehicle task detail or
+inspection response with `workshop_version: 1` enables these controls.
+Personal tasks have no workshop links. The planner rechecks the selected
+task and sends its `todo_revision` with the new link. The server checks
+ownership, vehicle, open state and revision when saving, including on
+offline replay. Existing clients can still send the original task format.
+F04-D reuses the appointment tables and the fields available in backup format 4.12 and later.
+No migration is needed. Roll back the client first if necessary.
+
+`GET /api/appointments/by-task?vehicle_id=…&todo_id=…` returns up to ten
+visits in descending ID order for the owner's vehicle and task, including
+cancelled visits. Pass `next_before` as `before` until it is null.
+`task_done` records the outcome on that visit. Completed visits include
+linked expense details and receipt IDs and filenames. File contents load
+through the existing document viewer. Archived vehicles allow reads only.

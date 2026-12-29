@@ -115,3 +115,69 @@ def test_a_gone_subscription_does_not_stop_the_push_to_another_device(client, us
     assert (answer.get_json()['sent'], answer.get_json()['failed']) == (1, 1)
     remaining = [(kept.error_count, kept.last_used_at is not None) for kept in PushSubscription.query.all()]
     assert remaining == [(0, True)]
+
+
+# FIX-012: the test button's answer says whether any push service accepted the notification.
+ACCEPTED, PARTIAL, NOT_ACCEPTED = 'accepted', 'partial', 'none'
+
+
+def press_test(client, auth_headers, user):
+    answer = client.post(TEST_PUSH_URL, headers=auth_headers(user.id))
+    return answer.status_code, answer.get_json()
+
+
+def test_a_test_no_push_service_accepted_is_not_reported_as_sent(client, user, auth_headers, push_service):
+    stored_subscription(user, PUBLIC_ENDPOINT)
+    push_service.answers.append((HTTPStatus.INTERNAL_SERVER_ERROR, None))
+
+    status, answer = press_test(client, auth_headers, user)
+
+    assert status == HTTPStatus.OK
+    assert (answer['outcome'], answer['sent'], answer['failed']) == (NOT_ACCEPTED, 0, 1)
+    assert 'sent' not in answer['message'].lower()
+
+
+def test_a_test_every_push_service_accepted_is_reported_as_accepted(client, user, auth_headers, push_service):
+    stored_subscription(user, PUBLIC_ENDPOINT)
+    stored_subscription(user, SECOND_ENDPOINT)
+
+    status, answer = press_test(client, auth_headers, user)
+
+    assert status == HTTPStatus.OK
+    assert (answer['outcome'], answer['sent'], answer['failed']) == (ACCEPTED, 2, 0)
+
+
+def test_a_test_only_some_devices_got_is_reported_as_partial_and_the_gone_device_is_removed(client, user, auth_headers,
+                                                                                         push_service):
+    gone = stored_subscription(user, PUBLIC_ENDPOINT).id
+    kept = stored_subscription(user, SECOND_ENDPOINT).id
+    push_service.answers.append((HTTPStatus.GONE, None))
+
+    status, answer = press_test(client, auth_headers, user)
+
+    assert status == HTTPStatus.OK
+    assert (answer['outcome'], answer['sent'], answer['failed']) == (PARTIAL, 1, 1)
+    assert not is_stored(gone) and is_stored(kept)
+
+
+def test_the_only_device_being_gone_is_none_accepted_and_the_next_test_is_refused(client, user, auth_headers, push_service):
+    gone = stored_subscription(user, PUBLIC_ENDPOINT).id
+    push_service.answers.append((HTTPStatus.GONE, None))
+
+    status, answer = press_test(client, auth_headers, user)
+
+    assert (status, answer['outcome'], answer['sent'], answer['failed']) == (HTTPStatus.OK, NOT_ACCEPTED, 0, 1)
+    assert not is_stored(gone)
+    status, answer = press_test(client, auth_headers, user)
+    assert status == HTTPStatus.UNPROCESSABLE_ENTITY and 'outcome' not in answer
+
+
+def test_a_test_without_a_subscription_or_without_push_keys_is_still_refused(app, client, user, auth_headers, push_service):
+    status, answer = press_test(client, auth_headers, user)
+    assert status == HTTPStatus.UNPROCESSABLE_ENTITY and 'error' in answer
+
+    stored_subscription(user, PUBLIC_ENDPOINT)
+    app.config['VAPID_PRIVATE_KEY'] = None
+    status, answer = press_test(client, auth_headers, user)
+    assert status == HTTPStatus.SERVICE_UNAVAILABLE and 'error' in answer
+    assert push_service.requests == []

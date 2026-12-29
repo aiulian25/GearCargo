@@ -3,6 +3,7 @@ import ReceiptDraftReview from './ReceiptDraftReview'
 import { useBackgroundSync } from '../../hooks/useBackgroundSync'
 import { useTranslation } from '../../contexts/LanguageContext'
 import OfflineQueueReview from './OfflineQueueReview'
+import { getBoundIdentity } from '../../utils/offlineIdentity'
 
 export function SyncIndicator({ variant = 'badge' }) {
   const { t, language } = useTranslation()
@@ -41,7 +42,7 @@ export function SyncIndicator({ variant = 'badge' }) {
   // ── Badge variant — compact header indicator ──────────────────────────────
   if (variant === 'badge') {
     return (
-      <div className="flex items-center gap-2 flex-wrap">
+      <div className="flex items-center justify-end gap-1 sm:gap-2 flex-wrap">
         {/* Online/Offline indicator */}
         <div
           className={`flex items-center gap-1.5 px-2 py-1 rounded-full text-xs font-medium ${
@@ -57,10 +58,15 @@ export function SyncIndicator({ variant = 'badge' }) {
               isOnline ? 'bg-green-500' : 'bg-red-500'
             } ${isOnline ? 'animate-pulse' : ''}`}
           />
-          {isOnline ? t('pwa.sync.online') : t('pwa.sync.offline')}
+          <span className={hasPendingSync || pausedCount || legacyCount ? 'max-sm:sr-only' : ''}>
+            {isOnline ? t('pwa.sync.online') : t('pwa.sync.offline')}
+          </span>
         </div>
 
-        {(pausedCount > 0 || legacyCount > 0 || receiptCount > 0) && <a href="/settings#offline-changes" className="text-xs text-amber-700 dark:text-amber-400 underline">{t('pwa.sync.pausedBadge')}</a>}
+        {(pausedCount > 0 || legacyCount > 0) && <a href="/settings#offline-changes" className="text-xs text-amber-700 dark:text-amber-400 underline">
+          <span className="max-sm:sr-only">{t('pwa.sync.pausedBadge')}</span>
+          <span className="sm:hidden" aria-hidden="true">! {pausedCount + legacyCount}</span>
+        </a>}
         {/* Pending sync indicator */}
         {hasPendingSync && (
           <button
@@ -80,7 +86,7 @@ export function SyncIndicator({ variant = 'badge' }) {
                   <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
                   <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
                 </svg>
-                {t('pwa.sync.syncing')}
+                <span className="max-sm:sr-only">{t('pwa.sync.syncing')}</span>
               </>
             ) : (
               <>
@@ -99,7 +105,8 @@ export function SyncIndicator({ variant = 'badge' }) {
   // ── Card variant — detailed status panel ──────────────────────────────────
   if (variant === 'card') {
     return (
-      <div id="offline-changes" className="bg-white dark:bg-gray-800 rounded-lg shadow-sm p-4">
+      <div id="offline-changes" tabIndex={-1} role="region" aria-label={t('pwa.sync.syncStatus')}
+        className="scroll-mt-32 focus-visible:outline-2 focus-visible:outline-offset-2 bg-white dark:bg-gray-800 rounded-lg shadow-sm p-4">
         <div className="flex items-center justify-between mb-3 gap-2">
           <h3 className="text-sm font-medium text-gray-900 dark:text-white">
             {t('pwa.sync.syncStatus')}
@@ -149,9 +156,11 @@ export function SyncIndicator({ variant = 'badge' }) {
           </div>
         )}
 
-        <OfflineQueueReview pendingSyncCount={pendingSyncCount} pausedCount={pausedCount} legacyCount={legacyCount} reviewPaused={reviewPaused} />
-
-        <ReceiptDraftReview version={receiptVersion} count={receiptCount} reviewReceipts={reviewReceipts} triggerSync={triggerSync} />
+        {/* Clear expanded drafts and pending confirmations on account changes. */}
+        <React.Fragment key={getBoundIdentity()?.generation || 'none'}>
+          <OfflineQueueReview pendingSyncCount={pendingSyncCount} pausedCount={pausedCount} legacyCount={legacyCount} reviewPaused={reviewPaused} />
+          <ReceiptDraftReview version={receiptVersion} count={receiptCount} online={isOnline} reviewReceipts={reviewReceipts} triggerSync={triggerSync} />
+        </React.Fragment>
 
         {/* Last sync time */}
         <div className="mb-3 flex items-center justify-between text-sm gap-2">

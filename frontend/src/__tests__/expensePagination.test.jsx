@@ -1,14 +1,18 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import VehicleExpenses from '../pages/vehicles/VehicleExpenses'
+import VehicleTimeline from '../pages/vehicles/VehicleTimeline'
 import { translations } from '../i18n/translations'
 import api, { vehicleApi, fuelApi } from '../services/api'
+import { chargingApi } from '../services/chargingApi'
+import { supportsChargingQueue } from '../utils/chargingQueue'
+import { ConfirmProvider } from '../components/ui/ConfirmDialog'
 import useExpenseNavigation from '../hooks/useExpenseNavigation'
 
 vi.mock('../services/api', () => {
   const list = () => ({ delete: vi.fn().mockResolvedValue({ data: {} }), getAll: vi.fn().mockResolvedValue({ data: { entries: [], policies: [], reminders: [], todos: [] } }), getByVehicle: vi.fn().mockResolvedValue({ data: { entries: [], policies: [], reminders: [], todos: [] } }) })
-  return { default: { get: vi.fn() }, vehicleApi: { getById: vi.fn(), getExpenseSummary: vi.fn(), getExpenseRecords: vi.fn() },
+  return { default: { get: vi.fn() }, vehicleApi: { getHeader: vi.fn(), getTimeline: vi.fn(), getExpenseSummary: vi.fn(), getExpenseRecords: vi.fn() },
     fuelApi: list(), serviceApi: list(), repairApi: list(), taxApi: list(), reminderApi: list(), insuranceApi: list(), consumableApi: list(),
     parkingApi: { ...list(), getFines: vi.fn().mockResolvedValue({ data: { fines: [] } }) } }
 })
@@ -21,6 +25,8 @@ vi.mock('../contexts/LanguageContext', async () => {
 vi.mock('../contexts/AuthContext', () => ({ useAuth: () => ({ user: { currency: 'GBP', volume_unit: 'liters' } }) }))
 vi.mock('../components/ui/AttachmentViewer', () => ({ default: () => null }))
 vi.mock('../components/vehicles/CurrencyReviewPrompt', () => ({ default: () => null }))
+vi.mock('../services/chargingApi', () => ({ chargingApi: { delete: vi.fn(), getDefaults: vi.fn() } }))
+vi.mock('../utils/chargingQueue', () => ({ supportsChargingQueue: vi.fn() }))
 const year = new Date().getFullYear()
 const summary = { display_currency: 'GBP', as_of: `${year}-12-31`, converted: true,
   totals: { fuel: 450, service: 0, repair: 0, tax: 0, parking: 0, consumable: 0, insurance: 0, grand_total: 450 },
@@ -39,15 +45,17 @@ function Edit() {
 }
 function renderPage(url = `/vehicles/1/expenses?year=${year}&tab=fuel`) {
   return render(<MemoryRouter initialEntries={[url]}><Location /><Routes>
-    <Route path="/vehicles/:id/expenses" element={<VehicleExpenses />} />
+    <Route path="/vehicles/:id/expenses" element={<ConfirmProvider><VehicleExpenses /></ConfirmProvider>} />
     <Route path="/vehicles/:id/fuel/add" element={<Edit />} />
+    <Route path="/vehicles/:id/timeline" element={<VehicleTimeline />} />
+    <Route path="/vehicles/:id/charging/:entryId/edit" element={<Edit />} />
     <Route path="/vehicles/:id" element={<p>Vehicle home</p>} />
   </Routes></MemoryRouter>)
 }
 afterEach(cleanup)
 beforeEach(() => {
   vi.clearAllMocks()
-  vehicleApi.getById.mockResolvedValue({ data: { id: 1, name: 'Long history', distance_unit: 'km' } })
+  vehicleApi.getHeader.mockResolvedValue({ data: { id: 1, name: 'Long history', distance_unit: 'km' } })
   vehicleApi.getExpenseSummary.mockResolvedValue({ data: summary })
   vehicleApi.getExpenseRecords.mockImplementation((_id, filters) => Promise.resolve({ data: pageData(filters.page || 1) }))
   api.get.mockImplementation(url => Promise.resolve({ data: url.includes('expenses-summary') ? summary : { entries: [], todos: [], fines: [] } }))
@@ -64,9 +72,22 @@ it('lets the owner reach records beyond the first page without refetching whole-
   expect(vehicleApi.getExpenseSummary).toHaveBeenCalledTimes(1)
   expect(screen.getByTestId('location').textContent).toContain('page=2')
   expect(screen.getByText(`${translations.en.expensePages.periodTotal}: £450.00`)).toBeTruthy()
-  expect(vehicleApi.getById).toHaveBeenCalledTimes(1)
+  expect(vehicleApi.getHeader).toHaveBeenCalledTimes(1)
   expect(vehicleApi.getExpenseRecords).toHaveBeenCalledTimes(2)
   expect(fuelApi.getByVehicle).not.toHaveBeenCalled()
+})
+
+it('shows one rate label for matching totals and updates it when a page has missing conversions', async () => {
+  vehicleApi.getExpenseSummary.mockResolvedValue({ data: { ...summary, rate_status: 'fallback' } })
+  vehicleApi.getExpenseRecords.mockResolvedValueOnce({ data: { ...pageData(1), rate_status: 'fallback' } })
+    .mockResolvedValueOnce({ data: { ...pageData(2), rate_status: 'missing', converted: false } })
+  renderPage()
+  await screen.findByText('Station 20')
+  expect(screen.getAllByText(translations.en.financial.fallbackRates)).toHaveLength(1)
+  fireEvent.click(screen.getByRole('button', { name: 'Next page' }))
+  await screen.findByText('Station 21')
+  expect(screen.getByText(translations.en.financial.fallbackRates)).toBeTruthy()
+  expect(screen.getByText(translations.en.financial.partial)).toBeTruthy()
 })
 
 it('keeps month, year and tab in navigation and restores the exact page after editing', async () => {
@@ -127,7 +148,6 @@ it('recovers an out-of-range page without walking every prior page', async () =>
 })
 
 it('reloads totals and recovers to the last remaining page after deleting its final row', async () => {
-  vi.spyOn(window, 'confirm').mockReturnValue(true)
   vehicleApi.getExpenseRecords.mockImplementation((_id, filters) => Promise.resolve({ data: filters.page === 3
     ? { ...pageData(3), records: pageData(3).records.slice(0, 1), total: 41 } : pageData(filters.page) }))
   renderPage(`/vehicles/1/expenses?year=${year}&page=3`)
@@ -136,10 +156,10 @@ it('reloads totals and recovers to the last remaining page after deleting its fi
     ...pageData(filters.page), records: filters.page > 2 ? [] : pageData(filters.page).records, total: 40, pages: 2,
   } }))
   fireEvent.click(screen.getAllByTitle('Delete')[0])
+  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Delete' }))
   expect(await screen.findByText('Station 21')).toBeTruthy()
   expect(screen.getByTestId('location').textContent).toContain('page=2')
   expect(vehicleApi.getExpenseSummary).toHaveBeenCalledTimes(2)
-  window.confirm.mockRestore()
 })
 
 it('fetches outstanding fines only on the parking tab and reports failures separately', async () => {
@@ -173,4 +193,199 @@ it('rejects edit-return state pointing at another vehicle', async () => {
 
 it('provides the new pagination and error messages in every supported language', () => {
   for (const lang of ['ro', 'es']) expect(Object.keys(translations[lang].expensePages).sort()).toEqual(Object.keys(translations.en.expensePages).sort())
+})
+
+it('shows task estimates and due reminders independently from actual expenses', async () => {
+  vehicleApi.getExpenseRecords.mockResolvedValue({ data: { ...pageData(1), category: 'todo', total: 1, pages: 1,
+    page_total: null, records: [{ id: 7, title: 'Check brakes', estimate_amount: '123.45', estimate_currency: 'EUR',
+      priority: 'high', due_date: '2027-02-01', completed: false, reminder_enabled: true }] } })
+  renderPage(`/vehicles/1/expenses?year=${year}&tab=todo`)
+  const row = (await screen.findByText('Check brakes')).closest('tr')
+  expect(row.querySelector('[data-task-estimate]').textContent).toContain('123.45 EUR')
+  expect(row.querySelector('[data-task-reminder]').textContent).toBe(translations.en.taskOptions.reminderPending)
+  expect(screen.getAllByText('£450.00').length).toBeGreaterThan(0)
+  expect(screen.queryByText('£573.45')).toBeNull()
+})
+
+it('keeps paid, free, and unpriced charging distinct and returns from edit to a filtered page', async () => {
+  const entry = { revision: 15, date: year + '-01-02', cost_basis: 'billed', currency: 'GBP', energy_kwh: '20.125',
+    location_type: 'public', energy_basis: 'metered', site_name: 'Test charger' }
+  const records = [
+    { ...entry, id: 1, cost: '6.20', currency: 'EUR', period_amount: 4.96 },
+    { ...entry, id: 2, cost: '0.00', period_amount: 0 },
+    { ...entry, id: 3, cost: null, cost_basis: 'unknown', period_amount: null },
+  ]
+  vehicleApi.getExpenseSummary.mockResolvedValue({ data: { ...summary, entry_counts: { charging: 4 },
+    totals: { charging: 24.96 }, unpriced_count: 1,
+    monthly: [{ month: year + '-01', total: 14.96, breakdown: { charging: 14.96 }, unpriced_count: 1 }] } })
+  vehicleApi.getExpenseRecords.mockResolvedValue({ data: { ...pageData(1), category: 'charging',
+    records, total: 4, page_total: 4.96, unpriced_count: 1 } })
+  renderPage('/vehicles/1/expenses?tab=charging&month=1')
+  const list = await screen.findByRole('list', { name: 'Charging' })
+  expect(list.textContent).toContain('20.125 kWh Metered · Billed')
+  for (const text of ['€6.20', '£4.96', '£0.00', 'Cost unknown']) expect(list.textContent).toContain(text)
+  const edit = within(list).getAllByRole('link', { name: 'Edit' })
+  expect(edit).toHaveLength(records.length)
+  expect(edit[0].getAttribute('href')).toBe('/vehicles/1/charging/1/edit')
+  expect(screen.getByText(translations.en.financial.unpricedCharges)).toBeTruthy()
+  expect(screen.queryByText(translations.en.financial.partial)).toBeNull()
+  expect(screen.getByText(/Selected category, all pages: £14.96/)).toBeTruthy()
+  expect(vehicleApi.getExpenseRecords).toHaveBeenCalledWith('1', expect.objectContaining({ category: 'charging', month: 1 }))
+  fireEvent.click(edit[0])
+  fireEvent.click(await screen.findByRole('button', { name: 'Save edit' }))
+  await screen.findByRole('list', { name: 'Charging' })
+  expect(screen.getByTestId('location').textContent).toBe('/vehicles/1/expenses?tab=charging&month=1')
+  expect(chargingApi.getDefaults).not.toHaveBeenCalled()
+})
+
+const charge = {
+  id: 44, revision: 4321, date: year + '-01-02', cost_basis: 'billed', currency: 'GBP',
+  cost: '4.75', energy_kwh: '12.5', energy_basis: 'metered', location_type: 'unknown',
+  attachments: [{ id: 22, filename: 'invoice.jpg' }],
+}
+const chargePage = records => ({ data: { ...pageData(1), category: 'charging', records, total: records.length, pages: 1 } })
+
+it.each(['electric', 'hybrid', 'plugin_hybrid'])('offers a first charge for a %s vehicle without prefetching a tariff', async fuel_type => {
+  vehicleApi.getHeader.mockResolvedValue({ data: { id: 1, fuel_type } })
+  vehicleApi.getExpenseRecords.mockResolvedValue(chargePage([]))
+  renderPage()
+  fireEvent.click(await screen.findByRole('button', { name: 'Charging' }))
+  const add = await screen.findByRole('link', { name: translations.en.chargingForm.add })
+  expect(add.getAttribute('href')).toBe('/vehicles/1/fuel/add?energy=charging')
+  expect(chargingApi.getDefaults).not.toHaveBeenCalled()
+  fireEvent.click(add)
+  fireEvent.click(await screen.findByRole('button', { name: 'Save edit' }))
+  expect(screen.getByTestId('location').textContent).toContain('tab=charging')
+})
+
+it.each([false, true])('keeps charging documents unless requested and retries the same deletion (remove %s)', async remove => {
+  vehicleApi.getExpenseRecords.mockResolvedValue(chargePage([charge]))
+  chargingApi.delete.mockRejectedValueOnce(new Error('response lost')).mockResolvedValueOnce({ data: {} })
+  renderPage('/vehicles/1/expenses?tab=charging')
+  const list = await screen.findByRole('list', { name: 'Charging' })
+  expect(list.textContent).toContain(translations.en.financial.unknown)
+  expect(within(list).getByTitle('1 Attachment')).toBeTruthy()
+  const open = async () => {
+    fireEvent.click(within(list).getByRole('button', { name: 'Delete' }))
+    const dialog = within(await screen.findByRole('dialog'))
+    const choice = dialog.getByRole('checkbox', { name: translations.en.expenseDocuments.deleteOne })
+    expect(choice.checked).toBe(false)
+    if (remove) fireEvent.click(choice)
+    return dialog
+  }
+  const cancel = (await open()).getByRole('button', { name: 'Cancel' })
+  expect(document.activeElement).toBe(cancel)
+  fireEvent.click(cancel)
+  expect(chargingApi.delete).not.toHaveBeenCalled()
+  fireEvent.click((await open()).getByRole('button', { name: 'Delete' }))
+  expect((await within(list).findByRole('alert')).textContent).toContain(translations.en.common.deleteFailed)
+  expect(vehicleApi.getExpenseSummary).toHaveBeenCalledTimes(1)
+  vehicleApi.getExpenseRecords.mockResolvedValue(chargePage([]))
+  fireEvent.click((await open()).getByRole('button', { name: 'Delete' }))
+  await screen.findByText(translations.en.expenses.noEntries)
+  const [first, retry] = chargingApi.delete.mock.calls
+  expect(first).toEqual(['1', charge.id, { headers: {
+    'If-Match': '"4321"', 'Idempotency-Key': expect.any(String), 'X-GearCargo-Mutation-Version': '1',
+  }, ...(remove ? { params: { documents: 'delete' } } : {}) }])
+  expect(retry).toEqual(first)
+  expect(vehicleApi.getExpenseSummary).toHaveBeenCalledTimes(2)
+})
+
+it('requires a fresh record after a revision conflict on charging deletion', async () => {
+  vehicleApi.getExpenseRecords.mockResolvedValue(chargePage([charge]))
+  chargingApi.delete.mockRejectedValueOnce({ response: { status: 409 } })
+  renderPage('/vehicles/1/expenses?tab=charging')
+  const list = await screen.findByRole('list', { name: 'Charging' })
+  fireEvent.click(within(list).getByRole('button', { name: 'Delete' }))
+  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Delete' }))
+  expect((await within(list).findByRole('alert')).textContent).toContain(translations.en.chargingForm.conflict)
+  expect(within(list).queryByRole('button', { name: 'Delete' })).toBeNull()
+  vehicleApi.getExpenseRecords.mockResolvedValue(chargePage([{ ...charge, revision: 4322, cost: '8.25' }]))
+  fireEvent.click(within(list).getByRole('button', { name: 'Retry' }))
+  expect(await screen.findByText('£8.25')).toBeTruthy()
+  expect(chargingApi.delete).toHaveBeenCalledTimes(1)
+})
+
+it('keeps offline charging deletion disabled on older workers', async () => {
+  vehicleApi.getExpenseRecords.mockResolvedValue(chargePage([charge]))
+  renderPage('/vehicles/1/expenses?tab=charging')
+  const list = await screen.findByRole('list', { name: 'Charging' })
+  const online = vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(false)
+  try {
+    fireEvent.click(within(list).getByRole('button', { name: 'Delete' }))
+    expect((await within(list).findByRole('alert')).textContent).toContain(translations.en.chargingForm.online)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(chargingApi.delete).not.toHaveBeenCalled()
+  } finally {
+    online.mockRestore()
+  }
+})
+
+it.each([true, false])('only queues a charging delete offline if files are retained (delete files %s)', async deleteFiles => {
+  vehicleApi.getExpenseRecords.mockResolvedValue(chargePage([charge]))
+  renderPage('/vehicles/1/expenses?tab=charging')
+  const list = await screen.findByRole('list', { name: 'Charging' })
+  const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+  supportsChargingQueue.mockResolvedValueOnce(true)
+  try {
+    fireEvent.click(within(list).getByRole('button', { name: 'Delete' }))
+    const dialog = within(await screen.findByRole('dialog'))
+    if (deleteFiles) fireEvent.click(dialog.getByRole('checkbox'))
+    else chargingApi.delete.mockRejectedValueOnce({ code: 'OFFLINE_QUEUED', response: { data: { code: 'OFFLINE_QUEUED' } } })
+    fireEvent.click(dialog.getByRole('button', { name: 'Delete' }))
+    if (deleteFiles) {
+      expect((await within(list).findByRole('alert')).textContent).toContain(translations.en.chargingForm.deleteFilesOnline)
+      expect(chargingApi.delete).not.toHaveBeenCalled()
+    } else {
+      await within(list).findByText(translations.en.pwa.sync.savedOffline)
+      expect(chargingApi.delete).toHaveBeenCalledOnce()
+      expect(within(list).queryByRole('button', { name: 'Delete' })).toBeNull()
+    }
+  } finally {
+    online.mockRestore()
+  }
+})
+
+it.each([['charging', '&focus=44'], ['all', '']])('returns to the %s timeline after saving and focuses only unambiguous IDs', async (filter, focus) => {
+  vehicleApi.getTimeline.mockResolvedValueOnce({ data: { entries: [{ ...charge, type: 'charging' }], total: 1 } })
+    .mockResolvedValueOnce({ data: { entries: [], total: 0 } })
+  renderPage('/vehicles/1/timeline?type=' + filter)
+  fireEvent.click(await screen.findByRole('link', { name: 'Edit' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Save edit' }))
+  expect(screen.getByTestId('location').textContent).toBe('/vehicles/1/timeline?type=' + filter + focus)
+  await screen.findByText(translations.en.timeline.noEntries)
+  // FIX-021: a link that names a record asks the server for that record too.
+  if (focus) expect(vehicleApi.getTimeline).toHaveBeenLastCalledWith('1', 1, filter, undefined, '44')
+  else expect(vehicleApi.getTimeline).toHaveBeenLastCalledWith('1', 1, filter)
+})
+
+it.each([{ archived: true }, { charging_writes_enabled: false }])('keeps charging history and documents read-only for %o', async restrictions => {
+  vehicleApi.getHeader.mockResolvedValue({ data: { id: 1, ...restrictions } })
+  vehicleApi.getExpenseRecords.mockResolvedValue(chargePage([charge]))
+  renderPage('/vehicles/1/expenses?tab=charging')
+  const list = await screen.findByRole('list', { name: 'Charging' })
+  expect(within(list).getByTitle('1 Attachment')).toBeTruthy()
+  expect(screen.queryByRole('link', { name: translations.en.chargingForm.add })).toBeNull()
+  expect(within(list).queryByRole('link', { name: 'Edit' })).toBeNull()
+  expect(within(list).queryByRole('button', { name: 'Delete' })).toBeNull()
+  cleanup()
+  vehicleApi.getTimeline.mockResolvedValue({ data: { entries: [{ ...charge, type: 'charging' }], total: 1 } })
+  renderPage('/vehicles/1/timeline?type=charging')
+  await screen.findByText(translations.en.financial.unknown)
+  expect(screen.queryByRole('link', { name: translations.en.chargingForm.add })).toBeNull()
+  expect(screen.queryByRole('link', { name: 'Edit' })).toBeNull()
+})
+
+it('masks unverified quantities and links an old electric fill to review, including cached rows', async () => {
+  const old = { id: 15, vehicle_id: 1, revision: 1, date: year + '-01-18', station: 'Unverified',
+    fuel_type: ' Electric ', liters: 90.92, price_per_liter: 0.062, amount: 4.99, total_price: 5, currency: 'GBP' }
+  vehicleApi.getExpenseRecords.mockResolvedValue({ data: { ...pageData(1), records: [old], pages: 1, total: 1 } })
+  renderPage()
+  const record = (await screen.findByText(old.station)).closest('tr')
+  expect(record.querySelector('a').getAttribute('href')).toBe('/vehicles/1/fuel/review?entry=15')
+  expect(record.querySelector('button[title="Edit"]')).toBeNull()
+  expect(record.textContent).toContain('£5.00')
+  expect(record.textContent).not.toContain('90.92')
+  expect(record.textContent).not.toContain('£0.06')
+  expect(screen.getByRole('link', { name: translations.en.electricReview.title }).getAttribute('href')).toBe('/vehicles/1/fuel/review')
 })

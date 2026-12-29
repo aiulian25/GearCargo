@@ -1,5 +1,6 @@
 import { replayQueuedRequest } from './swSync'
-import { validMutation, protocolHeaders } from './utils/mutationProtocol'
+import { validMutation, protocolHeaders, chargingTarget, matchesChargingEntry } from './utils/mutationProtocol'
+import { receiptTarget } from './utils/receiptProtocol'
 import { isOfflineWrite, sameIdentity, validIdentity, identityHeaders, OWNER_HEADER, GENERATION_HEADER } from './utils/offlinePolicy'
 import { SESSION_ENDED_CODES } from './config/session'
 import { FORBIDDEN, UNAUTHORIZED } from './config/httpStatus'
@@ -24,7 +25,7 @@ export async function fetchOfflineIdentity(fetchFn) {
 }
 
 const RETENTION = 86400000
-export function createAccountQueue({ queue, store, origin, getIdentity, fetchFn, notifyClients, now = Date.now }) {
+export function createAccountQueue({ queue, store, origin, getIdentity, fetchFn, notifyClients, notifyReceipt, now = Date.now }) {
   let tail = Promise.resolve()
   const serial = fn => {
     const work = tail.then(() => store.withLock ? store.withLock(fn) : fn())
@@ -36,12 +37,23 @@ export function createAccountQueue({ queue, store, origin, getIdentity, fetchFn,
   const matches = (entry, state) => supported(entry) && entry.metadata.revision === state.revision
     && sameIdentity(entry.metadata.identity, state.identity)
   const notify = message => Promise.resolve(notifyClients(message)).catch(() => {})
+  // A repaired expense gets a new operation key but keeps its draft ID.
+  const progress = (stage, entry) => {
+    const target = receiptTarget(entry.request)
+    if (entry.metadata?.id && target && (entry.metadata.hasReceipt || target.resource !== 'charging')) {
+      return notifyReceipt?.(stage, entry.metadata.id, entry.metadata)
+    }
+  }
+  async function quarantine(entry, reason, details) {
+    await store.quarantine(entry, reason, details)
+    await progress('action', entry)
+  }
 
   async function sweep() {
     const state = await store.getState()
     for (const entry of await queue.getAll()) {
-      if (!matches(entry, state)) await store.quarantine(entry, supported(entry) ? 'identity_changed' : 'unsafe_retry_protocol')
-      else if (now() - (entry.metadata.reviewedAt || entry.timestamp) >= RETENTION) await store.quarantine(entry, 'retention_expired')
+      if (!matches(entry, state)) await quarantine(entry, supported(entry) ? 'identity_changed' : 'unsafe_retry_protocol')
+      else if (now() - (entry.metadata.reviewedAt || entry.timestamp) >= RETENTION) await quarantine(entry, 'retention_expired')
     }
   }
   async function verifiedScope(expected) {
@@ -66,21 +78,33 @@ export function createAccountQueue({ queue, store, origin, getIdentity, fetchFn,
       headers: { 'Content-Type': 'application/json', ...identityHeaders(identity), ...protocolHeaders(request.headers) } })
   }
 
+  async function persist(request, receipt, expectedRevision) {
+    const state = await store.getState()
+    if (expectedRevision !== undefined && state.revision !== expectedRevision) return false
+    const url = new URL(request.url)
+    if (!isOfflineWrite(url, request.method, origin) || !validIdentity(state.identity) || !validMutation(request)
+        || request.headers.has('Authorization')
+        || request.headers.get(OWNER_HEADER) !== state.identity.owner_key
+        || request.headers.get(GENERATION_HEADER) !== state.identity.generation
+        || (request.method !== 'DELETE' && !request.headers.get('Content-Type')?.startsWith('application/json'))) return false
+    const body = request.method === 'DELETE' ? null : await request.clone().text()
+    if (body !== null && (body.length > 1024 * 1024 || !validFields(body, chargingTarget(url, request.method, origin), receipt))) return false
+    if ((await store.getState()).revision !== state.revision) return false
+    const operationId = request.headers.get('Idempotency-Key')
+    await queue.pushRequest({ request: sanitized(request, state.identity), timestamp: now(), metadata: {
+      version: 3, id: `${state.identity.owner_key}:${operationId}`, operationId, identity: state.identity, revision: state.revision,
+      ...(receipt && { hasReceipt: true }),
+    } }, receipt)
+    return true
+  }
+
   return {
+    // Replay can hold its lease across several network requests. A receipt
+    // save only needs the short IDB transaction, which rechecks the binding
+    // and writes both records atomically. The worker notifies after replying.
+    enqueueReceipt: async (request, receipt, revision) => !!receipt && !!revision && persist(request, receipt, revision),
     enqueue: (request, receipt) => serial(async () => {
-      const state = await store.getState()
-      if (!isOfflineWrite(new URL(request.url), request.method, origin) || !validIdentity(state.identity) || !validMutation(request)
-          || request.headers.has('Authorization')
-          || request.headers.get(OWNER_HEADER) !== state.identity.owner_key
-          || request.headers.get(GENERATION_HEADER) !== state.identity.generation
-          || (request.method !== 'DELETE' && !request.headers.get('Content-Type')?.startsWith('application/json'))) return false
-      const body = request.method === 'DELETE' ? null : await request.clone().text()
-      if (body && (body.length > 1024 * 1024 || !isJson(body))) return false
-      if ((await store.getState()).revision !== state.revision) return false
-      const operationId = request.headers.get('Idempotency-Key')
-      await queue.pushRequest({ request: sanitized(request, state.identity), timestamp: now(), metadata: {
-        version: 3, id: `${state.identity.owner_key}:${operationId}`, operationId, identity: state.identity, revision: state.revision,
-      } }, receipt)
+      if (!(await persist(request, receipt))) return false
       await notify({ type: 'SYNC_QUEUED' })
       return true
     }),
@@ -105,27 +129,42 @@ export function createAccountQueue({ queue, store, origin, getIdentity, fetchFn,
       for (const entry of await queue.getAll()) {
         if (now() - started > 7000) break // bounded foreground acknowledgment
         const state = await store.getState()
-        if (!matches(entry, state)) { await store.quarantine(entry, 'identity_changed'); continue }
+        if (!matches(entry, state)) { await quarantine(entry, 'identity_changed'); continue }
         if (entry.metadata.retryAt > now()) continue
         try {
+          await progress('syncing', entry)
           const current = await getIdentity()
           if (!sameIdentity(current, entry.metadata.identity) || (await store.getState()).revision !== state.revision) {
-            await store.quarantine(entry, 'sign_in_required')
+            await quarantine(entry, 'sign_in_required')
             continue
           }
           const result = await replayQueuedRequest({ request: sanitized(entry.request, entry.metadata.identity) }, { fetchFn, now })
           if (result.status === 'success') {
-            await queue.complete(entry, result)
+            const linked = await queue.complete(entry, result)
             committedCount++
+            if (linked?.parentId) {
+              await notifyReceipt?.('parent', linked, entry.metadata)
+              await notifyReceipt?.('linked', linked, entry.metadata)
+            } else await progress('parent', entry)
+            const charge = chargingTarget(new URL(entry.request.url), entry.request.method, origin)
+            if (charge && !entry.metadata.hasReceipt) {
+              // Use the same bound-tab routing as receipt progress, without
+              // creating a receipt indicator for a plain write.
+              await notifyReceipt?.('charge', {
+                id: entry.metadata.id, resource: 'charging', ownerKey: entry.metadata.identity.owner_key,
+                vehicleId: Number(charge.vehicleId), parentId: Number(charge.id || result.data.entry.id),
+              }, entry.metadata)
+            }
             await notify({ type: 'SYNC_SUCCESS' })
           } else if (result.status === 'retry') {
             await queue.pushRequest({ ...entry, metadata: { ...entry.metadata, ...result, attempts: (entry.metadata.attempts || 0) + 1 } })
+            await progress('saved', entry)
           } else {
-            await store.quarantine(entry, result.status, { error: result.error, current: result.current })
+            await quarantine(entry, result.status, { error: result.error, current: result.current })
             if (result.status === 'mutation_conflict') await notify({ type: 'SYNC_CONFLICT' })
             // Do not keep sending the rest of an expired session's writes.
             if (result.status === 'sign_in_required') {
-              for (const pending of await queue.getAll()) if (matches(pending, state)) await store.quarantine(pending, 'sign_in_required')
+              for (const pending of await queue.getAll()) if (matches(pending, state)) await quarantine(pending, 'sign_in_required')
               break
             }
           }
@@ -134,7 +173,8 @@ export function createAccountQueue({ queue, store, origin, getIdentity, fetchFn,
           // before the connection failed. GC-008 makes that retry idempotent.
           if ((await store.getState()).revision === entry.metadata.revision) {
             await queue.pushRequest({ ...entry, metadata: { ...entry.metadata, retryAt: now() + 30000, error: { code: 'NETWORK' } } })
-          } else await store.quarantine(entry, 'identity_changed')
+            await progress('saved', entry)
+          } else await quarantine(entry, 'identity_changed')
           break
         }
       }
@@ -168,6 +208,7 @@ export function createAccountQueue({ queue, store, origin, getIdentity, fetchFn,
       }
       if (action.type === 'discard' || action.type === 'discard-legacy') {
         await store.remove(entries.filter(row => !action.id || (row.id === action.id && row.version === action.version)).map(row => row.id))
+        await notify({ type: 'SYNC_QUEUE_UPDATED' })
         return { success: true }
       }
       const row = entries.find(row => row.id === action.id && row.version === action.version)
@@ -176,14 +217,18 @@ export function createAccountQueue({ queue, store, origin, getIdentity, fetchFn,
       let body = row.body
       const headers = { ...row.headers }
       if (action.type === 'repair') {
+        const charge = chargingTarget(new URL(row.path, origin), row.method, origin)
         if (!['validation_failed', 'mutation_conflict'].includes(row.reason) || row.error?.code === 'OPERATION_KEY_REUSED') throw new Error('This draft cannot be edited safely. Export it for review.')
         if (row.reason === 'mutation_conflict') {
-          if (row.error?.code !== 'REVISION_CONFLICT' || !Number.isSafeInteger(row.current?.revision) || action.currentRevision !== row.current.revision) throw new Error('The saved record is unavailable. Export or discard this draft.')
+          if (row.error?.code !== 'REVISION_CONFLICT' || !Number.isSafeInteger(row.current?.revision)
+              || action.currentRevision !== row.current.revision
+              || (charge && (!charge.id || !matchesChargingEntry(charge, row.current)))) throw new Error('The saved record is unavailable. Export or discard this draft.')
           headers['If-Match'] = `"${row.current.revision}"`
         }
         if (row.method !== 'DELETE') {
           body = JSON.stringify(action.body)
-          if (!body || body.length > 1024 * 1024 || !isJson(body)) throw new Error('Enter valid draft fields.')
+          const reviewed = charge && 'receipt_attachment_id' in JSON.parse(row.body)
+          if (!body || body.length > 1024 * 1024 || !validFields(body, charge, reviewed)) throw new Error('Enter valid draft fields.')
         }
         headers['Idempotency-Key'] = crypto.randomUUID() // explicit new user intent
       } else if (action.type !== 'resume' || !['sign_in_required', 'identity_changed', 'retention_expired'].includes(row.reason)) {
@@ -191,13 +236,22 @@ export function createAccountQueue({ queue, store, origin, getIdentity, fetchFn,
       }
       const request = new Request(new URL(row.path, origin), { method: row.method, body, headers })
       if (!validMutation(request) || !isOfflineWrite(new URL(request.url), request.method, origin)) throw new Error('This draft is no longer supported.')
-      await store.resume(row, { request, timestamp: row.timestamp, metadata: { ...row.metadata, identity: expected, revision: state.revision,
-        retryAt: 0, error: null, reviewedAt: now(), operationId: headers['Idempotency-Key'] } }, state.revision)
+      const resumed = { request, timestamp: row.timestamp, metadata: { ...row.metadata, identity: expected, revision: state.revision,
+        retryAt: 0, error: null, reviewedAt: now(), operationId: headers['Idempotency-Key'] } }
+      await store.resume(row, resumed, state.revision)
+      await progress('saved', resumed)
       await notify({ type: 'SYNC_QUEUE_UPDATED' })
       return { success: true }
     }),
   }
 }
-function isJson(text) {
-  try { const value = JSON.parse(text); return value !== null && typeof value === 'object' && !Array.isArray(value) } catch { return false }
+function validFields(text, charge, receipt) {
+  try {
+    const value = JSON.parse(text)
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+    if (!charge) return true
+    // A reviewed document must go through the paired receipt transaction.
+    if (!receipt && ('receipt_attachment_id' in value || 'receipt_revision' in value)) return false
+    return !('vehicle_id' in value) || value.vehicle_id === Number(charge.vehicleId)
+  } catch { return false }
 }

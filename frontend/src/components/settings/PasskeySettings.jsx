@@ -96,7 +96,9 @@ export default function PasskeySettings() {
   const confirm = useConfirm()
   const openerRef = useRef(null)
 
-  const [serverAllows, setServerAllows] = useState(false)
+  // null until the server has answered: a request that fails says nothing about this address.
+  const [serverAllows, setServerAllows] = useState(null)
+  const [listUnconfirmed, setListUnconfirmed] = useState(false)
   const [passkeys, setPasskeys] = useState([])
   const [loading, setLoading] = useState(true)
   const [confirmingIdentity, setConfirmingIdentity] = useState(false)
@@ -114,8 +116,10 @@ export default function PasskeySettings() {
       const { data } = await api.get('/auth/passkeys')
       setServerAllows(Boolean(data?.available))
       setPasskeys(Array.isArray(data?.passkeys) ? data.passkeys : [])
+      setListUnconfirmed(false)
     } catch {
-      setServerAllows(false)
+      // The last list that was confirmed stays on screen, marked as not current.
+      setListUnconfirmed(true)
     } finally {
       setLoading(false)
     }
@@ -205,13 +209,17 @@ export default function PasskeySettings() {
       setPasskeys((current) => current.filter((row) => row.id !== passkey.id))
       setNotice(t('passkeys.removed'))
     } catch (requestError) {
-      setError(messageFrom(requestError, 'passkeys.errorNotFound'))
+      // Without an answer nobody knows whether it was removed: say so and read the list again.
+      const answered = Boolean(requestError?.response)
+      setError(answered ? messageFrom(requestError, 'passkeys.errorNotRemoved') : t('passkeys.removalUnknown'))
+      await load()
     }
   }
 
   if (loading) return null
 
-  const usable = serverAllows && browserAllows
+  const hostUnsupported = serverAllows === false
+  const usable = serverAllows === true && browserAllows && !listUnconfirmed
 
   return (
     <div className="card">
@@ -220,10 +228,19 @@ export default function PasskeySettings() {
       </h3>
       <p className="mt-1 text-sm text-(--color-text-muted)">{t('passkeys.description')}</p>
 
-      {!usable && (
-        <p className="mt-3 text-sm text-(--color-text-muted)" role="status">
-          {serverAllows ? t('passkeys.unavailableBrowser') : t('passkeys.unavailableHere')}
-        </p>
+      {hostUnsupported && (
+        <p className="mt-3 text-sm text-(--color-text-muted)" role="status">{t('passkeys.unavailableHere')}</p>
+      )}
+      {serverAllows === true && !browserAllows && (
+        <p className="mt-3 text-sm text-(--color-text-muted)" role="status">{t('passkeys.unavailableBrowser')}</p>
+      )}
+      {listUnconfirmed && (
+        <div className="mt-3 flex flex-wrap items-center gap-3" role="alert">
+          <p className="text-sm text-red-500">
+            {t(passkeys.length > 0 ? 'passkeys.listMayBeOutdated' : 'passkeys.listNotLoaded')}
+          </p>
+          <button type="button" className="btn btn-secondary btn-sm min-h-11" onClick={load}>{t('common.retry')}</button>
+        </div>
       )}
 
       {error && (

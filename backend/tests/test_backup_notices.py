@@ -120,7 +120,7 @@ def test_a_notice_that_cannot_be_sent_does_not_fail_the_delivery_job(app, user, 
 
 
 @pytest.mark.parametrize('owner_fields, schedule_fields', [
-    ({'notifications_enabled': False}, {}),
+    ({'alerts_paused': True}, {}),
     ({'is_active': False}, {}),
     ({}, {'notify_on_failure': False}),
 ])

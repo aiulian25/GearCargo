@@ -53,6 +53,18 @@ it('clears the displayed data when the selected report loses its preview', () =>
   expect(screen.getByText(translations.en.reportShare.previewRequired)).toBeTruthy()
 })
 
+it('labels estimated rates on both sides of a shared report', async () => {
+  const estimated = { ...preview, rate_status: 'fallback', fx_applied: true }
+  const view = render(<ReportSharePreview preview={estimated} />)
+  expect(screen.getByRole('status').textContent).toBe(translations.en.financial.fallbackRates)
+  view.rerender(<ReportSharePreview preview={estimated} showStatus={false} />)
+  expect(screen.queryByRole('status')).toBeNull()
+  view.unmount()
+  reportsApi.getSharedReport.mockResolvedValue({ data: estimated })
+  render(<SharedReport />)
+  expect(await screen.findByText(translations.en.financial.fallbackRates)).toBeTruthy()
+})
+
 it.each(['en', 'ro', 'es'])('has complete sharing-disclosure messages in %s', language => {
   for (const key of ['previewTitle','disclosure','excluded','freeText','downloadWarning','previewRequired','rateWarning']) {
     expect(typeof translations[language].reportShare[key]).toBe('string')
@@ -77,4 +89,38 @@ it.each(['expired','revoked','invalid'])('offers no PDF download for an %s link'
   render(<SharedReport />)
   await waitFor(() => expect(screen.getByText(translations.en.sharedReport.unavailableTitle)).toBeTruthy())
   expect(screen.queryByRole('link')).toBeNull()
+})
+
+it.each([[6.20, '£6.20', '£18.54'], [0, translations.en.financial.costUnknown, '£12.34'], [-1, '-£1.00', '£11.34']])(
+  'shows charging at %s with cents and an incomplete-cost notice in both views',
+  async (charging, amount, total) => {
+    const data = {
+      ...preview, site_name: 'PRIVATE_SITE', unpriced_count: 1, cost_complete: false,
+      totals: { fuel: 12.34, charging, grand_total: 12.34 + charging },
+      entry_counts: { fuel: 2, charging: 2, total: 4 },
+    }
+    const notice = translations.en.financial.unpricedCharges
+    const view = render(<ReportSharePreview preview={data} />)
+    const label = translations.en.financial.charging
+    const category = screen.getByText(label + ' (2)').closest('div')
+    expect(category.querySelector('dd').textContent).toBe(amount)
+    expect(screen.getByRole('status').textContent).toContain(notice)
+    expect(screen.getAllByText(total).length).toBeGreaterThan(0)
+    expect(view.container.textContent).not.toContain('PRIVATE_')
+    view.unmount()
+    reportsApi.getSharedReport.mockResolvedValue({ data })
+    const page = render(<SharedReport />)
+    const row = (await screen.findByText(label)).closest('li')
+    expect(row.textContent).toContain(amount)
+    expect(screen.getByRole('status').textContent).toContain(notice)
+    expect(screen.getAllByText(total).length).toBeGreaterThan(0)
+    expect(page.container.textContent).not.toContain('PRIVATE_')
+  })
+
+it('keeps the whole-unit public view for a report without charging sessions', async () => {
+  const data = { ...preview, totals: { ...preview.totals, charging: 0 }, entry_counts: { ...preview.entry_counts, charging: 0 } }
+  reportsApi.getSharedReport.mockResolvedValue({ data })
+  const view = render(<SharedReport />)
+  expect((await screen.findAllByText('£12')).length).toBe(2)
+  expect(view.container.textContent).not.toContain(translations.en.financial.charging)
 })

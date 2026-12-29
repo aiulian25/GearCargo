@@ -11,7 +11,10 @@ from sqlalchemy import event, inspect, or_, select, text
 from sqlalchemy.orm import Session
 
 from app import db
+from app.models.attachment import PARENT_FIELDS, TASK_PARENTS
 from app.utils.entryparse import InvalidFieldError
+
+TASK_TABLES = {kind: f'{kind}s' for kind in TASK_PARENTS}
 
 
 class AttachmentParentError(InvalidFieldError):
@@ -29,6 +32,7 @@ def relationship_issues(graph):
         issues.append({'attachment_id': attachment['id'], 'user_id': attachment.get('user_id'),
                        'code': code, 'field': field, 'vehicle_id': attachment.get('vehicle_id'),
                        'entry_id': attachment.get('entry_id'), 'policy_id': policy['id'] if policy else None,
+                       **{task_field: attachment.get(task_field) for task_field in TASK_PARENTS.values()},
                        'parent_vehicle_id': parent.get('vehicle_id') if parent else None})
     for attachment in attachments.values():
         vehicle_id = attachment.get('vehicle_id')
@@ -46,6 +50,17 @@ def relationship_issues(graph):
                 issue(attachment, 'entry_owner_mismatch', 'entry_id', parent)
             elif parent['vehicle_id'] != vehicle_id or vehicle_id is None:
                 issue(attachment, 'entry_vehicle_mismatch', 'vehicle_id', parent)
+        # A task may have no vehicle; its document then has none either.
+        for kind, task_field in TASK_PARENTS.items():
+            if attachment.get(task_field) is None:
+                continue
+            parent = graph[TASK_TABLES[kind]].get(attachment[task_field])
+            if parent is None:
+                issue(attachment, f'missing_{kind}', task_field)
+            elif parent['user_id'] != attachment['user_id']:
+                issue(attachment, f'{kind}_owner_mismatch', task_field, parent)
+            elif parent['vehicle_id'] != vehicle_id:
+                issue(attachment, f'{kind}_vehicle_mismatch', 'vehicle_id', parent)
     for policy in policies.values():
         attachment_id = policy.get('document_attachment_id')
         if attachment_id is None:
@@ -64,13 +79,14 @@ def read_graph(connection, *, attachment_ids=None, policy_ids=None, user_id=None
     """Read only relationship columns, including foreign references for diagnosis."""
     from app.models import Attachment, Entry, InsurancePolicy, Vehicle
     a, e, p, v = (model.__table__ for model in (Attachment, Entry, InsurancePolicy, Vehicle))
+    parent_fields = ('id', 'user_id', 'vehicle_id')
     def rows(table, fields, condition=None):
         query = select(*(table.c[name] for name in fields))
         if condition is not None:
             query = query.where(condition)
         return {row['id']: dict(row) for row in connection.execute(query).mappings()}
     policy_fields = ('id', 'user_id', 'vehicle_id', 'document_attachment_id')
-    attachment_fields = ('id', 'user_id', 'vehicle_id', 'entry_id')
+    attachment_fields = ('id', 'user_id', 'vehicle_id', *PARENT_FIELDS)
     if user_id is not None:
         chosen_policies = rows(p, policy_fields, p.c.user_id == user_id)
         selected = (a.c.user_id == user_id) | a.c.id.in_([r['document_attachment_id'] for r in chosen_policies.values()])
@@ -82,10 +98,14 @@ def read_graph(connection, *, attachment_ids=None, policy_ids=None, user_id=None
     attachments = rows(a, attachment_fields, selected)
     # Validate every policy pointing at a selected receipt, not just the first.
     chosen_policies.update(rows(p, policy_fields, p.c.document_attachment_id.in_(attachments)))
-    entries = rows(e, ('id', 'user_id', 'vehicle_id'), e.c.id.in_([r['entry_id'] for r in attachments.values()]))
-    vehicle_ids = {r['vehicle_id'] for r in [*attachments.values(), *entries.values(), *chosen_policies.values()]}
-    vehicles = rows(v, ('id', 'user_id'), v.c.id.in_(vehicle_ids))
-    return dict(vehicles=vehicles, entries=entries, attachments=attachments, insurance_policies=chosen_policies)
+    entries = rows(e, parent_fields, e.c.id.in_([r['entry_id'] for r in attachments.values()]))
+    tasks = {}
+    for kind, task_field in TASK_PARENTS.items():
+        table = db.metadata.tables[TASK_TABLES[kind]]
+        tasks[TASK_TABLES[kind]] = rows(table, parent_fields, table.c.id.in_([r[task_field] for r in attachments.values()]))
+    linked = [*attachments.values(), *entries.values(), *chosen_policies.values(), *(r for known in tasks.values() for r in known.values())]
+    vehicles = rows(v, ('id', 'user_id'), v.c.id.in_({r['vehicle_id'] for r in linked}))
+    return dict(vehicles=vehicles, entries=entries, attachments=attachments, insurance_policies=chosen_policies, **tasks)
 
 
 def validate_database(connection, **scope):
@@ -99,10 +119,16 @@ def validate_archive(records):
     from app.services.backup_schema import ENTRY_COLLECTIONS, BackupSchemaError
     attachments = {r['id']: r for r in records['attachments']}
     entries = {r['id']: r for kind in ENTRY_COLLECTIONS for r in records[kind]}
+    tasks = {kind: {r['id']: r for r in records[TASK_TABLES[kind]]} for kind in TASK_PARENTS}
     parents = {}
     for row in attachments.values():
+        if sum(row.get(parent_field) is not None for parent_field in PARENT_FIELDS) > 1:
+            raise BackupSchemaError('An attachment can have only one parent record.', f'attachments[id={row["id"]}]')
         if row.get('entry_id') in entries:
             parents.setdefault(row['id'], []).append(entries[row['entry_id']])
+        for kind, task_field in TASK_PARENTS.items():
+            if row.get(task_field) in tasks[kind]:
+                parents.setdefault(row['id'], []).append(tasks[kind][row[task_field]])
     for policy in records['insurance_policies']:
         if policy.get('document_attachment_id') in attachments:
             parents.setdefault(policy['document_attachment_id'], []).append(policy)
@@ -116,6 +142,7 @@ def validate_archive(records):
     graph = {'vehicles': {r['id']: {**r, 'user_id': 0} for r in records['vehicles']},
              'entries': {key: {**row, 'user_id': 0} for key, row in entries.items()},
              'attachments': {key: {**row, 'user_id': 0} for key, row in attachments.items()},
+             **{TASK_TABLES[kind]: {key: {**row, 'user_id': 0} for key, row in known.items()} for kind, known in tasks.items()},
              'insurance_policies': {r['id']: {**r, 'user_id': 0} for r in records['insurance_policies']
                                     if r.get('vehicle_id') in {v['id'] for v in records['vehicles']}}}
     issues = relationship_issues(graph)
@@ -128,18 +155,19 @@ def validate_archive(records):
 # Relationship writes use a common transaction lock. This also serializes an
 # entry/vehicle move against a concurrent receipt link in PostgreSQL.
 _RELATION_LOCK = 0x4743303137
-_FIELDS = {'attachments': ('user_id', 'vehicle_id', 'entry_id', 'entry', 'vehicle'),
+_FIELDS = {'attachments': ('user_id', 'vehicle_id', *PARENT_FIELDS, 'entry', 'vehicle', *TASK_PARENTS),
            'entries': ('user_id', 'vehicle_id', 'vehicle'),
+           **{table: ('user_id', 'vehicle_id', 'vehicle') for table in TASK_TABLES.values()},
            'insurance_policies': ('user_id', 'vehicle_id', 'document_attachment_id', 'document', 'vehicle'),
            'vehicles': ('user_id',)}
 
 
 @event.listens_for(Session, 'before_flush')
 def _track_relationship_writes(session, flush_context, instances):
-    from app.models import Attachment, Entry, InsurancePolicy, Vehicle
+    from app.models import Attachment, Entry, InsurancePolicy, Reminder, Todo, Vehicle
     selected = []
     for record in session.new | session.dirty | session.deleted:
-        if not isinstance(record, (Attachment, Entry, InsurancePolicy, Vehicle)):
+        if not isinstance(record, (Attachment, Entry, InsurancePolicy, Reminder, Todo, Vehicle)):
             continue
         state = inspect(record)
         table = state.mapper.base_mapper.local_table.name
@@ -165,6 +193,7 @@ def _check_relationship_writes(session, flush_context):
     a, e, p = (model.__table__ for model in (Attachment, Entry, InsurancePolicy))
     attachment_ids = ids['attachments'] | set(connection.execute(select(a.c.id).where(or_(
         a.c.entry_id.in_(ids['entries']), a.c.vehicle_id.in_(ids['vehicles']),
+        *(a.c[task_field].in_(ids[TASK_TABLES[kind]]) for kind, task_field in TASK_PARENTS.items()),
         a.c.entry_id.in_(select(e.c.id).where(e.c.vehicle_id.in_(ids['vehicles'])))))).scalars())
     policy_ids = ids['insurance_policies'] | set(connection.execute(select(p.c.id).where(p.c.vehicle_id.in_(ids['vehicles']))).scalars())
     validate_database(connection, attachment_ids=attachment_ids, policy_ids=policy_ids)
@@ -203,7 +232,8 @@ def _require_relationship_unit_of_work(state):
     # Application callers must use ordinary records; explicit maintenance SQL
     # uses an Engine connection and the review/report workflow instead.
     table = getattr(getattr(state.statement, 'table', None), 'name', None)
-    if table not in _FIELDS or not (state.is_insert or state.is_update):
+    # Bulk statements on the task tables stay allowed, as before this guard covered task documents.
+    if table not in _FIELDS or table in TASK_TABLES.values() or not (state.is_insert or state.is_update):
         return
     # Include both UPDATE.values() assignments and executemany parameter maps.
     # Metadata-only bulk updates do not change this invariant.

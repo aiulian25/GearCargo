@@ -24,9 +24,10 @@ export default function ServiceUnavailable({ title, onRetry, retrying = false, o
       aria-live="polite"
     >
       <div className="flex items-start gap-3">
-        <span className="material-icons-outlined text-(--color-text-muted) shrink-0" aria-hidden="true">
-          cloud_off
-        </span>
+        <svg className="size-6 shrink-0 text-(--color-text-muted)" aria-hidden="true" viewBox="0 0 24 24"
+          fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M3 3l18 18M6 6a7 7 0 0 0-1 5 4 4 0 0 0 1 8h11M10 4a7 7 0 0 1 9 7 4 4 0 0 1 2 6" />
+        </svg>
         <div className="flex-1 min-w-0">
           <p className="text-sm font-medium">{title || t('serviceError.title') || 'Service unavailable'}</p>
           <p className="text-2xs text-(--color-text-secondary) mt-0.5 leading-relaxed">
@@ -37,11 +38,12 @@ export default function ServiceUnavailable({ title, onRetry, retrying = false, o
               type="button"
               onClick={onRetry}
               disabled={retrying}
-              className="mt-2 inline-flex items-center gap-1.5 text-xs font-medium text-(--color-accent) disabled:opacity-50"
+              className="btn btn-secondary mt-2 min-h-11 disabled:opacity-50"
             >
-              <span className={`material-icons-outlined icon-sm ${retrying ? 'animate-spin' : ''}`} aria-hidden="true">
-                {retrying ? 'progress_activity' : 'refresh'}
-              </span>
+              <svg className={`size-4 shrink-0 ${retrying ? 'animate-spin' : ''}`} aria-hidden="true" viewBox="0 0 24 24"
+                fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M20 11a8 8 0 1 0-2 7M20 5v6h-6" />
+              </svg>
               {retrying ? (t('serviceError.retrying') || 'Retrying…') : (t('serviceError.retry') || 'Retry')}
             </button>
           )}
@@ -51,9 +53,10 @@ export default function ServiceUnavailable({ title, onRetry, retrying = false, o
             type="button"
             onClick={onDismiss}
             aria-label={t('common.dismiss') || 'Dismiss'}
-            className="btn-icon shrink-0 text-(--color-text-muted)"
+            className="btn-icon grid size-11 shrink-0 place-items-center text-(--color-text-muted)"
           >
-            <span className="material-icons-outlined icon-sm" aria-hidden="true">close</span>
+            <svg className="size-5" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              strokeWidth="2" strokeLinecap="round"><path d="M6 6l12 12M6 18 18 6" /></svg>
           </button>
         )}
       </div>

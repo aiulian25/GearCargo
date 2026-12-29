@@ -6,6 +6,8 @@ from app.models.user import User
 from app.models.vehicle import Vehicle
 from app.models.entry import Entry
 from app.models.fuel import FuelEntry
+from app.models.charging import ChargingEntry
+from app.models.electric_review import ElectricReview
 from app.models.service import ServiceEntry
 from app.models.repair import RepairEntry
 from app.models.tax import TaxEntry
@@ -17,6 +19,7 @@ from app.models.insurance import InsurancePolicy
 from app.models.backup import Backup, BackupSchedule
 from app.models.push_subscription import PushSubscription, NotificationLog
 from app.models.todo import Todo
+from app.models.inspection import InspectionResult
 from app.models.reconciliation import StatementBatch, StatementTransaction, StatementMatch
 from app.models.appointment import Appointment, AppointmentTask, AppointmentExpense
 from app.models.tire import TireSet, Tire, FitmentEvent, TreadReading
@@ -41,6 +44,8 @@ __all__ = [
     'Vehicle',
     'Entry',
     'FuelEntry',
+    'ChargingEntry',
+    'ElectricReview',
     'ServiceEntry',
     'RepairEntry',
     'TaxEntry',
@@ -55,6 +60,7 @@ __all__ = [
     'PushSubscription',
     'NotificationLog',
     'Todo',
+    'InspectionResult',
     'StatementBatch', 'StatementTransaction', 'StatementMatch',
     'Appointment', 'AppointmentTask', 'AppointmentExpense',
     'TireSet', 'Tire', 'FitmentEvent', 'TreadReading',

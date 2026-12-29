@@ -256,3 +256,17 @@ def _bulletin_xlsx_bytes():
         zf.writestr('xl/worksheets/sheet1.xml', sheet)
         zf.writestr('xl/sharedStrings.xml', shared_strings)
     return buffer.getvalue()
+
+
+@pytest.mark.parametrize('status, rates, expected', [
+    ('fresh', {'RON': 5}, 7.50),
+    ('fresh', {'GBP': .8}, None),
+    ('fallback', {'RON': 5}, None),
+    ('stale', {'RON': 5}, None),
+])
+def test_no_estimated_or_missing_rates_in_live_bulletin(app, monkeypatch, status, rates, expected):
+    from app.services.exchange_rates import RateSnapshot
+    monkeypatch.setattr(fps, 'get_live_eur_rates', lambda app: RateSnapshot(rates, status))
+    rows = fps._parse_eu_bulletin_xlsx(_bulletin_xlsx_bytes(), app)
+    assert rows['DE']['petrol'] == 1.70
+    assert rows.get('RO', {}).get('petrol') == expected

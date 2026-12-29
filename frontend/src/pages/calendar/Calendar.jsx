@@ -7,10 +7,29 @@ import { useTranslation } from '../../contexts/LanguageContext'
 import { calendarApi, vehicleApi } from '../../services/api'
 import { Skeleton, SkeletonScreen } from '../../components/ui/Skeleton'
 import toast from 'react-hot-toast'
+import { calendarRecordId, recordPath } from '../../utils/recordLinks'
 
 // Entry type icons and colors
 const entryConfig = {
   appointment: { icon: '◷', color: 'bg-indigo-500/20 text-indigo-400 border-indigo-500/30', dotColor: 'bg-indigo-500' },
+  charging: {
+    icon: (
+      <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
+        <path strokeLinecap="round" strokeLinejoin="round" d="M3.75 13.5l10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z" />
+      </svg>
+    ),
+    color: 'bg-lime-500/20 text-lime-400 border-lime-500/30',
+    dotColor: 'bg-lime-500',
+  },
+  consumable: {
+    icon: (
+      <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
+        <path strokeLinecap="round" strokeLinejoin="round" d="M21 7.5l-9-5.25L3 7.5m18 0l-9 5.25m9-5.25v9l-9 5.25M3 7.5l9 5.25M3 7.5v9l9 5.25m0-9v9" />
+      </svg>
+    ),
+    color: 'bg-cyan-500/20 text-cyan-400 border-cyan-500/30',
+    dotColor: 'bg-cyan-500',
+  },
   fuel: {
     icon: (
       <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
@@ -254,6 +273,8 @@ export default function Calendar() {
     { key: 'repair', label: t('calendar.filter.repair') },
     { key: 'tax', label: t('calendar.filter.tax') },
     { key: 'parking', label: t('calendar.filter.parking') },
+    { key: 'charging', label: t('calendar.filter.charging') },
+    { key: 'consumable', label: t('calendar.filter.consumable') },
     { key: 'insurance', label: t('calendar.filter.insurance') },
     { key: 'reminder', label: t('calendar.filter.reminder') },
     { key: 'todo', label: t('calendar.filter.todo') },
@@ -480,7 +501,8 @@ export default function Calendar() {
                       key={entry.id}
                       onClick={() => {
                         if (entry.vehicle_id) {
-                          navigate(entry.type === 'appointment' ? `/vehicles/${entry.vehicle_id}/appointments` : `/vehicles/${entry.vehicle_id}/expenses?tab=${entry.type}`)
+                          // The record itself, not a list that may be on another year or page.
+                          navigate(recordPath({ kind: entry.type, id: calendarRecordId(entry.id), vehicleId: entry.vehicle_id }))
                         }
                       }}
                       className={`p-3 rounded-xl border ${config.color} transition-transform active:scale-[0.98] ${entry.vehicle_id ? 'cursor-pointer hover:brightness-110' : ''}`}

@@ -11,7 +11,9 @@ export default defineConfig({
       srcDir: 'src',
       filename: 'sw.js',
       registerType: 'prompt',
-      includeAssets: ['favicon.ico', 'logo.png', 'icons/*.png'],
+      // Vite adds public assets separately from Workbox's build scan below.
+      // Keep Apple launch images available for the matching device on demand.
+      includeAssets: ['favicon.ico', 'logo.png', 'icons/*.png', '!icons/splash-*.png'],
       manifest: {
         name: 'GearCargo - Vehicle Management',
         short_name: 'GearCargo',
@@ -135,7 +137,7 @@ export default defineConfig({
         // UX-01: PWA manifest screenshots are fetched on-demand by the browser's
         // install UI, never by the app at runtime — keep them OUT of the SW
         // precache so they don't bloat the offline bundle.
-        globIgnores: ['**/screenshots/**'],
+        globIgnores: ['**/screenshots/**', 'icons/splash-*.png'],
       }
     })
   ],

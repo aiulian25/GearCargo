@@ -13,9 +13,11 @@ from sqlalchemy.orm import selectinload
 from app import db
 from app.models import Vehicle, TaxEntry, InsurancePolicy
 from app.routes.auth import token_required
+from app.routes.reviewed_receipt import expense_source
 from app.services.calendar_service import sync_entry_to_calendar_safe
 from app.utils.entryparse import (
-    InvalidFieldError, invalid_field_response, parse_amount, parse_iso_date,
+    InvalidFieldError, check_plausible_date, invalid_field_response, parse_amount,
+    parse_currency_code, parse_iso_date,
 )
 from app.utils.timeutils import utc_today
 
@@ -58,17 +60,16 @@ def get_tax_entries(current_user):
 def create_tax_entry(current_user):
     """Create a new tax entry."""
     data = request.get_json()
-    
-    vehicle = Vehicle.query.filter_by(
-        id=data.get('vehicle_id'),
-        user_id=current_user.id
-    ).first()
-    
-    if not vehicle:
-        return jsonify({'error': 'Vehicle not found'}), 404
+    vehicle, receipt, error = expense_source(current_user.id, data)
+    if error:
+        return error
     
     if not data.get('tax_type'):
         return jsonify({'error': 'Tax type is required'}), 400
+
+    recorded_as_paid = data.get('status', TaxEntry.STATUS_PAID) == TaxEntry.STATUS_PAID
+    recurring = data.get('recurring', False)
+    recurrence_type = data.get('recurrence_type')
     
     # Parse date - support both 'date' and 'entry_date' field names.
     # Every parse below raises InvalidFieldError on malformed input, caught once
@@ -87,27 +88,43 @@ def create_tax_entry(current_user):
         elif data.get('due_date'):
             due_date = parse_iso_date(data['due_date'])
 
-        amount = parse_amount(
-            data.get('total_cost') or data.get('cost') or data.get('amount') or 0)
+        if receipt is not None:
+            amount = parse_amount(data.get('amount', data.get('total_cost', data.get('cost'))))
+            currency = parse_currency_code(data['currency'])
+            if not recorded_as_paid or amount <= 0:
+                return jsonify({'error': 'A tax receipt requires a positive payment.'}), 400
+            if due_date:
+                check_plausible_date(due_date)
+                if due_date < entry_date:
+                    return jsonify({'error': 'Tax validity ends before the payment date.'}), 400
+
+            # A saved payment must not replace a running plan merely because
+            # the form still holds a frequency from an earlier selection.
+            recurring = recurring is True
+            if not recurring:
+                recurrence_type = None
+            elif not due_date or recurrence_type not in ('monthly', 'quarterly', 'semi_annual', 'annual'):
+                return jsonify({'error': 'Select a tax renewal frequency and validity date.'}), 400
+        else:
+            amount = parse_amount(
+                data.get('total_cost') or data.get('cost') or data.get('amount') or 0)
+            currency = data.get('currency') or current_user.chosen_currency
     except InvalidFieldError as invalid:
         payload, status = invalid_field_response(invalid)
         return jsonify(payload), status
 
-    recorded_as_paid = data.get('status', TaxEntry.STATUS_PAID) == TaxEntry.STATUS_PAID
-
     # Parse next due date for recurring
     next_due_date = None
-    if data.get('next_due_date'):
+    if receipt is None and data.get('next_due_date'):
         try:
             next_due_date = parse_iso_date(data['next_due_date'])
         except InvalidFieldError as invalid:
             payload, status = invalid_field_response(invalid)
             return jsonify(payload), status
-    elif data.get('recurring'):
+    elif recurring:
         from dateutil.relativedelta import relativedelta
         from app.services import _next_tax_payment
-        recurrence_type = data.get('recurrence_type', 'monthly')
-        if recurrence_type == 'monthly':
+        if 'recurrence_type' not in data or recurrence_type == 'monthly':
             step = relativedelta(months=1)
         elif recurrence_type == 'quarterly':
             step = relativedelta(months=3)
@@ -133,7 +150,7 @@ def create_tax_entry(current_user):
         vehicle_id=vehicle.id,
         date=entry_date,
         amount=amount,
-        currency=data.get('currency') or current_user.chosen_currency,
+        currency=currency,
         title=data.get('tax_type'),
         description=data.get('description'),
         tax_type=data['tax_type'],
@@ -144,8 +161,8 @@ def create_tax_entry(current_user):
         paid_date=entry_date if recorded_as_paid else None,
         reference_number=data.get('reference_number'),
         notes=data.get('notes'),
-        recurring=data.get('recurring', False),
-        recurrence_type=data.get('recurrence_type'),
+        recurring=recurring,
+        recurrence_type=recurrence_type,
         next_due_date=next_due_date,
         reminder_days=data.get('reminder_days', 30),
         insurance_policy_id=insurance_policy_id,
@@ -156,6 +173,8 @@ def create_tax_entry(current_user):
         from app.services import _end_recurring_taxes
         replaced_series = _end_recurring_taxes(vehicle.id, entry.tax_type)
 
+    if receipt is not None:
+        entry.attachments.append(receipt)
     db.session.add(entry)
     commit_mutation()
 

@@ -402,16 +402,40 @@ def process_due_services(app):
         from sqlalchemy import func
         from app.models import Vehicle, ServiceEntry, Reminder
         from app import db
+        from app.services.maintenance_reminders import begin_schedule_write, reconcile_vehicle
 
         today = utc_today()
+        begin_schedule_write()
+        has_pointer = db.or_(ServiceEntry.next_due_date.isnot(None), ServiceEntry.next_due_mileage.isnot(None))
+        # Share the vehicle lock with interactive saves, in stable order.
+        # Recheck the actual links after waiting for concurrent transactions.
+        pending = db.select(Reminder.vehicle_id).where(
+            db.or_(Reminder.maintenance_component.isnot(None), Reminder.source_service_id.isnot(None)),
+            Reminder.completed.is_(False), Reminder.dismissed.is_(False))
+        targets = db.session.query(
+            Vehicle.id, Vehicle.user_id, Vehicle.archived, Vehicle.current_mileage, Vehicle.distance_unit,
+        ).filter(
+            Vehicle.archived.is_(False),
+            db.or_(Vehicle.id.in_(pending),
+                   Vehicle.id.in_(db.select(ServiceEntry.vehicle_id).where(has_pointer))),
+        ).order_by(Vehicle.id).with_for_update(key_share=True).all()
+        vehicles = {v.id: v for v in targets}
+        if not vehicles:
+            db.session.commit()
+            return
+        # Future appointments may now be past services. Only vehicles with
+        # selections need history matching, including links added after save.
+        for vid, in db.session.query(Reminder.vehicle_id).filter(
+                Reminder.maintenance_component.isnot(None)).distinct():
+            if vid in vehicles:
+                reconcile_vehicle(vehicles[vid], today)
+        db.session.flush()
 
-        # Services carrying a next-due pointer, on non-archived vehicles.
         services = (
             ServiceEntry.query.join(Vehicle)
             .filter(
                 Vehicle.archived == False,  # noqa: E712
-                db.or_(ServiceEntry.next_due_date.isnot(None),
-                       ServiceEntry.next_due_mileage.isnot(None)),
+                ServiceEntry.user_id == Vehicle.user_id, has_pointer,
             )
             .all()
         )
@@ -438,6 +462,7 @@ def process_due_services(app):
         # installs; dismissed reminders are excluded from feed + notifications).
         stale_reminders = Reminder.query.filter(
             active_vehicle_condition(Reminder),
+            Reminder.maintenance_component.is_(None),
             Reminder.source_service_id.isnot(None),
             Reminder.completed == False,   # noqa: E712
             Reminder.dismissed == False,   # noqa: E712
@@ -452,27 +477,19 @@ def process_due_services(app):
             }
             for r in stale_reminders:
                 src = src_map.get(r.source_service_id)
-                if src and _superseded(src):
+                if (src and src.vehicle_id in vehicles and src.user_id == r.user_id
+                        and r.vehicle_id in (None, src.vehicle_id) and _superseded(src)):
                     r.dismissed = True
                     cleaned += 1
-        if cleaned:
-            db.session.commit()
-            app.logger.info(f'Dismissed {cleaned} superseded auto-created service reminders')
-
-        if not services:
-            return
-
-        # Preload service ids that already have an auto-reminder (dedup, 1 query).
-        already = {
-            r.source_service_id
-            for r in Reminder.query.filter(Reminder.source_service_id.isnot(None)).all()
-        }
+        # Closed and manually edited selections also consume the pointer.
+        already = set(db.session.query(Reminder.user_id, Reminder.vehicle_id, Reminder.source_service_id)
+                      .filter(Reminder.source_service_id.isnot(None)))
 
         created = 0
         for svc in services:
-            if svc.id in already or _superseded(svc):
+            if (svc.user_id, svc.vehicle_id, svc.id) in already or _superseded(svc):
                 continue
-            vehicle = db.session.get(Vehicle, svc.vehicle_id)
+            vehicle = vehicles.get(svc.vehicle_id)
             if not vehicle:
                 continue
 
@@ -506,11 +523,12 @@ def process_due_services(app):
                 source_service_id=svc.id,
             )
             db.session.add(reminder)
-            already.add(svc.id)
             created += 1
 
+        db.session.commit()
+        if cleaned:
+            app.logger.info(f'Dismissed {cleaned} superseded auto-created service reminders')
         if created:
-            db.session.commit()
             app.logger.info(f'Auto-created {created} maintenance reminders from due services')
 
 
@@ -531,6 +549,7 @@ def dedupe_duplicate_reminders(app):
 
         rows = Reminder.query.filter(
             active_vehicle_condition(Reminder),
+            Reminder.maintenance_component.is_(None),
             Reminder.completed == False,   # noqa: E712
             Reminder.dismissed == False,   # noqa: E712
         ).order_by(Reminder.id.asc()).all()
@@ -554,7 +573,7 @@ def dedupe_duplicate_reminders(app):
 def cleanup_old_data(app):
     """Clean up old data (logs, expired sessions, etc.)."""
     with guarded_app_context(app):
-        from app.models import NotificationLog, Backup, UserSession
+        from app.models import NotificationLog, UserSession
         from app import db
 
         # Delete old notification logs (older than 90 days)
@@ -564,12 +583,8 @@ def cleanup_old_data(app):
             NotificationLog.created_at < cutoff
         ).delete()
 
-        # Delete old backups based on retention settings
-        # This is simplified - in production, check per-user retention
-        deleted_backups = Backup.query.filter(
-            Backup.created_at < cutoff,
-            Backup.cloud_file_id.is_(None)  # Only local backups
-        ).delete()
+        # Backup history follows each person's own retention settings
+        # (services.backup_retention), never this fixed age.
 
         # S01: purge expired or revoked session rows (the durable Redis-fallback
         # table). absolute_expires_at / revoked_at are stored as naive UTC, so we
@@ -584,7 +599,7 @@ def cleanup_old_data(app):
 
         db.session.commit()
         app.logger.info(
-            f'Cleanup: deleted {deleted_logs} logs, {deleted_backups} backups, '
+            f'Cleanup: deleted {deleted_logs} logs, '
             f'{deleted_sessions} expired/revoked sessions'
         )
 
@@ -594,6 +609,7 @@ def process_scheduled_backups(app):
     with guarded_app_context(app):
         from app.models import BackupSchedule, Backup, User
         from app.routes.backup import create_backup_zip, save_backup_to_disk
+        from app.services.backup_schema import entry_count
         from app.services import backup_encryption as backup_crypto
         from app import db
         import os
@@ -611,22 +627,10 @@ def process_scheduled_backups(app):
         ).with_for_update(skip_locked=True).all()
         
         for schedule in schedules:
-            should_run = False
-            
-            if schedule.frequency == 'weekly':
-                # Run on specific day of week (0=Monday, 6=Sunday)
-                if now.weekday() == (schedule.day_of_week or 0):
-                    should_run = True
-            elif schedule.frequency == 'monthly':
-                # Run on specific day of month
-                if now.day == (schedule.day_of_month or 1):
-                    should_run = True
-            elif schedule.frequency == 'quarterly':
-                # Run every 3 months on specific day
-                quarter_months = [1, 4, 7, 10]  # Jan, Apr, Jul, Oct
-                if now.month in quarter_months and now.day == (schedule.day_of_month or 1):
-                    should_run = True
-            
+            # The same rule that predicts next_run_at: a day past the end of a
+            # shorter month runs on that month's last day.
+            should_run = schedule.is_due_on(now.date())
+
             # Check if already ran today
             if should_run and schedule.last_run_at:
                 if schedule.last_run_at.date() == now.date():
@@ -671,15 +675,7 @@ def process_scheduled_backups(app):
                     backup.filepath = filepath
                     backup.file_size = file_size
                     backup.vehicles_count = len(export_data['vehicles'])
-                    backup.entries_count = sum(
-                        len(v.get('fuel_entries', [])) +
-                        len(v.get('service_entries', [])) +
-                        len(v.get('repair_entries', [])) +
-                        len(v.get('tax_entries', [])) +
-                        len(v.get('parking_entries', [])) +
-                        len(v.get('consumable_entries', []))
-                        for v in export_data['vehicles']
-                    )
+                    backup.entries_count = entry_count(export_data)
                     backup.reminders_count = len(export_data['reminders'])
                     backup.attachments_count = len(export_data.get('attachments', []))
                     backup.status = 'completed'
@@ -688,12 +684,15 @@ def process_scheduled_backups(app):
                     # Record external delivery with the archive and schedule. A
                     # retry uses the same persisted file instead of producing a
                     # second archive or losing the upload after a process crash.
+                    # A schedule with no enabled destination only saves locally:
+                    # it asks for no transfer, so nothing can fail or retry.
                     from app.services.scheduled_effects import enqueue_effect
-                    queued = enqueue_effect('backup', user.id, schedule.id,
+                    from app.routes.backup import enabled_external_destinations, send_to_all_external_destinations
+                    sends_externally = bool(enabled_external_destinations(schedule))
+                    queued = sends_externally and enqueue_effect('backup', user.id, schedule.id,
                         {'backup_id': backup.id, 'schedule_id': schedule.id})
-                    if not queued:
+                    if sends_externally and not queued:
                         try:
-                            from app.routes.backup import send_to_all_external_destinations
                             zip_buffer.seek(0)
                             _, external_errors = send_to_all_external_destinations(zip_buffer.read(), schedule, filename=filename)
                             if external_errors:
@@ -709,7 +708,8 @@ def process_scheduled_backups(app):
                     schedule.calculate_next_run()
                     
                     # Cleanup old backups
-                    cleanup_user_backups(user.id, schedule.max_backups, schedule.retention_days, os.path.dirname(filepath), db)
+                    from app.services.backup_retention import apply_retention
+                    apply_retention(user.id, schedule.max_backups, schedule.retention_days, os.path.dirname(filepath))
                     
                     # Send notification if enabled
                     if schedule.notify_on_success:
@@ -739,63 +739,6 @@ def process_scheduled_backups(app):
                         zip_buffer.close()
         
         db.session.commit()
-
-
-def cleanup_user_backups(user_id, max_backups, retention_days, user_folder, db):
-    """Clean up old backups for a user.
-
-    Retention rules (applied in order):
-    1. Always keep the N most recent backups (max_backups).
-    2. Of the remaining older backups, also delete any that exceed retention_days.
-    The two limits are AND'd for older files — a file must be BOTH beyond the
-    count limit AND older than retention_days to be deleted by age alone.
-    This prevents the age rule from deleting files that are still within the
-    max_backups count.
-    """
-    import os
-    from app.models import Backup
-
-    keep = int(max_backups or 10)
-
-    if not os.path.exists(user_folder):
-        return
-
-    # Collect all backup zips in the user folder regardless of prefix
-    files = []
-    for f in os.listdir(user_folder):
-        if f.lower().endswith(('.zip', '.gcb')):
-            filepath = os.path.join(user_folder, f)
-            try:
-                mtime = os.path.getmtime(filepath)
-                files.append((filepath, mtime))
-            except OSError:
-                pass
-
-    # Sort newest first so index 0 = most recent
-    files.sort(key=lambda x: x[1], reverse=True)
-
-    for i, (filepath, mtime) in enumerate(files):
-        if i < keep:
-            # Always keep the N most recent — do not delete regardless of age
-            continue
-
-        # Beyond the keep limit: delete (age check is a secondary soft guard,
-        # but we delete anything past the count limit unconditionally so the
-        # user's chosen backup count is strictly honoured)
-        try:
-            os.remove(filepath)
-        except OSError:
-            pass
-
-    # Clean up DB records: delete records beyond the keep count (by created_at desc)
-    all_records = Backup.query.filter(
-        Backup.user_id == user_id,
-        Backup.cloud_file_id.is_(None)
-    ).order_by(Backup.created_at.desc()).all()
-
-    for i, record in enumerate(all_records):
-        if i >= keep:
-            db.session.delete(record)
 
 
 def send_backup_notification(user, backup, status, app, error_message=None):
@@ -844,6 +787,27 @@ def format_size(size):
 # EMAIL NOTIFICATION JOBS
 # ============================================================
 
+DIGEST_SEVERITY_ORDER = ('urgent', 'warning', 'info')
+# Items due within two weeks set the heading; later ones do so only when nothing is that close.
+DIGEST_PRESSING = ('urgent', 'warning')
+
+
+def _daily_digest(alerts_by_category):
+    """(alerts with the most pressing first, heading category) for one account's daily e-mail.
+
+    The categories arrive in heading precedence: the first one holding a
+    pressing item names the e-mail, or the first non-empty one when none is pressing.
+    """
+    alerts = sorted((alert for _, found in alerts_by_category for alert in found),
+                    key=lambda alert: DIGEST_SEVERITY_ORDER.index(alert['severity']))
+    if not alerts:
+        return [], None
+    pressing = [category for category, found in alerts_by_category
+                if any(alert['severity'] in DIGEST_PRESSING for alert in found)]
+    present = [category for category, found in alerts_by_category if found]
+    return alerts, (pressing or present)[0]
+
+
 def send_daily_email_alerts(app):
     """Send daily email alerts for insurance, tax, service due dates."""
     with guarded_app_context(app):
@@ -860,7 +824,8 @@ def send_daily_email_alerts(app):
         # Get all users with email notifications enabled
         users = User.query.filter(
             User.is_active == True,
-            User.notifications_enabled == True
+            User.notifications_enabled == True,
+            User.alerts_paused == False
         ).all()
 
         sent_count = 0
@@ -879,25 +844,14 @@ def send_daily_email_alerts(app):
                 service_alerts = get_service_alerts(user.id, days_before) if user.email_service_alerts else []
                 reminder_alerts = get_reminder_alerts(user.id, days_before) if user.email_reminder_alerts else []
 
-                # Merge all, deduplicate by title+vehicle, keep worst severity
-                all_alerts = insurance_alerts + tax_alerts + service_alerts + reminder_alerts
-                urgent_alerts = [a for a in all_alerts if a['severity'] in ('urgent', 'warning')]
+                # The chosen window and categories decide what is included.
+                # Severity only orders the items and picks the heading.
+                alerts, alert_type = _daily_digest((
+                    ('insurance', insurance_alerts), ('tax', tax_alerts),
+                    ('service', service_alerts), ('reminder', reminder_alerts)))
 
-                if urgent_alerts:
-                    # Determine primary alert type for email subject/styling
-                    has_insurance = any(a in urgent_alerts for a in insurance_alerts)
-                    has_tax = any(a in urgent_alerts for a in tax_alerts)
-                    if has_insurance:
-                        alert_type = 'insurance'
-                    elif has_tax:
-                        alert_type = 'tax'
-                    elif any(a in urgent_alerts for a in service_alerts):
-                        alert_type = 'service'
-                    else:
-                        alert_type = 'reminder'
-
-                    if EmailService.send_alert_notification(user, urgent_alerts, alert_type):
-                        sent_count += 1
+                if alerts and EmailService.send_alert_notification(user, alerts, alert_type):
+                    sent_count += 1
 
             except Exception as e:
                 app.logger.error(f'Failed to send daily alerts to user {user.id}: {e}')
@@ -979,7 +933,7 @@ def send_monthly_reports(app):
                 
                 # Generate insights
                 insights = []
-                if summary:
+                if summary and summary.get('cost_complete', True):
                     total = float(summary.get('grand_total', '0').replace(',', ''))
                     fuel = float(summary.get('fuel_total', '0').replace(',', ''))
                     

@@ -1,13 +1,17 @@
+import { incompleteCostLabel } from '../../utils/currencyFormat'
 import FinancialTotalsStatus from '../../components/ui/FinancialTotalsStatus'
+import VehiclePhoto from '../../components/vehicles/VehiclePhoto'
 import { mutationOptions } from '../../utils/mutationProtocol'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useId, useRef } from 'react'
 import { useParams, useNavigate, Link } from 'react-router-dom'
 import { vehicleApi, externalApi } from '../../services/api'
+import { ChargingIcon } from '../../components/vehicles/ChargingSummary'
 import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import { useAuth } from '../../contexts/AuthContext'
 import { useConfirm } from '../../components/ui/ConfirmDialog'
 import { useDateFormat } from '../../hooks/useDateFormat'
-import { formatFuelEconomy, resolveFuelSystem } from '../../utils/fuelEconomy'
+import { mileageConfirmed, useReceiptRefresh } from '../../hooks/useReceiptConfirmation'
+import { formatFuelEconomy, resolveFuelSystem, tankRange as rangePerTank } from '../../utils/fuelEconomy'
 
 // F22 — map vehicle.fuel_type onto the fuel-price payload keys (hybrids fill
 // with petrol; electric has no per-litre price, so the cost tile hides).
@@ -164,18 +168,122 @@ const Icons = {
   ),
 }
 
+async function loadStats(id) {
+  const { data } = await vehicleApi.getStats(id)
+  if (data?.ytd_spent == null && data?.total_costs == null) throw new Error('Missing vehicle totals')
+  return data
+}
+
+async function loadActivity(id) {
+  const { data } = await vehicleApi.getRecentActivity(id)
+  if (!Array.isArray(data?.entries)) throw new Error('Missing activity entries')
+  return data.entries
+}
+
+function useVehiclePanel(id, load, refresh) {
+  const [attempt, setAttempt] = useState(0)
+  const [result, setResult] = useState(null)
+  useEffect(() => {
+    let active = true
+    load(id).then(
+      data => { if (active) setResult({ data }) },
+      () => { if (active) setResult({ error: true }) },
+    )
+    return () => { active = false }
+  }, [id, load, attempt, refresh])
+
+  function retry() {
+    setResult(null)
+    setAttempt(value => value + 1)
+  }
+  return { ...result, retry }
+}
+
+function PanelStatus({ panel, loading, error }) {
+  const { t } = useTranslation()
+  const messageId = useId()
+  return (
+    <div className="flex flex-wrap items-center justify-center content-center gap-1 text-xs text-center text-(--color-text-secondary)">
+      {panel.error ? (
+        <>
+          <p role="alert" id={messageId}>{error}</p>
+          <button type="button" className="btn btn-secondary scroll-my-24" aria-describedby={messageId} onClick={panel.retry}>
+            {t('common.retry')}
+          </button>
+        </>
+      ) : <p role="status">{loading}</p>}
+    </div>
+  )
+}
+
+function DetailPhoto({ vehicle }) {
+  const { t } = useTranslation()
+  const dialog = useRef(null)
+  const [status, setStatus] = useState('closed')
+  const original = vehicle.photo_url || vehicle.photo
+  return (
+    <>
+      <VehiclePhoto vehicle={vehicle} priority className="w-full h-full object-cover"
+        fallback={(
+          <div className="w-full h-full flex items-center justify-center text-(--color-text-muted)">
+            {Icons.car}
+          </div>
+        )}
+      />
+      {original && (
+        <>
+          <button type="button"
+            className="absolute top-3 right-3 flex items-center justify-center w-11 h-11 rounded-lg bg-black/70 text-white hover:bg-black/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+            aria-label={t('vehicleDetail.viewPhoto')} title={t('vehicleDetail.viewPhoto')}
+            aria-haspopup="dialog"
+            onClick={() => {
+              setStatus('loading')
+              dialog.current.showModal()
+            }}
+          >
+            <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+              <path d="M8 4H4v4M16 4h4v4M4 16v4h4M20 16v4h-4" />
+            </svg>
+          </button>
+          <dialog ref={dialog} onClose={() => setStatus('closed')} aria-label={t('vehicleDetail.viewPhoto')}
+            className="m-auto max-w-[95vw] max-h-[95dvh] rounded-xl bg-(--color-bg-card) text-(--color-text-primary) backdrop:bg-black/80">
+            <div className="flex items-center justify-between gap-4 px-4 py-2">
+              <span className="font-semibold truncate">{vehicle.name}</span>
+              <button type="button" aria-label={t('common.close')} onClick={() => dialog.current.close()}
+                className="flex items-center justify-center w-11 h-11 shrink-0 rounded-lg bg-(--color-bg-tertiary) focus-visible:outline-2 focus-visible:outline-(--color-text-primary)">
+                <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                  <path d="M6 6l12 12M6 18 18 6" />
+                </svg>
+              </button>
+            </div>
+            {status === 'loading' && <p className="p-4" role="status">{t('common.loading')}</p>}
+            {status === 'failed' && <p className="p-4" role="alert">{t('vehicleDetail.photoUnavailable')}</p>}
+            {(status === 'loading' || status === 'ready') && (
+              <img src={original} alt={vehicle.name} hidden={status !== 'ready'}
+                className="max-w-full max-h-[calc(95dvh-4rem)] object-contain"
+                onLoad={() => setStatus('ready')} onError={() => setStatus('failed')} />
+            )}
+          </dialog>
+        </>
+      )}
+    </>
+  )
+}
+
 export default function VehicleDetail() {
-  const { formatDate } = useDateFormat()
   const { id } = useParams()
+  // Reset the panels, vehicle and open dialogs together before showing a new route.
+  return <VehicleDetailPage key={id} id={id} />
+}
+
+function VehicleDetailPage({ id }) {
+  const { formatDate } = useDateFormat()
   const navigate = useNavigate()
   const { t } = useTranslation()
   const confirm = useConfirm()
   const { formatCurrency } = useCurrency()
   const { user } = useAuth()
   const [vehicle, setVehicle] = useState(null)
-  const [stats, setStats] = useState(null)
-  const [timeline, setTimeline] = useState([])
-  const [isLoading, setIsLoading] = useState(true)
   const [showMenu, setShowMenu] = useState(false)
   
   // Mileage update modal state
@@ -188,28 +296,34 @@ export default function VehicleDetail() {
   const [manualLoading, setManualLoading] = useState(false)
   const [manualResult, setManualResult] = useState(null)
   const [showManualModal, setShowManualModal] = useState(false)
-  
+
+  // Confirming the expense changes the totals even when its receipt needs
+  // recovery. A later attachment link changes none of these three reads.
+  const totalsRefresh = useReceiptRefresh(id)
+  const activityRefresh = useReceiptRefresh(id, event => event.stage === 'parent' && event.resource !== 'insurance')
+  const mileageRefresh = useReceiptRefresh(id, mileageConfirmed)
+  const [vehicleError, setVehicleError] = useState(false)
   useEffect(() => {
-    const fetchData = async () => {
-      try {
-        const [vehicleRes, statsRes, timelineRes] = await Promise.all([
-          vehicleApi.getById(id),
-          vehicleApi.getStats(id),
-          vehicleApi.getTimeline(id)
-        ])
-        setVehicle(vehicleRes.data)
-        setStats(statsRes.data)
-        setTimeline(timelineRes.data?.entries || [])
-      } catch (error) {
-        console.error('Failed to fetch vehicle:', error)
-        navigate('/vehicles')
-      } finally {
-        setIsLoading(false)
-      }
-    }
-    
-    fetchData()
-  }, [id, navigate])
+    let active = true
+    vehicleApi.getById(id).then(({ data }) => {
+      if (!active) return
+      if (!data) throw new Error('Missing vehicle')
+      setVehicle(current => current?.revision > data.revision ? current : data)
+      setVehicleError(false)
+    }).catch(() => {
+      if (active) setVehicleError(true)
+    })
+    return () => { active = false }
+  }, [id, mileageRefresh])
+
+  useEffect(() => {
+    if (vehicleError && !vehicle) navigate('/vehicles')
+  }, [vehicleError, vehicle, navigate])
+
+  const statsPanel = useVehiclePanel(id, loadStats, totalsRefresh)
+  const activityPanel = useVehiclePanel(id, loadActivity, activityRefresh)
+  const stats = statsPanel.data
+  const timeline = activityPanel.data
 
   // F22 — national fuel prices for the full-tank cost tile. Fetched only when
   // the vehicle has a tank capacity and a priceable fuel type; silent failure
@@ -323,11 +437,10 @@ export default function VehicleDetail() {
     }
   }
 
-  const displayCurrency = stats?.display_currency
-
-  if (isLoading) {
+  if (!vehicle) {
     return (
-      <div className="p-4">
+      <div className="p-4" role="status">
+        <span className="sr-only">{t('common.loading')}</span>
         <div className="skeleton h-14 rounded-xl mb-4" />
         <div className="skeleton h-48 rounded-xl mb-4" />
         <div className="grid grid-cols-2 gap-3 mb-4">
@@ -339,19 +452,32 @@ export default function VehicleDetail() {
     )
   }
   
-  if (!vehicle) return null
-
   const fuelEconomyUnit = vehicle?.distance_unit || user?.distance_unit || 'km'
   // F16: UK vs US MPG follows the user's region (US gallon differs ~20%).
   const fuelSystem = resolveFuelSystem({ country: user?.country_preference, currency: user?.currency, volumeUnit: user?.volume_unit })
   const mpgLabel = t(fuelSystem === 'us' ? 'units.mpgUs' : 'units.mpgUk') || 'MPG'
 
   // Stats cards configuration
+  // These money cards cover this year (or this month), while the default
+  // conversion fields on the stats response describe the whole vehicle history.
+  const cardRates = stats?.ytd_rate_status && stats.ytd_spent != null ? {
+    rate_status: stats.ytd_rate_status,
+    rates_as_of: stats.ytd_rates_as_of,
+    fx_applied: stats.ytd_fx_applied,
+    converted: stats.ytd_converted,
+    unpriced_count: stats.ytd_unpriced_count,
+    unpriced_fuel_count: stats.ytd_unpriced_fuel_count,
+    cost_complete: stats.ytd_cost_complete,
+    charging_converted: stats.ytd_charging_converted,
+  } : stats
+  const formatStatCost = (amount, coverage, category) => amount == null ? '—'
+    : incompleteCostLabel(t, amount, coverage, category) ?? formatCurrency(amount, { currency: stats.display_currency })
+  const serviceDueSoon = stats?.next_service_days != null && stats.next_service_days <= 7
   const statsCards = [
     { 
       id: 'ytdSpent',
       label: t('vehicleDetail.ytdSpent') || 'YTD Spent',
-      value: formatCurrency(stats?.ytd_spent ?? stats?.total_costs ?? 0, { currency: displayCurrency }),
+      value: formatStatCost(stats?.ytd_spent ?? stats?.total_costs, cardRates),
       icon: Icons.wallet,
       color: 'text-blue-500',
       bgColor: 'bg-blue-500/10',
@@ -360,7 +486,9 @@ export default function VehicleDetail() {
     { 
       id: 'spentThisMonth',
       label: t('vehicleDetail.spentThisMonth') || 'Spent This Month',
-      value: formatCurrency(stats?.costs_this_month || 0, { currency: displayCurrency }),
+      value: formatStatCost(stats?.costs_this_month, {
+        unpriced_count: stats?.month_unpriced_count, cost_complete: stats?.month_cost_complete,
+      }),
       icon: Icons.calendar,
       color: 'text-green-500',
       bgColor: 'bg-green-500/10',
@@ -369,7 +497,7 @@ export default function VehicleDetail() {
     { 
       id: 'parkingExpense',
       label: t('vehicleDetail.parkingExpense') || 'YTD Parking',
-      value: formatCurrency(stats?.parking_ytd_cost ?? stats?.parking_costs ?? 0, { currency: displayCurrency }),
+      value: formatStatCost(stats?.parking_ytd_cost ?? stats?.parking_costs),
       icon: Icons.parking,
       color: 'text-purple-500',
       bgColor: 'bg-purple-500/10',
@@ -378,12 +506,21 @@ export default function VehicleDetail() {
     { 
       id: 'totalFuelCost',
       label: t('vehicleDetail.totalFuelCost') || 'YTD Fuel Cost',
-      value: formatCurrency(stats?.ytd_fuel_costs || 0, { currency: displayCurrency }),
+      value: formatStatCost(stats?.ytd_fuel_costs, cardRates, 'fuel'),
       icon: Icons.fuel,
       color: 'text-amber-500',
       bgColor: 'bg-amber-500/10',
       to: `/vehicles/${id}/expenses?tab=fuel`
     },
+    ...(stats?.charging_count ? [{
+      id: 'charging',
+      label: t('financial.ytdCharging'),
+      value: formatStatCost(stats.ytd_charging_costs, cardRates, 'charging'),
+      icon: <ChargingIcon />,
+      color: 'text-teal-500',
+      bgColor: 'bg-teal-500/10',
+      to: `/vehicles/${id}/expenses?tab=charging`
+    }] : []),
     { 
       id: 'totalMileage',
       label: t('vehicleDetail.totalMileage') || 'Total Mileage',
@@ -395,7 +532,7 @@ export default function VehicleDetail() {
     { 
       id: 'serviceRecords',
       label: t('vehicleDetail.serviceRecords') || 'Service Records',
-      value: stats?.service_count || 0,
+      value: stats?.service_count ?? '—',
       icon: Icons.wrench,
       color: 'text-indigo-500',
       bgColor: 'bg-indigo-500/10',
@@ -404,7 +541,7 @@ export default function VehicleDetail() {
     { 
       id: 'taxExpenses',
       label: t('vehicleDetail.taxExpenses') || 'YTD Tax',
-      value: formatCurrency(stats?.tax_costs || 0, { currency: displayCurrency }),
+      value: formatStatCost(stats?.tax_costs),
       icon: Icons.receipt,
       color: 'text-rose-500',
       bgColor: 'bg-rose-500/10',
@@ -413,7 +550,7 @@ export default function VehicleDetail() {
     { 
       id: 'insuranceExpenses',
       label: t('vehicleDetail.insuranceExpenses') || 'YTD Insurance',
-      value: formatCurrency(stats?.insurance_costs || 0, { currency: displayCurrency }),
+      value: formatStatCost(stats?.insurance_costs),
       icon: Icons.shield,
       color: 'text-emerald-500',
       bgColor: 'bg-emerald-500/10',
@@ -438,14 +575,14 @@ export default function VehicleDetail() {
         : '-',
       subValue: stats?.next_service_title || null,
       icon: Icons.clock,
-      color: stats?.next_service_days !== null && stats.next_service_days <= 7 ? 'text-red-500' : 'text-orange-500',
-      bgColor: stats?.next_service_days !== null && stats.next_service_days <= 7 ? 'bg-red-500/10' : 'bg-orange-500/10',
+      color: serviceDueSoon ? 'text-red-500' : 'text-orange-500',
+      bgColor: serviceDueSoon ? 'bg-red-500/10' : 'bg-orange-500/10',
       to: `/vehicles/${id}/expenses?tab=reminder`
     },
     { 
       id: 'repairRecords',
       label: t('vehicleDetail.repairRecords') || 'Repair Records',
-      value: stats?.repair_count || 0,
+      value: stats?.repair_count ?? '—',
       icon: Icons.tools,
       color: 'text-red-500',
       bgColor: 'bg-red-500/10',
@@ -467,9 +604,7 @@ export default function VehicleDetail() {
     ? tankPrices.prices[tankFuelKey] : null
   const fullTankCost = (vehicle.tank_capacity && tankPricePerL != null)
     ? tankPricePerL * vehicle.tank_capacity : null
-  // avg_consumption is L/100 distance-units, so range lands in the vehicle's unit.
-  const tankRange = (vehicle.tank_capacity && stats?.avg_consumption > 0)
-    ? (vehicle.tank_capacity / stats.avg_consumption) * 100 : null
+  const tankRange = rangePerTank(vehicle.tank_capacity, stats?.avg_consumption, vehicle.distance_unit)
 
   // Action buttons configuration
   const actionButtons = [
@@ -497,6 +632,8 @@ export default function VehicleDetail() {
   // Get entry type icon and color
   const getEntryTypeStyle = (type) => {
     switch (type) {
+      case 'charging':
+        return { icon: <ChargingIcon />, color: 'text-teal-500', bgColor: 'bg-teal-500/10', label: t('financial.charging') }
       case 'fuel':
         return { icon: Icons.fuel, color: 'text-amber-500', bgColor: 'bg-amber-500/10', label: t('vehicleDetail.typeFuel') || 'Fuel' }
       case 'service':
@@ -543,6 +680,7 @@ export default function VehicleDetail() {
           
           <div className="flex-1 min-w-0">
             <h1 className="text-lg font-bold truncate">{vehicle.name}</h1>
+            {vehicleError && <p role="alert" className="text-sm text-red-500">{t('vehicles.loadFailed')}</p>}
             <p className="text-xs text-(--color-text-secondary)">
               {vehicle.make} {vehicle.model} {vehicle.year} • {vehicle.license_plate}
             </p>
@@ -596,17 +734,7 @@ export default function VehicleDetail() {
           {/* Vehicle Photo Section */}
           <div className="card overflow-hidden lg:w-[380px] xl:w-[440px] lg:shrink-0 lg:self-start lg:sticky lg:top-[60px]">
             <div className="relative h-48 lg:h-auto lg:aspect-4/5 bg-linear-to-br from-(--color-bg-tertiary) to-(--color-bg-secondary)">
-              {vehicle.photo_url ? (
-                <img 
-                  src={vehicle.photo_url} 
-                  alt={vehicle.name}
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <div className="w-full h-full flex items-center justify-center text-(--color-text-muted)">
-                  {Icons.car}
-                </div>
-              )}
+              <DetailPhoto vehicle={vehicle} />
               {/* Mileage Badge - Clickable */}
               <button
                 onClick={handleOpenMileageModal}
@@ -634,7 +762,7 @@ export default function VehicleDetail() {
           
           {/* Stats Cards Grid */}
           <div className="flex-1 min-w-0">
-            {stats && <FinancialTotalsStatus data={stats} />}
+            {stats && <FinancialTotalsStatus data={cardRates} />}
             <div className="grid grid-cols-2 gap-3">
               {statsCards.map(stat => {
                 const cardContent = (
@@ -642,9 +770,14 @@ export default function VehicleDetail() {
                     <div className={`w-10 h-10 rounded-lg ${stat.bgColor} flex items-center justify-center ${stat.color} shrink-0`}>
                       {stat.icon}
                     </div>
-                    <div className="flex-1 min-w-0">
+                    {/* Reserve the third line so a service title cannot move the actions. */}
+                    <div className={`flex-1 min-w-0 ${stat.id === 'nextServiceDue' ? 'min-h-13 flex flex-col justify-center' : ''}`}>
                       <p className="text-xs text-(--color-text-muted) truncate">{stat.label}</p>
-                      <p className="text-sm font-bold truncate">{stat.value}</p>
+                      <p className="text-sm font-bold truncate">
+                        {stats || stat.id === 'totalMileage' ? stat.value : statsPanel.error ? '—' : (
+                          <span className="skeleton inline-block align-middle h-3 w-16 max-w-full" aria-hidden="true" />
+                        )}
+                      </p>
                       {stat.subValue && (
                         <p className="text-xs text-(--color-text-secondary) truncate">{stat.subValue}</p>
                       )}
@@ -670,6 +803,9 @@ export default function VehicleDetail() {
                   </div>
                 )
               })}
+              {!stats && (
+                <PanelStatus panel={statsPanel} loading={t('vehicleDetail.statsLoading')} error={t('vehicleDetail.statsError')} />
+              )}
             </div>
           </div>
         </div>
@@ -769,7 +905,7 @@ export default function VehicleDetail() {
                 <Link
                   key={btn.id}
                   to={btn.to}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white ${btn.color} hover:opacity-90 rounded-lg transition-opacity`}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white ${btn.color} hover:opacity-90 rounded-lg transition-opacity scroll-my-24`}
                 >
                   <span>{Icons.plus}</span>
                   {btn.label}
@@ -779,7 +915,11 @@ export default function VehicleDetail() {
           )}
           
           {/* Activity Table */}
-          {timeline.length > 0 ? (
+          {!timeline ? (
+            <div className="py-8">
+              <PanelStatus panel={activityPanel} loading={t('vehicleDetail.activityLoading')} error={t('vehicleDetail.activityError')} />
+            </div>
+          ) : timeline.length > 0 ? (
             <div className="overflow-x-auto -mx-4 px-4">
               <table className="w-full min-w-[400px]">
                 <thead>
@@ -799,10 +939,10 @@ export default function VehicleDetail() {
                   </tr>
                 </thead>
                 <tbody>
-                  {timeline.slice(0, 10).map((entry, i) => {
+                  {timeline.slice(0, 10).map(entry => {
                     const typeStyle = getEntryTypeStyle(entry.type)
                     return (
-                      <tr key={i} className="border-b border-(--color-border) last:border-0">
+                      <tr key={entry.id} className="border-b border-(--color-border) last:border-0">
                         <td className="py-3 pr-4 text-xs text-(--color-text-secondary)">
                           {formatDate(entry.date)}
                         </td>
@@ -812,10 +952,11 @@ export default function VehicleDetail() {
                           </span>
                         </td>
                         <td className="py-3 pr-4 text-sm truncate max-w-[150px]">
-                          {entry.description}
+                          {entry.description || '—'}
                         </td>
                         <td className="py-3 text-right text-sm font-medium">
-                          {formatCurrency(entry.cost, { currency: entry.currency })}
+                          {['fuel', 'charging'].includes(entry.type) && entry.cost == null ? t('financial.costUnknown')
+                            : formatCurrency(entry.cost, { currency: entry.currency })}
                         </td>
                       </tr>
                     )

@@ -1,6 +1,6 @@
 """
 GearCargo - Calendar Sync Service
-Supports: Google Calendar, Nextcloud, Baikal, Radicale, Generic CalDAV
+Supports: Nextcloud, Baikal, Radicale, Generic CalDAV
 """
 
 from datetime import datetime, timedelta, timezone
@@ -23,25 +23,11 @@ logger = logging.getLogger(__name__)
 # CALENDAR PROVIDERS CONFIGURATION
 # ============================================================
 
+# Google's CalDAV service accepts OAuth 2.0 only and answers a password with 401,
+# so it is no longer offered. A source saved under it earlier is kept as it is.
+RETIRED_PROVIDERS = frozenset({'google'})
+
 CALENDAR_PROVIDERS = {
-    'google': {
-        'name': 'Google Calendar',
-        'caldav_url': 'https://apidata.googleusercontent.com/caldav/v2/{email}/events',
-        'requires_oauth': True,
-        'help_url': 'https://support.google.com/calendar/answer/37111',
-        'setup_guide': '''
-            <h4>Google Calendar Setup</h4>
-            <ol>
-                <li>Go to <a href="https://myaccount.google.com/apppasswords" target="_blank">Google App Passwords</a></li>
-                <li>Sign in with your Google account</li>
-                <li>Select "Other (Custom name)" and enter "GearCargo"</li>
-                <li>Click "Generate" and copy the 16-character password</li>
-                <li>Use your Gmail address as username</li>
-                <li>Use the generated app password as password</li>
-            </ol>
-            <p><strong>CalDAV URL:</strong> https://apidata.googleusercontent.com/caldav/v2/{your-email}/events</p>
-        '''
-    },
     'nextcloud': {
         'name': 'Nextcloud',
         'caldav_url': '{server}/remote.php/dav/calendars/{username}/',
@@ -457,7 +443,7 @@ def validate_calendar_source(source: Dict[str, Any]) -> Optional[str]:
 
     if not source_id:
         return 'calendar.source.invalid_id'
-    if provider not in CALENDAR_PROVIDERS:
+    if provider not in CALENDAR_PROVIDERS and provider not in RETIRED_PROVIDERS:
         return 'calendar.source.invalid_provider'
     if not url or len(url) > 500:
         return 'calendar.source.invalid_url'
@@ -914,15 +900,18 @@ def get_event_data_for_entry(entry_type: str, entry: Any, vehicle_name: str) -> 
         }
 
     elif entry_type == 'fuel':
-        liters = getattr(entry, 'liters', None)
-        total_price = getattr(entry, 'total_price', None) or getattr(entry, 'amount', None)
+        from app.models.fuel import is_pending_electric
         fuel_type = getattr(entry, 'fuel_type', None)
+        liters = None if is_pending_electric(fuel_type) else getattr(entry, 'liters', None)
+        total_price = getattr(entry, 'total_price', None)
+        if total_price is None:
+            total_price = getattr(entry, 'amount', None)
         station = getattr(entry, 'station', None)
 
         parts = []
         if liters:
             parts.append(f"{float(liters):.1f}L")
-        if total_price:
+        if total_price is not None:
             parts.append(f"{float(total_price):.2f}")
         title = f"⛽ Fuel: {vehicle_name}" + (f" ({', '.join(parts)})" if parts else "")
 
@@ -935,7 +924,7 @@ def get_event_data_for_entry(entry_type: str, entry: Any, vehicle_name: str) -> 
             description += f"Fuel Type: {fuel_type}\n"
         if liters:
             description += f"Volume: {float(liters):.2f} L\n"
-        if total_price:
+        if total_price is not None:
             description += f"Total Cost: {float(total_price):.2f}\n"
         if station:
             description += f"Station: {station}\n"
@@ -998,6 +987,12 @@ def sync_all_entries_for_user(user) -> Dict[str, Any]:
 # ============================================================
 # PROVIDER HELPERS
 # ============================================================
+
+def is_new_retired_source(source: Dict[str, Any], stored: Optional[Dict[str, Any]]) -> bool:
+    """A retired provider may stay on a source that already has it, never start on one."""
+    provider = str(source.get('provider') or '').strip().lower()
+    return provider in RETIRED_PROVIDERS and (stored or {}).get('provider') != provider
+
 
 def get_provider_info(provider: str) -> Optional[Dict]:
     """Get information about a calendar provider."""

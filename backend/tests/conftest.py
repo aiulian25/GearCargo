@@ -44,6 +44,11 @@ def app(tmp_path):
 
     flask_app = create_app(LocalTestingConfig)
 
+    # Tests never contact the rate provider or a shared rate cache. Tests
+    # exercising refreshes install their own controlled provider and store.
+    from app.services.exchange_rates import RateCache
+    flask_app.extensions['exchange_rates'] = RateCache(None)
+
     with flask_app.app_context():
         db.create_all()
 

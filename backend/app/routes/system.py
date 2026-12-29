@@ -310,6 +310,17 @@ def undismiss_due_item(current_user):
         return jsonify({'error': 'Item not found'}), 404
 
     if kind in _NATIVE_DISMISS_KINDS:
+        if obj.maintenance_component and obj.dismissed and not obj.completed:
+            from app.models import Reminder
+            from app.services.maintenance_reminders import lock_vehicle
+            vehicle = lock_vehicle(current_user.id, obj.vehicle_id)
+            if not vehicle or vehicle.archived:
+                return jsonify(error='Restore this vehicle before reopening maintenance.', code='VEHICLE_ARCHIVED'), 409
+            if Reminder.query.filter(
+                    Reminder.user_id == current_user.id, Reminder.vehicle_id == vehicle.id,
+                    Reminder.maintenance_component == obj.maintenance_component, Reminder.id != obj.id,
+                    Reminder.completed.is_(False), Reminder.dismissed.is_(False)).first():
+                return jsonify(error='Another occurrence is already open.', code='MAINTENANCE_MATCH'), 409
         obj.dismissed = False
         if hasattr(obj, 'dismissed_at'):
             obj.dismissed_at = None

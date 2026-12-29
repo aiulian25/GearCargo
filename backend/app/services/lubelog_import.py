@@ -267,9 +267,16 @@ def map_to_gearcargo(classified, config=None, distance_unit=None, source_volume_
     target_unit = distance_unit or source_unit
     if normalize_distance(source_unit) is None or normalize_distance(target_unit) is None:
         raise InvalidFieldError('validation.invalidValue', 'Choose source and target distance units', 'distance_unit')
-    # A metric declaration identifies litres. MPG never identifies US versus
-    # imperial gallons; missing source configuration is likewise ambiguous.
-    if classified.get('gas_records') and source_volume_unit is None:
+    # The vendor reuses the gas-record fields. An electric flag is enough
+    # to require review, but cannot establish that "Gallons" means kWh.
+    electric_ids = {v.get('_id', 1) for v in classified['vehicles'] if v.get('IsElectric')}
+
+    def needs_review(record):
+        return record.get('VehicleId', 1) in electric_ids or record.get('IsElectric')
+
+    # Only liquid purchases require a source volume unit. MPG alone never
+    # identifies the US versus imperial gallon standard.
+    if any(not needs_review(row) for row in classified['gas_records']) and source_volume_unit is None:
         if declared_mpg is False:
             source_volume_unit = 'liters'
         else:
@@ -338,19 +345,8 @@ def map_to_gearcargo(classified, config=None, distance_unit=None, source_volume_
         vehicle_map[ll_id] = vehicle_data
         gearcargo_data['vehicles'].append(vehicle_data)
 
-    # If no vehicles found, create a placeholder
-    if not vehicle_map:
-        vehicle_map[1] = {
-            'lubelog_id': 1,
-            'name': 'Imported Vehicle',
-            'distance_unit': target_unit,
-            'fuel_entries': [],
-            'service_entries': [],
-            'repair_entries': [],
-            'tax_entries': [],
-            'parking_entries': [],
-        }
-        gearcargo_data['vehicles'].append(vehicle_map[1])
+    # A source with no vehicle maps to no vehicle. Its records are counted below
+    # as unmatched, and the import is refused: a car is never invented for them.
 
     # Track highest mileage per vehicle
     max_mileage = {}
@@ -375,6 +371,27 @@ def map_to_gearcargo(classified, config=None, distance_unit=None, source_volume_
         mileage = convert_odometer(raw_mileage, source_unit, target_unit)
         if mileage and mileage > max_mileage.get(vid, 0):
             max_mileage[vid] = mileage
+
+        if needs_review(rec):
+            # Preserve the dated cost and receipt once. Keep the raw quantity
+            # visible to the reviewer without filling a liquid or energy field.
+            quantity = rec.get('Gallons')
+            note = source_note(rec.get('Notes'), raw_mileage)
+            if quantity is not None:
+                raw = _safe_float(quantity, field='Gallons')
+                if raw < 0:
+                    raise InvalidFieldError('validation.invalidValue', 'Invalid source quantity', 'Gallons')
+                note = '\n\n'.join(filter(None, [note, f'LubeLogger Gallons = {raw} (unit unverified)']))
+            cost = rec.get('Cost')
+            if cost is not None:
+                cost = validate_field(FuelEntry, 'amount', _safe_float(cost, field='Cost'))
+            vehicle['fuel_entries'].append({
+                '_source_id': rec.get('_id'), 'date': _parse_date(rec.get('Date')).isoformat(),
+                'odometer': mileage, 'amount': cost, 'total_price': cost, 'fuel_type': 'electric',
+                'liters': None, 'price_per_liter': None, 'full_tank': rec.get('IsFillToFull', False),
+                'notes': note, '_lubelog_files': rec.get('Files', []),
+            })
+            continue
 
         # LubeLogger "Gallons" is actually liters when using metric
         raw_volume = _safe_float(rec.get('Gallons'), field='Gallons')
@@ -401,6 +418,7 @@ def map_to_gearcargo(classified, config=None, distance_unit=None, source_volume_
     # ── Tax records → Tax entries + Insurance policies ──
     # LubeLogger stores both taxes and insurance in taxrecords
     insurance_groups = {}  # Group insurance payments by vehicle
+    unsupported_intervals = []
 
     for rec in classified['tax_records']:
         vid = rec.get('VehicleId', 1)
@@ -422,12 +440,12 @@ def map_to_gearcargo(classified, config=None, distance_unit=None, source_volume_
                     'vehicle_lubelog_id': vid,
                     'payments': [],
                     'description': description,
-                    'files': rec.get('Files', []),
                 }
             insurance_groups[group_key]['payments'].append({
                 'date': entry_date,
                 'cost': cost,
                 'is_recurring': is_recurring,
+                'files': rec.get('Files') or [],
             })
         else:
             # Regular tax entry (Road Tax, MOT, etc.)
@@ -439,6 +457,9 @@ def map_to_gearcargo(classified, config=None, distance_unit=None, source_volume_
             elif 'emission' in description.lower():
                 tax_type = 'emissions'
 
+            recurring, recurrence_type, unsupported_interval = _map_recurrence(is_recurring, rec.get('RecurringInterval'))
+            if unsupported_interval:
+                unsupported_intervals.append(unsupported_interval)
             tax_entry = {
                 '_source_id': rec.get('_id'),
                 'date': entry_date.isoformat(),
@@ -447,8 +468,8 @@ def map_to_gearcargo(classified, config=None, distance_unit=None, source_volume_
                 'title': description,
                 'description': description,
                 'status': 'paid',
-                'recurring': is_recurring,
-                'recurrence_type': _map_interval(rec.get('RecurringInterval')),
+                'recurring': recurring,
+                'recurrence_type': recurrence_type,
                 '_lubelog_files': rec.get('Files', []),
             }
             vehicle['tax_entries'].append(tax_entry)
@@ -482,7 +503,7 @@ def map_to_gearcargo(classified, config=None, distance_unit=None, source_volume_
             'end_date': end_date.isoformat(),
             'status': 'active' if end_date >= utc_today() else 'expired',
             'notes': f'Imported from LubeLogger. {len(payments)} payment(s) found.',
-            '_lubelog_files': group.get('files', []),
+            '_lubelog_files': _payment_files(group['payments']),
         }
         gearcargo_data['insurance_policies'].append(policy)
 
@@ -575,6 +596,9 @@ def map_to_gearcargo(classified, config=None, distance_unit=None, source_volume_
         gearcargo_data['reminders'].append(reminder)
 
     gearcargo_data['skipped_unmatched_records'] = skipped_unmatched_records
+    if unsupported_intervals:
+        gearcargo_data['unsupported_recurrence'] = {
+            'count': len(unsupported_intervals), 'intervals': sorted(set(unsupported_intervals))}
 
     # Set vehicle mileage from highest odometer reading
     for vehicle_data in gearcargo_data['vehicles']:
@@ -602,16 +626,62 @@ def map_to_gearcargo(classified, config=None, distance_unit=None, source_volume_
     return gearcargo_data
 
 
+def _payment_files(payments):
+    """Every file the grouped payments reference, once per archive location."""
+    unique = {}
+    for payment in payments:
+        for item in payment['files']:
+            unique.setdefault(item.get('Location', ''), item)
+    return list(unique.values())
+
+
+def _link_policy_documents(policies, candidates):
+    """Link each policy to its only document; count the policies that have several.
+
+    With several documents none is chosen for the owner: all stay in the
+    vehicle's documents and the policy is left without one.
+    """
+    undecided = 0
+    for policy in policies:
+        documents = candidates.get(policy['id'], [])
+        if len(documents) == 1:
+            policy['document_attachment_id'] = documents[0]
+        undecided += len(documents) > 1
+    return undecided
+
+
+SUPPORTED_INTERVALS = {
+    'OneMonth': 'monthly',
+    'ThreeMonths': 'quarterly',
+    'SixMonths': 'semi_annual',
+    'OneYear': 'annual',
+}
+ONE_OFF_INTERVAL_LABEL = 'monthly'
+UNKNOWN_INTERVAL = 'unknown'
+INTERVAL_NAME_LIMIT = 40
+
+
 def _map_interval(lubelog_interval):
-    """Map LubeLogger RecurringInterval to GearCargo recurrence_type."""
-    mapping = {
-        'OneMonth': 'monthly',
-        'TwoMonths': 'monthly',
-        'ThreeMonths': 'quarterly',
-        'SixMonths': 'semi_annual',
-        'OneYear': 'annual',
-    }
-    return mapping.get(lubelog_interval, 'monthly')
+    """The stored interval label of a record that does not repeat.
+
+    Nothing reads it while `recurring` is off. An unlisted value keeps the label
+    earlier releases stored, so importing the same file again is an exact repeat.
+    """
+    return SUPPORTED_INTERVALS.get(lubelog_interval, ONE_OFF_INTERVAL_LABEL)
+
+
+def _map_recurrence(is_recurring, lubelog_interval):
+    """(recurring, recurrence_type, unsupported interval name) for one tax record.
+
+    A repeating record whose interval GearCargo has no equivalent for becomes a
+    one-off payment and is named, never a schedule at some other interval.
+    """
+    if not is_recurring:
+        return is_recurring, _map_interval(lubelog_interval), None
+    if lubelog_interval in SUPPORTED_INTERVALS:
+        return is_recurring, SUPPORTED_INTERVALS[lubelog_interval], None
+    name = str(lubelog_interval)[:INTERVAL_NAME_LIMIT] if lubelog_interval else UNKNOWN_INTERVAL
+    return False, None, name
 
 
 def _guess_service_type(description):
@@ -661,11 +731,29 @@ def _guess_reminder_type(description):
 UNMATCHED_REFERENCE_CODE = 'unmatched_reference'
 USER_CONFIG_NAME = 'userConfig.json'
 UNMATCHED_REMINDERS_MESSAGE = 'Reminders not imported because their vehicle is not in the LubeLogger backup: {count}.'
+UNSUPPORTED_RECURRENCE_KEY = 'unsupported_recurrence'
+NO_VEHICLES_ERROR = 'This LubeLogger backup has no vehicle, so nothing can be imported.'
+UNMATCHED_RECORDS_KEY = 'skipped_unmatched_records'
+NO_VEHICLES_MESSAGE_KEY = 'backup.lubelogNoVehicles'
+UNLINKED_POLICY_DOCUMENTS_CODE = 'policy_documents_unlinked'
+UNLINKED_POLICY_DOCUMENTS_MESSAGE = ('Insurance policies with more than one document: {count}. Every document is in the '
+                                     "vehicle's documents; none was chosen as the policy's document.")
+POLICY_KIND = 'insurance_policies'
+REMINDER_KIND = 'reminders'
+# LubeLogger's reminder intervals have no verified equivalent here, so a repeating
+# reminder is imported once and the import says how many lost their repeat.
+REMINDER_REPEATS_CODE = 'reminder_repeats_not_imported'
+REMINDER_REPEATS_MESSAGE = ('Repeating reminders in this file: {count}. Each is imported as a single reminder; '
+                            'set its repeat in GearCargo if it should repeat.')
+ONE_OFF_DECISION = 'one_off'
+UNSUPPORTED_RECURRENCE_ERROR = ('Some repeating taxes use an interval that cannot be kept. Review the import preview, '
+                                'then import them as one-off payments or cancel.')
 
 
 def import_lubelog_to_gearcargo(user, zip_data, merge_mode='merge', distance_unit=None,
                                 source_volume_unit=None, source_distance_unit=None,
-                                source_label=None, preview=False, conflict_policy='reject', preview_token=None):
+                                source_label=None, preview=False, conflict_policy='reject', preview_token=None,
+                                unsupported_recurrence=None):
     """Adapt external IDs/files, then use the shared identity and restore transaction."""
     from copy import deepcopy
     from app import db
@@ -701,6 +789,10 @@ def import_lubelog_to_gearcargo(user, zip_data, merge_mode='merge', distance_uni
         if source_distance_unit is not None:
             unit_options['source_distance_unit'] = source_distance_unit
         mapped = map_to_gearcargo(classified, config, distance_unit=distance_unit, **unit_options)
+        if not mapped['vehicles']:
+            # Preview and apply answer alike, before any identity, file or record is written.
+            orphans = mapped.get(UNMATCHED_RECORDS_KEY, 0) + len(mapped.get('reminders', []))
+            return {'error': NO_VEHICLES_ERROR, 'message_key': NO_VEHICLES_MESSAGE_KEY, UNMATCHED_RECORDS_KEY: orphans}
         import_budget.check_record_count(mapped)
         # Keep GC-015's existing diagnostic before any provenance or file write.
         for vehicle in mapped['vehicles']:
@@ -713,6 +805,7 @@ def import_lubelog_to_gearcargo(user, zip_data, merge_mode='merge', distance_uni
         namespace = namespace_for('lubelog', source_label, file_hash)
         data = {'version': '2.0', 'vehicles': [], 'reminders': [], 'insurance_policies': [], 'attachments': []}
         source_keys, vehicles, file_refs, media, photos = {}, {}, {}, {}, {}
+        policy_documents = {}
         next_id = 0
         def identify(kind, record, source_id=None, owner=None):
             nonlocal next_id
@@ -753,6 +846,7 @@ def import_lubelog_to_gearcargo(user, zip_data, merge_mode='merge', distance_uni
                     files_for(entry, kind, vehicle_id, entry['id'])
             data['vehicles'].append(vehicle)
         unmatched = Counter()
+        reminders_without_repeat = 0
         for kind in ('reminders', 'insurance_policies'):
             for source in mapped.get(kind, []):
                 source_vehicle = source.get('vehicle_lubelog_id')
@@ -762,8 +856,8 @@ def import_lubelog_to_gearcargo(user, zip_data, merge_mode='merge', distance_uni
                 row = deepcopy(source)
                 identify(kind, row, row.get('_source_id'), source_vehicle)
                 row['vehicle_id'] = vehicles[source_vehicle]
-                if kind == 'reminders':
-                    row.pop('recurring', None)  # retain the existing adapter's contract
+                if kind == REMINDER_KIND and row.pop('recurring', None):
+                    reminders_without_repeat += 1
                 files_for(row, kind, row['vehicle_id'])
                 data[kind].append(row)
         for member in sorted(set(file_refs) | set(photos)):
@@ -779,9 +873,12 @@ def import_lubelog_to_gearcargo(user, zip_data, merge_mode='merge', distance_uni
                 identify('attachments', row, digest([parent_key, parent_kind, member]))
                 row['_content_sha256'] = checksum
                 data['attachments'].append(row)
+                if parent_kind == POLICY_KIND:
+                    policy_documents.setdefault(parent_id, []).append(row['id'])
                 media[('attachments', row['id'])] = dict(collection='attachments', record_id=row['id'], member=member, sha256=checksum, size=size)
             if member in photos:
                 media[('vehicles', photos[member])] = dict(collection='vehicles', record_id=photos[member], member=member, sha256=checksum, size=size)
+        unlinked_policies = _link_policy_documents(data[POLICY_KIND], policy_documents)
         prepared = prepare_backup(data)
         # Missing full-backup-only fields are expected in this external adapter.
         prepared.warnings = [warning for warning in prepared.warnings if warning['code'] not in ('legacy_incomplete', 'missing_fields')]
@@ -793,7 +890,8 @@ def import_lubelog_to_gearcargo(user, zip_data, merge_mode='merge', distance_uni
         for kind, rows in prepared.records.items():
             for row in rows:
                 refs = {}
-                for field, target_kind in (('vehicle_id', 'vehicles'), ('entry_id', entry_kinds.get(row.get('entry_id')))):
+                for field, target_kind in (('vehicle_id', 'vehicles'), ('entry_id', entry_kinds.get(row.get('entry_id'))),
+                                           ('document_attachment_id', 'attachments')):
                     if row.get(field) is not None and target_kind:
                         parent_namespace, parent_id = source_keys[(target_kind, row[field])]
                         refs[field] = [parent_namespace, target_kind, parent_id]
@@ -805,8 +903,13 @@ def import_lubelog_to_gearcargo(user, zip_data, merge_mode='merge', distance_uni
         from app.routes.backup import _fingerprint_media
         _fingerprint_media(prepared, media)
         plan = ImportPlan(user, prepared)
+        unsupported = mapped.get(UNSUPPORTED_RECURRENCE_KEY)
         if preview:
-            return {'preview': plan.preview}
+            notices = {UNSUPPORTED_RECURRENCE_KEY: unsupported, UNLINKED_POLICY_DOCUMENTS_CODE: unlinked_policies,
+                       REMINDER_REPEATS_CODE: reminders_without_repeat}
+            return {'preview': {**plan.preview, **{key: value for key, value in notices.items() if value}}}
+        if unsupported and unsupported_recurrence != ONE_OFF_DECISION:
+            return {'error': UNSUPPORTED_RECURRENCE_ERROR, UNSUPPORTED_RECURRENCE_KEY: unsupported}
         plan.validate_apply(conflict_policy, preview_token)
         result = _perform_personal_restore(user, data, prepared, merge_mode, media, zf).get_json()
         imported = result['imported']
@@ -818,6 +921,12 @@ def import_lubelog_to_gearcargo(user, zip_data, merge_mode='merge', distance_uni
         if unmatched_reminders:
             imported['warnings'].append(backup_warning(
                 UNMATCHED_REFERENCE_CODE, 'reminders', UNMATCHED_REMINDERS_MESSAGE.format(count=unmatched_reminders)))
+        if unlinked_policies:
+            imported['warnings'].append(backup_warning(
+                UNLINKED_POLICY_DOCUMENTS_CODE, POLICY_KIND, UNLINKED_POLICY_DOCUMENTS_MESSAGE.format(count=unlinked_policies)))
+        if reminders_without_repeat:
+            imported['warnings'].append(backup_warning(
+                REMINDER_REPEATS_CODE, REMINDER_KIND, REMINDER_REPEATS_MESSAGE.format(count=reminders_without_repeat)))
         return {'success': True, 'imported': imported, 'summary': {
             'source': 'LubeLogger', 'unit_conversion': mapped.get('unit_conversion'),
             **{kind: imported[kind] for kind in ('vehicles', 'fuel_entries', 'service_entries', 'repair_entries', 'tax_entries', 'insurance_policies', 'reminders', 'attachments')},

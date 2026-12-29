@@ -10,7 +10,7 @@ import { translations } from '../i18n/translations'
 const state = vi.hoisted(() => ({ mutation: { capture: vi.fn(), options: () => ({}) } }))
 vi.mock('../services/api', () => ({
   reminderApi: { get: vi.fn(), getAll: vi.fn(), getStats: vi.fn(), create: vi.fn(), update: vi.fn(), complete: vi.fn() },
-  vehicleApi: { getById: vi.fn(), getAll: vi.fn() }, attachmentApi: { upload: vi.fn() },
+  vehicleApi: { getHeader: vi.fn(), getAll: vi.fn() }, attachmentApi: { upload: vi.fn() },
 }))
 vi.mock('../contexts/LanguageContext', () => ({ useTranslation: () => ({ t: key => key.split('.').reduce((v, k) => v?.[k], translations.en) || key }) }))
 vi.mock('../hooks/useMutationIntent', () => ({ useMutationIntent: () => state.mutation }))
@@ -31,7 +31,7 @@ function mount(path, Component) {
 afterEach(() => { cleanup(); vi.restoreAllMocks() })
 beforeEach(() => {
   vi.clearAllMocks()
-  vehicleApi.getById.mockResolvedValue({ data: { id: 1, name: 'Miles car', distance_unit: 'miles' } })
+  vehicleApi.getHeader.mockResolvedValue({ data: { id: 1, name: 'Miles car', distance_unit: 'miles' } })
   vehicleApi.getAll.mockResolvedValue({ data: { vehicles: [{ id: 1, name: 'Miles car', distance_unit: 'miles' }] } })
   reminderApi.get.mockResolvedValue({ data: record })
   reminderApi.update.mockResolvedValue({ data: { reminder: record } })
@@ -53,7 +53,7 @@ it('loads and saves explicit zero lead, disabled channels and mileage recurrence
   await waitFor(() => expect(reminderApi.update).toHaveBeenCalledWith('5', expect.objectContaining({
     due_mileage: 0, repeat_mileage: 5000, repeat_interval: '1_month', notify_days_before: 3, notify_push: false, notify_email: true,
   }), {}))
-  expect(vehicleApi.getById).toHaveBeenCalledTimes(1)
+  expect(vehicleApi.getHeader).toHaveBeenCalledTimes(1)
 })
 
 it('explains the required calendar interval before accepting mileage recurrence', async () => {
@@ -104,4 +104,115 @@ it('sends an explicit next threshold at the top level while retaining the old mi
   expect(post).toHaveBeenLastCalledWith('/reminders/5/complete', { next_due_mileage: 17000 }, options)
   await transport.complete(5, 12000, options)
   expect(post).toHaveBeenLastCalledWith('/reminders/5/complete', { mileage: 12000 }, options)
+})
+
+it('lists mileage-only reminders with no invented date', async () => {
+  reminderApi.getAll.mockResolvedValue({ data: { reminders: [{ ...record, due_date: null, due_mileage: 45000 }] } })
+  mount('/reminders', Reminders)
+  const row = await screen.findByRole('link', { name: /Oil/ })
+  expect(row.textContent).toContain('45,000 miles')
+  expect(row.textContent).not.toContain('Invalid')
+})
+
+it('preserves the title, mileage-only trigger and channels on a maintenance reminder edit', async () => {
+  reminderApi.get.mockResolvedValue({ data: { ...record, reminder_type: 'maintenance',
+    maintenance_component: 'oil_change', due_date: null, due_mileage: 25000, repeat_interval: '', repeat_mileage: null } })
+  const view = mount('/vehicles/1/reminder/add?edit=5', AddVehicleReminder)
+  await screen.findByRole('spinbutton', { name: 'Days before the due date' })
+  expect(view.container.querySelector('#title')?.value).toBe('Oil')
+  fireEvent.change(view.container.querySelector('#title'), { target: { value: 'Special oil' } })
+  fireEvent.submit(view.container.querySelector('form'))
+  await waitFor(() => expect(reminderApi.update).toHaveBeenCalledWith('5', expect.objectContaining({
+    title: 'Special oil', reminder_type: 'maintenance', due_date: null, due_mileage: 25000,
+    notify_days_before: 0, notify_push: false, notify_email: false,
+  }), {}))
+})
+
+// FIX-009: the category chosen in the main form is what gets stored, shown and offered on edit.
+const CATEGORIES = [
+  ['service', 'build', 'Scheduled Service'], ['oil_change', 'oil_barrel', 'Oil Change'], ['insurance', 'shield', 'Insurance Renewal'],
+  ['road_tax', 'receipt_long', 'Road Tax'], ['inspection', 'fact_check', 'Vehicle Inspection'],
+  ['tire_rotation', 'tire_repair', 'Tire Rotation'], ['custom', 'notifications', 'Reminder'],
+]
+
+it.each(CATEGORIES)('the standalone form saves %s as the category, apart from the title', async (category, _icon, offeredTitle) => {
+  const view = mount('/reminders/add', AddReminder)
+  await waitFor(() => expect(view.container.querySelector('[name="vehicle_id"] option[value="1"]')).toBeTruthy())
+  fireEvent.change(view.container.querySelector('[name="vehicle_id"]'), { target: { value: '1' } })
+  fireEvent.click(view.container.querySelector(`input[name="type"][value="${category}"]`))
+  // A custom reminder has no offered title: the form asks for one.
+  if (category === 'custom') fireEvent.change(view.container.querySelector('[name="title"]'), { target: { value: offeredTitle } })
+  fireEvent.change(view.container.querySelector('[name="due_date"]'), { target: { value: '2028-02-29' } })
+  fireEvent.submit(view.container.querySelector('form'))
+  await waitFor(() => expect(reminderApi.create).toHaveBeenCalledTimes(1))
+  const payload = reminderApi.create.mock.calls[0][0]
+  expect(payload.reminder_type).toBe(category)
+  expect(payload).not.toHaveProperty('type')
+  expect(payload.title).toBe(offeredTitle)
+})
+
+it('keeps the chosen category when the title is typed by hand', async () => {
+  const view = mount('/reminders/add', AddReminder)
+  await waitFor(() => expect(view.container.querySelector('[name="vehicle_id"] option[value="1"]')).toBeTruthy())
+  fireEvent.change(view.container.querySelector('[name="vehicle_id"]'), { target: { value: '1' } })
+  fireEvent.change(view.container.querySelector('[name="title"]'), { target: { value: 'Winter check' } })
+  fireEvent.click(view.container.querySelector('input[name="type"][value="inspection"]'))
+  fireEvent.change(view.container.querySelector('[name="due_date"]'), { target: { value: '2028-02-29' } })
+  fireEvent.submit(view.container.querySelector('form'))
+  await waitFor(() => expect(reminderApi.create).toHaveBeenCalledWith(
+    expect.objectContaining({ title: 'Winter check', reminder_type: 'inspection' }), {}))
+})
+
+it.each(CATEGORIES)('the list shows the %s icon from the stored category, whatever the title says', async (category, icon) => {
+  reminderApi.getAll.mockResolvedValue({ data: { reminders: [{ ...record, title: 'Unrelated title', reminder_type: category }] } })
+  const view = mount('/reminders', Reminders)
+  await screen.findByText('Unrelated title')
+  expect([...view.container.querySelectorAll('.material-icons-outlined')].map(node => node.textContent)).toContain(icon)
+})
+
+it.each(CATEGORIES.filter(([category]) => category !== 'custom'))('the vehicle edit form opens a %s reminder on that category and saves it back', async category => {
+  reminderApi.get.mockResolvedValue({ data: { ...record, reminder_type: category } })
+  const view = mount('/vehicles/1/reminder/add?edit=5', AddVehicleReminder)
+  await screen.findByRole('spinbutton', { name: 'Days before the due date' })
+  await waitFor(() => expect(view.container.querySelector('[name="reminder_type"]').value).toBe(category))
+  fireEvent.submit(view.container.querySelector('form'))
+  await waitFor(() => expect(reminderApi.update).toHaveBeenCalledWith('5', expect.objectContaining({ reminder_type: category }), {}))
+})
+
+it('does not offer inspection in the vehicle form for a reminder that never had it', async () => {
+  const view = mount('/vehicles/1/reminder/add?edit=5', AddVehicleReminder)
+  await screen.findByRole('spinbutton', { name: 'Days before the due date' })
+  expect(view.container.querySelector('[name="reminder_type"] option[value="inspection"]')).toBeNull()
+})
+
+// FIX-016: the calendar subscription choice is made on the reminder.
+it('the standalone form leaves a reminder out of the calendar subscription unless it is ticked', async () => {
+  const fill = async () => {
+    const view = mount('/reminders/add', AddReminder)
+    await waitFor(() => expect(view.container.querySelector('[name="vehicle_id"] option[value="1"]')).toBeTruthy())
+    fireEvent.change(view.container.querySelector('[name="vehicle_id"]'), { target: { value: '1' } })
+    fireEvent.change(view.container.querySelector('[name="title"]'), { target: { value: 'Oil' } })
+    fireEvent.change(view.container.querySelector('[name="due_date"]'), { target: { value: '2028-02-29' } })
+    return view
+  }
+  let view = await fill()
+  fireEvent.submit(view.container.querySelector('form'))
+  await waitFor(() => expect(reminderApi.create).toHaveBeenCalledWith(expect.objectContaining({ calendar_sync: false }), {}))
+  cleanup()
+  reminderApi.create.mockClear()
+  view = await fill()
+  fireEvent.click(screen.getByRole('checkbox', { name: translations.en.reminderDelivery.calendar }))
+  fireEvent.submit(view.container.querySelector('form'))
+  await waitFor(() => expect(reminderApi.create).toHaveBeenCalledWith(expect.objectContaining({ calendar_sync: true }), {}))
+})
+
+it('the vehicle form shows the stored subscription choice and saves a change to it', async () => {
+  reminderApi.get.mockResolvedValue({ data: { ...record, calendar_sync: true } })
+  const view = mount('/vehicles/1/reminder/add?edit=5', AddVehicleReminder)
+  await screen.findByRole('spinbutton', { name: 'Days before the due date' })
+  const choice = screen.getByRole('checkbox', { name: translations.en.reminderDelivery.calendar })
+  await waitFor(() => expect(choice.checked).toBe(true))
+  fireEvent.click(choice)
+  fireEvent.submit(view.container.querySelector('form'))
+  await waitFor(() => expect(reminderApi.update).toHaveBeenCalledWith('5', expect.objectContaining({ calendar_sync: false }), {}))
 })

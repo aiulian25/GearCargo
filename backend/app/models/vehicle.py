@@ -64,8 +64,8 @@ class Vehicle(db.Model):
     # F30 — cached from the /health endpoint's overall_score (view-driven).
     health_score = db.Column(db.Integer)  # 0-100
     health_computed_at = db.Column(db.DateTime)
-    # F31 — per-vehicle wear-interval overrides {component: interval}, stored in
-    # the vehicle's own distance unit. NULL = all defaults.
+    # Sparse map of component to a distance in this vehicle's unit or "disabled".
+    # Missing keys inherit the original defaults. NULL resets the whole map.
     maintenance_intervals = db.Column(db.JSON)
     
     # Status
@@ -84,6 +84,7 @@ class Vehicle(db.Model):
     
     # Relationships
     fuel_entries = db.relationship('FuelEntry', backref='vehicle', lazy='dynamic', cascade='all, delete-orphan')
+    charging_entries = db.relationship('ChargingEntry', backref='vehicle', lazy='dynamic', cascade='all, delete-orphan')
     service_entries = db.relationship('ServiceEntry', backref='vehicle', lazy='dynamic', cascade='all, delete-orphan')
     repair_entries = db.relationship('RepairEntry', backref='vehicle', lazy='dynamic', cascade='all, delete-orphan')
     tax_entries = db.relationship('TaxEntry', backref='vehicle', lazy='dynamic', cascade='all, delete-orphan')
@@ -126,9 +127,9 @@ class Vehicle(db.Model):
         from app.utils import sign_upload_url
         return sign_upload_url(self.photo)
 
-    def to_dict(self, include_stats=False):
-        """Convert to dictionary."""
-        data = {
+    def to_header_dict(self):
+        """Fields shared by vehicle headers and full records, with no relationship reads."""
+        return {
             'id': self.id,
             'revision': self.revision,
             'name': self.name,
@@ -136,9 +137,21 @@ class Vehicle(db.Model):
             'make': self.make,
             'model': self.model,
             'year': self.year,
-            'vin': self.vin,
             'license_plate': self.license_plate,
+            'current_mileage': self.current_mileage,
             'fuel_type': self.fuel_type,
+            'distance_unit': self.distance_unit,
+            'archived': self.archived,
+            'archived_at': isoformat_utc(self.archived_at),
+        }
+
+    def to_dict(self, include_stats=False):
+        """Convert to dictionary."""
+        from app.services.vehicle_photos import signed_thumbnails
+        photo_url = self._signed_photo_url()
+        data = {
+            **self.to_header_dict(),
+            'vin': self.vin,
             'tank_capacity': float(self.tank_capacity) if self.tank_capacity else None,
             'engine_cc': self.engine_cc,
             'transmission': self.transmission,
@@ -153,17 +166,13 @@ class Vehicle(db.Model):
             'vehicle_height_cm': self.vehicle_height_cm,
             'vehicle_length_cm': self.vehicle_length_cm,
             'vehicle_width_cm': self.vehicle_width_cm,
-            'current_mileage': self.current_mileage,
-            'distance_unit': self.distance_unit,
             'monthly_budget': float(self.monthly_budget) if self.monthly_budget else None,
-            'photo': self._signed_photo_url(),
-            'photo_url': self._signed_photo_url(),
-            'archived': self.archived,
-            'archived_at': isoformat_utc(self.archived_at) if self.archived_at else None,
+            'photo': photo_url,
+            'photo_url': photo_url,
+            'photo_thumbnails': signed_thumbnails(self.photo),
             # F30 — cached health for the garage chip (null until first Health view).
             'health_score': self.health_score,
             'health_computed_at': isoformat_utc(self.health_computed_at) if self.health_computed_at else None,
-            # F31 — wear-interval overrides (component -> interval, vehicle's unit).
             'maintenance_intervals': self.maintenance_intervals,
             'display_order': self.display_order or 0,
             'created_at': isoformat_utc(self.created_at) if self.created_at else None,

@@ -3,8 +3,8 @@
  * Complete 2FA flow with QR code, verification, backup codes, and PDF download
  */
 
-import { useState, useEffect, useRef } from 'react'
-import { jsPDF } from 'jspdf'
+import { useState, useEffect, useLayoutEffect, useRef } from 'react'
+import { loadJsPDF } from '../../utils/loadJsPDF'
 import api from '../../services/api'
 import { useTranslation } from '../../contexts/LanguageContext'
 import { useAuth } from '../../contexts/AuthContext'
@@ -108,6 +108,75 @@ const StepIndicator = ({ currentStep, totalSteps, t }) => {
   )
 }
 
+// Passing an <img> makes jsPDF re-fetch its URL synchronously, which fails
+// offline. Fetch the precached bytes once and allow the logo to be missing.
+async function loadAppMark() {
+  try {
+    const response = await fetch(APP_LOGO_SRC, { signal: AbortSignal.timeout(3000) })
+    return response.ok ? new Uint8Array(await response.arrayBuffer()) : null
+  } catch {
+    return null
+  }
+}
+
+// Shared by setup and regeneration. Closing the dialog unmounts these actions,
+// so a delayed download cannot save old codes or confirm a later setup.
+function BackupCodeActions({ backupCodes, onDownload }) {
+  const { t } = useTranslation()
+  const [status, setStatus] = useState('idle')
+  const active = useRef(false)
+
+  useLayoutEffect(() => () => { active.current = false }, [])
+
+  async function downloadBackupCodesPDF() {
+    if (active.current) return
+    active.current = true
+    setStatus('loading')
+    try {
+      const [jsPDF, appMark] = await Promise.all([loadJsPDF(), loadAppMark()])
+      if (!active.current) return
+      onDownload(jsPDF, appMark)
+      setStatus('idle')
+    } catch {
+      if (active.current) setStatus('failed')
+    } finally {
+      active.current = false
+    }
+  }
+
+  const busy = status === 'loading'
+  return (
+    <>
+      <div className="flex flex-wrap gap-3">
+        <button
+          type="button"
+          onClick={() => navigator.clipboard.writeText(backupCodes.join('\n'))}
+          className="btn btn-secondary flex-1 flex items-center justify-center gap-2"
+        >
+          {Icons.copy}
+          {t('common.copy')}
+        </button>
+        <button
+          type="button"
+          onClick={downloadBackupCodesPDF}
+          aria-disabled={busy}
+          aria-busy={busy}
+          className="btn btn-primary flex-1 flex items-center justify-center gap-2 aria-disabled:opacity-60 aria-disabled:cursor-wait"
+        >
+          {Icons.download}
+          {status === 'failed' ? t('twoFactor.retryPDF') : t('twoFactor.downloadPDF')}
+        </button>
+      </div>
+      {busy && <p role="status" className="text-sm text-(--color-text-secondary)">{t('twoFactor.preparingPDF')}</p>}
+      {status === 'failed' && (
+        <p role="alert" className="text-sm text-red-700 dark:text-red-400">{t('twoFactor.pdfFailed')}</p>
+      )}
+    </>
+  )
+}
+
+const COMPLETE_NOTICE_MILLISECONDS = 2000
+
 export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled = false }) {
   const { formatDate, formatDateTime } = useDateFormat()
   const { t } = useTranslation()
@@ -140,6 +209,11 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
   
   // Backup codes saved confirmation
   const [backupCodesSaved, setBackupCodesSaved] = useState(false)
+  // The server turns two-factor sign-in on at verification, before the codes are saved.
+  // This keeps the code screen in place when the parent then reports the account as enabled.
+  const [activated, setActivated] = useState(false)
+  const [confirmingExit, setConfirmingExit] = useState(false)
+  const [statusUnconfirmed, setStatusUnconfirmed] = useState(false)
   
   const codeInputRef = useRef(null)
   
@@ -183,6 +257,7 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
       const response = await api.post('/auth/2fa/verify', { code: verificationCode, password: setupPassword })
       setBackupCodes(response.data.backup_codes)
       setSetupPassword('')
+      setActivated(true)
       setStep(3)
     } catch (err) {
       setError(err.response?.data?.error || t('twoFactor.invalidCode') || 'Invalid code')
@@ -238,22 +313,7 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
     navigator.clipboard.writeText(secret)
   }
   
-  const copyBackupCodes = () => {
-    navigator.clipboard.writeText(backupCodes.join('\n'))
-  }
-  
-  // The app mark for the PDF header. Resolves to null when the asset cannot be
-  // loaded: these are recovery codes, so the download must never depend on it.
-  const loadAppMark = () => new Promise((resolve) => {
-    const image = new Image()
-    image.onload = () => resolve(image)
-    image.onerror = () => resolve(null)
-    image.src = APP_LOGO_SRC
-  })
-
-  const downloadBackupCodesPDF = async () => {
-    const appMark = await loadAppMark()
-
+  const saveBackupCodesPDF = (jsPDF, appMark) => {
     // Create PDF document
     const doc = new jsPDF()
     const pageWidth = doc.internal.pageSize.getWidth()
@@ -262,13 +322,20 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
     doc.setFillColor(26, 26, 46) // Dark blue header
     doc.rect(0, 0, pageWidth, HEADER_HEIGHT_MM, 'F')
 
+    let textLeft = HEADER_TEXT_LEFT_MM
     if (appMark) {
-      doc.addImage(appMark, 'PNG', HEADER_MARGIN_MM, HEADER_MARK_TOP_MM,
-                   HEADER_MARK_SIZE_MM, HEADER_MARK_SIZE_MM)
+      try {
+        doc.addImage(appMark, 'PNG', HEADER_MARGIN_MM, HEADER_MARK_TOP_MM,
+                     HEADER_MARK_SIZE_MM, HEADER_MARK_SIZE_MM)
+        textLeft = HEADER_MARGIN_MM + HEADER_MARK_SIZE_MM + HEADER_MARK_GAP_MM
+      } catch {
+        // An unreadable logo must never prevent saving the codes.
+      }
     }
-    const textLeft = appMark
-      ? HEADER_MARGIN_MM + HEADER_MARK_SIZE_MM + HEADER_MARK_GAP_MM
-      : HEADER_TEXT_LEFT_MM
+
+    // Built-in Helvetica drops these Romanian letters. Keep their base
+    // letters in the printed labels, leaving the codes themselves untouched.
+    const label = text => text.replace(/[ășțĂȘȚ]/g, letter => letter.normalize('NFD')[0])
 
     // Logo/Title
     doc.setTextColor(255, 255, 255)
@@ -278,20 +345,20 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
     
     doc.setFontSize(11)
     doc.setFont('helvetica', 'normal')
-    doc.text(t('twoFactor.backupCodesTitle') || 'Two-Factor Authentication Backup Codes', textLeft, 28)
+    doc.text(label(t('twoFactor.backupCodesTitle')), textLeft, 28)
     
     // User info section
     doc.setTextColor(51, 51, 51)
     doc.setFontSize(14)
     doc.setFont('helvetica', 'bold')
-    doc.text(t('twoFactor.accountInfo') || 'Account Information', 20, 50)
+    doc.text(label(t('twoFactor.accountInfo')), 20, 50)
     
     doc.setFontSize(10)
     doc.setFont('helvetica', 'normal')
     doc.setTextColor(102, 102, 102)
     const userEmail = localStorage.getItem('userEmail') || 'user@example.com'
     doc.text(`${t('common.email') || 'Email'}: ${userEmail}`, 20, 60)
-    doc.text(`${t('twoFactor.generatedOn') || 'Generated'}: ${formatDate(new Date())}`, 20, 68)
+    doc.text(`${label(t('twoFactor.generatedOn'))}: ${formatDate(new Date())}`, 20, 68)
     
     // Warning box
     doc.setFillColor(255, 243, 205) // Light yellow background
@@ -302,17 +369,17 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
     doc.setTextColor(133, 100, 4) // Dark amber text
     doc.setFontSize(10)
     doc.setFont('helvetica', 'bold')
-    doc.text('⚠ ' + (t('twoFactor.importantWarning') || 'IMPORTANT'), 25, 88)
+    doc.text(t('twoFactor.importantWarning'), 25, 88)
     doc.setFont('helvetica', 'normal')
     doc.setFontSize(9)
-    doc.text(t('twoFactor.keepSecure') || 'Keep these codes secure. Each code can only be used once.', 25, 96)
-    doc.text(t('twoFactor.lostAccess') || 'If you lose access to your authenticator app, use these codes to login.', 25, 103)
+    doc.text(label(t('twoFactor.keepSecure')), 25, 96)
+    doc.text(label(t('twoFactor.lostAccess')), 25, 103)
     
     // Backup codes section
     doc.setTextColor(51, 51, 51)
     doc.setFontSize(14)
     doc.setFont('helvetica', 'bold')
-    doc.text(t('twoFactor.yourBackupCodes') || 'Your Backup Codes', 20, 125)
+    doc.text(label(t('twoFactor.yourBackupCodes')), 20, 125)
     
     // Codes grid
     const codesPerRow = 2
@@ -354,16 +421,16 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
     doc.setTextColor(102, 102, 102)
     doc.setFontSize(10)
     doc.setFont('helvetica', 'normal')
-    doc.text(t('twoFactor.usageInstructions') || 'How to use:', 20, footerY)
-    doc.text('1. ' + (t('twoFactor.instruction1') || 'When prompted for 2FA code, click "Use backup code"'), 20, footerY + 8)
-    doc.text('2. ' + (t('twoFactor.instruction2') || 'Enter one of the codes above'), 20, footerY + 16)
-    doc.text('3. ' + (t('twoFactor.instruction3') || 'Each code can only be used once - cross it off after use'), 20, footerY + 24)
+    doc.text(label(t('twoFactor.usageInstructions')), 20, footerY)
+    doc.text('1. ' + label(t('twoFactor.instruction1')), 20, footerY + 8)
+    doc.text('2. ' + label(t('twoFactor.instruction2')), 20, footerY + 16)
+    doc.text('3. ' + label(t('twoFactor.instruction3')), 20, footerY + 24)
     
     // Page footer
     doc.setTextColor(153, 153, 153)
     doc.setFontSize(8)
     doc.text('GearCargo - Vehicle Management App', 20, 280)
-    doc.text(`${t('twoFactor.documentGenerated') || 'Document generated'}: ${formatDateTime(new Date())}`, 20, 286)
+    doc.text(`${label(t('twoFactor.documentGenerated'))}: ${formatDateTime(new Date())}`, 20, 286)
     
     // Save PDF
     const username = localStorage.getItem('username') || 'user'
@@ -377,16 +444,54 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
       setError(t('twoFactor.pleaseDownload') || 'Please download your backup codes first')
       return
     }
-    await refreshUser()
     setStep(4)
-    setTimeout(() => {
-      onSuccess?.()
-      onClose()
-    }, 2000)
+    setTimeout(leave, COMPLETE_NOTICE_MILLISECONDS)
   }
-  
+
+  // The codes on screen are the only copy: leaving before a download needs a deliberate choice.
   const handleClose = () => {
-    // Reset all states
+    if (statusUnconfirmed) {
+      dismissUnconfirmedStatus()
+      return
+    }
+    const unsavedCodes = backupCodes.length > 0 && !backupCodesSaved
+    if (unsavedCodes && !confirmingExit) {
+      setConfirmingExit(true)
+      return
+    }
+    leave()
+  }
+
+  // Every exit after activation reads the account again, so the screen behind shows it as on.
+  const reconcileStatus = async () => {
+    const refreshed = await refreshUser()
+    if (!refreshed) {
+      setStatusUnconfirmed(true)
+      return
+    }
+    setStatusUnconfirmed(false)
+    onSuccess?.()
+    onClose()
+  }
+
+  const dismissUnconfirmedStatus = () => {
+    setStatusUnconfirmed(false)
+    onClose()
+  }
+
+  const leave = () => {
+    const needsReconciling = activated
+    resetDialog()
+    if (!needsReconciling) {
+      onClose()
+      return
+    }
+    reconcileStatus()
+  }
+
+  const resetDialog = () => {
+    setActivated(false)
+    setConfirmingExit(false)
     setStep(1)
     setQrCode('')
     setSecret('')
@@ -400,10 +505,12 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
     setRegeneratePassword('')
     setRegenerateCode('')
     setBackupCodesSaved(false)
-    onClose()
   }
-  
+
   if (!isOpen) return null
+
+  const managing = isEnabled && !activated && !statusUnconfirmed
+  const settingUp = (!isEnabled || activated) && !statusUnconfirmed
   
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
@@ -437,8 +544,35 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
             </div>
           )}
           
+          {statusUnconfirmed && (
+            <div role="alert" className="space-y-4">
+              <p className="text-sm">{t('twoFactor.statusUnconfirmed')}</p>
+              <div className="flex gap-3">
+                <button type="button" onClick={dismissUnconfirmedStatus} className="btn btn-ghost flex-1">{t('common.close')}</button>
+                <button type="button" onClick={reconcileStatus} className="btn btn-primary flex-1">{t('common.retry')}</button>
+              </div>
+            </div>
+          )}
+
+          {confirmingExit && (
+            <div role="alertdialog" aria-labelledby="two-factor-exit-warning"
+              className="mb-4 p-4 bg-amber-500/10 border border-amber-500/30 rounded-xl space-y-3">
+              <p id="two-factor-exit-warning" className="text-sm font-medium">
+                {t(activated ? 'twoFactor.exitActivatedWarning' : 'twoFactor.exitUnsavedWarning')}
+              </p>
+              <div className="flex flex-wrap gap-3">
+                <button type="button" onClick={() => setConfirmingExit(false)} className="btn btn-primary flex-1">
+                  {t('twoFactor.keepCodesOpen')}
+                </button>
+                <button type="button" onClick={leave} className="btn btn-ghost flex-1">
+                  {t('twoFactor.closeWithoutSaving')}
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* If 2FA is already enabled - show manage options */}
-          {isEnabled && !showDisable && !showRegenerate && backupCodes.length === 0 && (
+          {managing && !showDisable && !showRegenerate && backupCodes.length === 0 && (
             <div className="space-y-4">
               <div className="p-4 bg-green-500/10 border border-green-500/30 rounded-xl text-center">
                 <div className="w-12 h-12 rounded-full bg-green-500/20 flex items-center justify-center mx-auto mb-3">
@@ -609,7 +743,7 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
           )}
           
           {/* Show regenerated backup codes */}
-          {isEnabled && backupCodes.length > 0 && (
+          {managing && backupCodes.length > 0 && (
             <div className="space-y-4">
               <div className="p-4 bg-amber-500/10 border border-amber-500/30 rounded-xl">
                 <p className="text-sm text-amber-500 font-medium mb-2">
@@ -628,25 +762,10 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
                 ))}
               </div>
               
-              <div className="flex gap-3">
-                <button
-                  onClick={copyBackupCodes}
-                  className="btn btn-secondary flex-1 flex items-center justify-center gap-2"
-                >
-                  {Icons.copy}
-                  {t('common.copy') || 'Copy'}
-                </button>
-                <button
-                  onClick={downloadBackupCodesPDF}
-                  className="btn btn-primary flex-1 flex items-center justify-center gap-2"
-                >
-                  {Icons.download}
-                  {t('twoFactor.downloadPDF') || 'Download'}
-                </button>
-              </div>
+              <BackupCodeActions backupCodes={backupCodes} onDownload={saveBackupCodesPDF} />
               
               <button
-                onClick={() => { setBackupCodes([]); handleClose(); }}
+                onClick={handleClose}
                 className="btn btn-ghost w-full"
               >
                 {t('common.done') || 'Done'}
@@ -655,7 +774,7 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
           )}
           
           {/* Setup flow - Step 1: QR Code */}
-          {!isEnabled && step === 1 && (
+          {settingUp && step === 1 && (
             <div className="space-y-4">
               <StepIndicator currentStep={step} totalSteps={4} t={t} />
               
@@ -703,7 +822,7 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
           )}
           
           {/* Setup flow - Step 2: Verify */}
-          {!isEnabled && step === 2 && (
+          {settingUp && step === 2 && (
             <div className="space-y-4">
               <StepIndicator currentStep={step} totalSteps={4} t={t} />
               
@@ -770,7 +889,7 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
           )}
           
           {/* Setup flow - Step 3: Backup Codes */}
-          {!isEnabled && step === 3 && (
+          {settingUp && step === 3 && (
             <div className="space-y-4">
               <StepIndicator currentStep={step} totalSteps={4} t={t} />
               
@@ -799,25 +918,10 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
                 ))}
               </div>
               
-              <div className="flex gap-3">
-                <button
-                  onClick={copyBackupCodes}
-                  className="btn btn-secondary flex-1 flex items-center justify-center gap-2"
-                >
-                  {Icons.copy}
-                  {t('common.copy') || 'Copy'}
-                </button>
-                <button
-                  onClick={downloadBackupCodesPDF}
-                  className="btn btn-primary flex-1 flex items-center justify-center gap-2"
-                >
-                  {Icons.download}
-                  {t('twoFactor.downloadPDF') || 'Download'}
-                </button>
-              </div>
+              <BackupCodeActions backupCodes={backupCodes} onDownload={saveBackupCodesPDF} />
               
               {backupCodesSaved && (
-                <div className="p-3 bg-green-500/10 border border-green-500/30 rounded-lg text-green-500 text-sm flex items-center gap-2">
+                <div role="status" className="p-3 bg-green-500/10 border border-green-500/30 rounded-lg text-green-500 text-sm flex items-center gap-2">
                   {Icons.check}
                   {t('twoFactor.codesSaved') || 'Backup codes downloaded!'}
                 </div>
@@ -837,7 +941,7 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
           )}
           
           {/* Setup flow - Step 4: Complete */}
-          {!isEnabled && step === 4 && (
+          {settingUp && step === 4 && (
             <div className="space-y-4 text-center py-8">
               <div className="w-16 h-16 rounded-full bg-green-500/20 flex items-center justify-center mx-auto mb-4">
                 <span className="text-green-500 scale-150">{Icons.check}</span>

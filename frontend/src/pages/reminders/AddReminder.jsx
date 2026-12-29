@@ -8,6 +8,9 @@ import { useUnsavedChanges } from '../../hooks/useUnsavedChanges'
 import { reminderApi, vehicleApi } from '../../services/api'
 import { addDays, addMonths, format } from 'date-fns'
 import { useTranslation } from '../../contexts/LanguageContext'
+import { DEFAULT_REMINDER_TYPE, GLOBAL_REMINDER_TYPES, defaultReminderTitle, reminderCreatePayload } from '../../utils/reminderTypes'
+
+const FALLBACK_TITLE = 'Reminder'
 
 export default function AddReminder() {
   const mutation = useMutationIntent()
@@ -24,7 +27,7 @@ export default function AddReminder() {
     defaultValues: {
       vehicle_id: preselectedVehicle || '',
       title: '',
-      type: 'custom',
+      type: DEFAULT_REMINDER_TYPE,
       due_date: '',
       due_mileage: '',
       repeat_interval: '',
@@ -32,6 +35,7 @@ export default function AddReminder() {
       notify_days_before: 7,
       notify_push: true,
       notify_email: true,
+      calendar_sync: false,
       notes: '',
       priority: 'medium',
     }
@@ -59,18 +63,9 @@ export default function AddReminder() {
   
   // Auto-set title based on type
   useEffect(() => {
-    const titles = {
-      service: 'Scheduled Service',
-      oil_change: 'Oil Change',
-      insurance: 'Insurance Renewal',
-      tax: 'Road Tax',
-      inspection: 'Vehicle Inspection',
-      tire_rotation: 'Tire Rotation',
-      custom: '',
-    }
-    
-    if (titles[reminderType] && !watch('title')) {
-      setValue('title', titles[reminderType])
+    const offered = defaultReminderTitle(reminderType)
+    if (offered && !watch('title')) {
+      setValue('title', offered)
     }
   }, [reminderType, setValue, watch])
   
@@ -81,23 +76,11 @@ export default function AddReminder() {
     setError('')
     
     // Ensure title is always set
-    let title = data.title
-    if (!title) {
-      const titles = {
-        service: 'Scheduled Service',
-        oil_change: 'Oil Change',
-        insurance: 'Insurance Renewal',
-        tax: 'Road Tax',
-        inspection: 'Vehicle Inspection',
-        tire_rotation: 'Tire Rotation',
-        custom: 'Reminder',
-      }
-      title = titles[data.type] || data.type || 'Reminder'
-    }
+    const title = data.title || defaultReminderTitle(data.type) || FALLBACK_TITLE
     
     try {
       await reminderApi.create({
-        ...data,
+        ...reminderCreatePayload(data),
         title,
         vehicle_id: parseInt(data.vehicle_id),
         due_mileage: data.due_mileage === '' || data.due_mileage == null ? null : Number(data.due_mileage),
@@ -133,15 +116,7 @@ export default function AddReminder() {
     { label: t('reminders.oneYear'), date: format(addMonths(new Date(), 12), 'yyyy-MM-dd') },
   ]
   
-  const reminderTypes = [
-    { value: 'service', label: t('reminders.service'), icon: 'build' },
-    { value: 'oil_change', label: t('reminders.oilChange'), icon: 'oil_barrel' },
-    { value: 'insurance', label: t('reminders.insurance'), icon: 'shield' },
-    { value: 'tax', label: t('reminders.roadTax'), icon: 'receipt_long' },
-    { value: 'inspection', label: t('reminders.inspection'), icon: 'fact_check' },
-    { value: 'tire_rotation', label: t('reminders.tireRotation'), icon: 'tire_repair' },
-    { value: 'custom', label: t('reminders.custom'), icon: 'notifications' },
-  ]
+  const reminderTypes = GLOBAL_REMINDER_TYPES.map(type => ({ ...type, label: t(type.labelKey) }))
   
   return (
     <div className="pb-4">

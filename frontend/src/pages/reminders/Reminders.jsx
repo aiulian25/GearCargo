@@ -1,5 +1,6 @@
+import { INITIAL_REMINDER_FILTER } from '../../utils/reminderUrls'
 import { mutationOptions } from '../../utils/mutationProtocol'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { Link } from 'react-router-dom'
 import { reminderApi } from '../../services/api'
 import { formatDistanceToNow, isPast, isToday, isTomorrow, parseISO } from 'date-fns'
@@ -7,44 +8,71 @@ import { useTranslation } from '../../contexts/LanguageContext'
 import toast from 'react-hot-toast'
 import EmptyState from '../../components/ui/EmptyState'
 import { reminderPath } from '../../utils/reminderRoutes'
+import { reminderTypeIcon } from '../../utils/reminderTypes'
+
+const FIRST_PAGE = 1
 
 export default function Reminders() {
   const { t } = useTranslation()
   const [reminders, setReminders] = useState([])
-  const [filter, setFilter] = useState('upcoming')
+  const [filter, setFilter] = useState(INITIAL_REMINDER_FILTER)
+  const [page, setPage] = useState(FIRST_PAGE)
+  const [pageCount, setPageCount] = useState(FIRST_PAGE)
   const [isLoading, setIsLoading] = useState(true)
+  const [loadFailed, setLoadFailed] = useState(false)
   const [stats, setStats] = useState(null)
   const [snoozingId, setSnoozingId] = useState(null)
-  
-  // Load stats once on mount
-  useEffect(() => {
-    const fetchStats = async () => {
-      try {
-        const response = await reminderApi.getStats()
-        setStats(response.data)
-      } catch (error) {
-        console.error('Failed to fetch reminder stats:', error)
-      }
+  // Only the answer to the newest request may change the list.
+  const newestRequest = useRef(0)
+
+  const refreshStats = useCallback(async () => {
+    try {
+      const response = await reminderApi.getStats()
+      setStats(response.data)
+    } catch (error) {
+      console.error('Failed to fetch reminder stats:', error)
     }
-    fetchStats()
   }, [])
-  
-  useEffect(() => {
-    const fetchReminders = async () => {
-      setIsLoading(true)
-      try {
-        const response = await reminderApi.getAll({ status: filter })
-        setReminders(response.data.reminders || [])
-      } catch (error) {
-        console.error('Failed to fetch reminders:', error)
-      } finally {
-        setIsLoading(false)
+
+  useEffect(() => { refreshStats() }, [refreshStats])
+
+  // Reads one page. It never writes, so it is also what Retry and the refresh after a save call.
+  const loadPage = useCallback(async (status, wanted) => {
+    const request = ++newestRequest.current
+    setIsLoading(true)
+    try {
+      const response = await reminderApi.getAll({ status, page: wanted })
+      if (request !== newestRequest.current) return
+      const lastPage = Math.max(FIRST_PAGE, response.data.pages || FIRST_PAGE)
+      setPageCount(lastPage)
+      setLoadFailed(false)
+      // The last row of the last page was completed or snoozed away: step back to the new last page.
+      if (wanted > lastPage) {
+        setPage(lastPage)
+        return
       }
+      setReminders(response.data.reminders || [])
+      setIsLoading(false)
+    } catch (error) {
+      if (request !== newestRequest.current) return
+      console.error('Failed to fetch reminders:', error)
+      // Rows of another tab or page must not stay on screen as if they were this one's.
+      setReminders([])
+      setLoadFailed(true)
+      setIsLoading(false)
     }
-    
-    fetchReminders()
-  }, [filter])
-  
+  }, [])
+
+  useEffect(() => { loadPage(filter, page) }, [filter, page, loadPage])
+
+  const chooseFilter = (next) => {
+    setFilter(next)
+    setPage(FIRST_PAGE)
+  }
+
+  // After a save that succeeded: a failed refresh is a reading problem, shown as one.
+  const refreshAfterSave = () => Promise.all([loadPage(filter, page), refreshStats()])
+
   const handleComplete = async (id, e, completion = null) => {
     if (e) {
       e.preventDefault()
@@ -53,10 +81,6 @@ export default function Reminders() {
     
     try {
       await reminderApi.complete(id, completion, mutationOptions(reminders.find(r => r.id === id)))
-      setReminders(reminders.filter(r => r.id !== id))
-      // Refresh stats
-      const statsResponse = await reminderApi.getStats()
-      setStats(statsResponse.data)
     } catch (error) {
       console.error('Failed to complete reminder:', error)
       const data = error.response?.data
@@ -74,7 +98,9 @@ export default function Reminders() {
         return handleComplete(id, null, { next_due_mileage: value })
       }
       toast.error(data?.message_key ? t(data.message_key) : data?.error || t('common.error'))
+      return
     }
+    await refreshAfterSave()
   }
   
   const handleSnooze = async (id, days, e) => {
@@ -86,23 +112,23 @@ export default function Reminders() {
     setSnoozingId(id)
     try {
       await reminderApi.snooze(id, days, mutationOptions(reminders.find(r => r.id === id)))
-      toast.success(t('reminders.snoozedSuccess') || `Reminder snoozed for ${days} days`)
-      // Refresh list
-      const response = await reminderApi.getAll({ status: filter })
-      setReminders(response.data.reminders || [])
     } catch (error) {
       console.error('Failed to snooze reminder:', error)
       toast.error(t('reminders.snoozeFailed') || 'Failed to snooze reminder')
-    } finally {
       setSnoozingId(null)
+      return
     }
+    toast.success(t('reminders.snoozedSuccess') || `Reminder snoozed for ${days} days`)
+    setSnoozingId(null)
+    await refreshAfterSave()
   }
   
   const getDueDateLabel = (dateStr) => {
+    if (!dateStr) return { text: t('reminderDetail.dueMileage'), className: 'text-(--color-text-muted)' }
     const date = parseISO(dateStr)
     
     if (isPast(date) && !isToday(date)) {
-      return { text: t('reminders.overdue'), className: 'text-red-500' }
+      return { overdue: true, text: t('reminders.overdue'), className: 'text-red-500' }
     }
     if (isToday(date)) {
       return { text: t('common.today'), className: 'text-amber-500' }
@@ -115,19 +141,6 @@ export default function Reminders() {
       text: formatDistanceToNow(date, { addSuffix: true }),
       className: 'text-(--color-text-muted)'
     }
-  }
-  
-  const getTypeIcon = (type) => {
-    const icons = {
-      service: 'build',
-      insurance: 'shield',
-      tax: 'receipt_long',
-      inspection: 'fact_check',
-      oil_change: 'oil_barrel',
-      tire_rotation: 'tire_repair',
-      custom: 'notifications',
-    }
-    return icons[type] || 'notifications'
   }
   
   const filters = [
@@ -174,7 +187,7 @@ export default function Reminders() {
         {filters.map(f => (
           <button
             key={f.id}
-            onClick={() => setFilter(f.id)}
+            onClick={() => chooseFilter(f.id)}
             className={`flex-1 py-2 rounded-md text-xs font-medium transition-colors ${
               filter === f.id 
                 ? 'bg-(--color-bg-card) text-(--color-accent) shadow-xs' 
@@ -192,6 +205,13 @@ export default function Reminders() {
           {[1, 2, 3, 4].map(i => (
             <div key={i} className="skeleton h-20 rounded-xl" />
           ))}
+        </div>
+      ) : loadFailed ? (
+        <div role="alert" className="card text-sm space-y-3">
+          <p>{t('reminders.listLoadFailed')}</p>
+          <button type="button" className="btn btn-secondary btn-sm min-h-11" onClick={() => loadPage(filter, page)}>
+            {t('common.retry')}
+          </button>
         </div>
       ) : reminders.length === 0 ? (
         <EmptyState
@@ -220,16 +240,16 @@ export default function Reminders() {
               >
                 {/* Icon */}
                 <div className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 ${
-                  isPast(parseISO(reminder.due_date)) && !isToday(parseISO(reminder.due_date))
+                  dueDate.overdue
                     ? 'bg-red-500/10' 
                     : 'bg-(--color-accent)/10'
                 }`}>
                   <span className={`material-icons-outlined icon-sm ${
-                    isPast(parseISO(reminder.due_date)) && !isToday(parseISO(reminder.due_date))
+                    dueDate.overdue
                       ? 'text-red-500' 
                       : 'text-(--color-accent)'
                   }`}>
-                    {getTypeIcon(reminder.type)}
+                    {reminderTypeIcon(reminder.reminder_type)}
                   </span>
                 </div>
                 
@@ -238,7 +258,7 @@ export default function Reminders() {
                   <h3 className="text-sm font-medium truncate">{reminder.title}</h3>
                   <p className="text-2xs text-(--color-text-secondary) truncate">
                     {reminder.vehicle_name || t('reminders.noVehicle') || 'No vehicle'}
-                    {reminder.due_mileage && ` • ${reminder.due_mileage.toLocaleString()} ${reminder.vehicle_distance_unit || 'km'}`}
+                    {reminder.due_mileage != null && ` • ${reminder.due_mileage.toLocaleString()} ${reminder.vehicle_distance_unit || 'km'}`}
                   </p>
                   <p className={`text-2xs mt-0.5 ${dueDate.className}`}>
                     {dueDate.text}
@@ -280,6 +300,22 @@ export default function Reminders() {
             )
           })}
         </div>
+      )}
+
+      {pageCount > FIRST_PAGE && !loadFailed && (
+        <nav aria-label={t('reminders.pages')} className="flex items-center justify-between gap-2 mt-4">
+          <button type="button" className="btn btn-secondary btn-sm min-h-11" disabled={isLoading || page <= FIRST_PAGE}
+            onClick={() => setPage(page - 1)}>
+            {t('common.previous')}
+          </button>
+          <span className="text-xs text-(--color-text-muted)" aria-live="polite">
+            {t('reminders.pageOf', { page, pages: pageCount })}
+          </span>
+          <button type="button" className="btn btn-secondary btn-sm min-h-11" disabled={isLoading || page >= pageCount}
+            onClick={() => setPage(page + 1)}>
+            {t('common.next')}
+          </button>
+        </nav>
       )}
     </div>
   )

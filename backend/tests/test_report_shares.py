@@ -241,6 +241,8 @@ def test_public_pdf_contains_only_shared_aggregates(app, client, user, auth_head
     assert body['vehicles'] == [{'name': 'Șofer & Público <Family>', 'make': 'Ford', 'model': 'Focus'}]
     assert body['entry_counts']['total'] == 6
     assert body['totals']['grand_total'] == pytest.approx(233.31)
+    assert body['rate_status'] == 'not_needed' and body['rates_as_of'] is None
+    assert 'exchange rates' not in text
     assert body['period_label'] in text and body['start_date'] in text and body['end_date'] in text
     assert body['label'] in text and body['currency'] in text and 'Șofer & Público <Family>' in text
     for category in ('fuel', 'service', 'repair', 'tax', 'parking', 'insurance'):
@@ -316,7 +318,8 @@ def test_future_summary_fields_do_not_expand_disclosure(client, private_canary_r
     _, _, text = public_pdf(client, token)
     assert 'FUTURE_PRIVATE_gc006' not in json.dumps(body) and 'FUTURE_PRIVATE_gc006' not in text
     assert set(body) == {'basis', 'basis_label', 'as_of', 'period_label','start_date','end_date','vehicle_count','vehicles',
-        'entry_counts','totals','currency','display_currency','converted','fx_applied','label','app_name','expires_at'}
+        'entry_counts','totals','currency','display_currency','converted','fx_applied','rate_status','rates_as_of',
+        'label','app_name','expires_at'}
     assert set(body['vehicles'][0]) == {'name','make','model'}
 
 
@@ -365,15 +368,41 @@ def test_empty_expenses_keep_zero_counts_in_public_pdf(app, client, auth_headers
     assert re.search(r'Grand total\s+0\s+0\.00', text)
 
 
-@pytest.mark.parametrize('available', [True, False])
-def test_public_pdf_currency_flags_match_json(client, private_canary_report, monkeypatch, available):
-    rates = {'EUR': 1, 'GBP': .8} if available else {'EUR': 1}
+@pytest.mark.parametrize('status, phrase', [
+    ('fresh', 'recent exchange rates'),
+    ('stale', 'outdated exchange rates'),
+    ('fallback', 'fallback exchange rates'),
+    ('missing', 'Partial totals:'),
+])
+def test_report_currency_labels_match_json_and_pdfs(
+        client, auth_headers, private_canary_report, monkeypatch, status, phrase):
+    from app.services.exchange_rates import RateSnapshot
+
+    available = status != 'missing'
+    dated = status in ('fresh', 'stale')
+    rates = RateSnapshot(rates={'GBP': .8} if available else {},
+                         status=status if available else 'fallback',
+                         fetched_at=1700000000 if dated else None)
     monkeypatch.setattr('app.services.currency.get_rates_cached', lambda *args: rates)
     row = ServiceEntry.query.filter_by(vehicle_id=private_canary_report['vehicle_id']).one()
     row.currency = 'EUR'; db.session.commit()
     token = private_canary_report['share']['token']
     body = client.get(f'/api/reports/shared/{token}').json
-    _, _, text = public_pdf(client, token)
+    request = {'vehicle_ids': [row.vehicle_id], 'period': 'custom', 'year': 2026, 'month': 6}
+    headers = auth_headers(private_canary_report['owner_id'])
+    preview = client.post('/api/reports/preview', headers=headers, json=request).json
+    _, _, public_text = public_pdf(client, token)
+    private = client.post('/api/reports/generate', headers=headers, json=request)
+    assert private.status_code == 200
+    private_text = '\n'.join(p.extract_text() or '' for p in PdfReader(BytesIO(private.data)).pages)
+    assert body['rate_status'] == preview['rate_status'] == status
+    assert body['rates_as_of'] == preview['rates_as_of']
+    assert bool(body['rates_as_of']) is dated
     assert body['fx_applied'] is True and body['converted'] is available
-    assert f'{body["totals"]["grand_total"]:,.2f}' in text
-    assert ('Partial totals:' in text) is (not available)
+    assert body['totals'] == preview['totals']
+    assert body['totals']['service'] == (17.78 if available else 0)
+    for text in (public_text, private_text):
+        assert phrase in text
+        assert 'Current exchange rates' not in text
+        assert f'{body["totals"]["grand_total"]:,.2f}' in text
+        assert ('Partial totals:' in text) is (not available)

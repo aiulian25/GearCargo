@@ -1,7 +1,14 @@
 """Manual workshop planning; money and receipts remain existing Entry records."""
+from sqlalchemy import event
+
 from app import db
+from app.models.repair import RepairEntry
+from app.models.service import ServiceEntry
+from app.models.todo import Todo
 from app.utils.revisions import next_revision
 from app.utils.timeutils import utc_naive_now, isoformat_utc
+
+WORKSHOP_VERSION = 1
 
 
 class Appointment(db.Model):
@@ -82,3 +89,26 @@ class AppointmentExpense(db.Model):
         return {'id': self.id, 'entry_id': self.entry_id, 'type': self.entry.type,
             'title': self.entry.title, 'amount': float(self.entry.amount) if self.entry.amount is not None else None,
             'currency': self.entry.currency, 'date': self.entry.date.isoformat()}
+
+
+# SQLite installations without foreign-key actions can reuse deleted IDs.
+# Mirror the link constraints in the same transaction, keeping visit history.
+@event.listens_for(Todo, 'after_delete')
+def _unlink_deleted_todo(mapper, connection, todo):
+    if connection.dialect.name == 'sqlite':
+        connection.execute(AppointmentTask.__table__.update().where(
+            AppointmentTask.user_id == todo.user_id, AppointmentTask.todo_id == todo.id,
+        ).values(todo_id=None))
+
+
+@event.listens_for(ServiceEntry, 'after_delete')
+@event.listens_for(RepairEntry, 'after_delete')
+def _unlink_deleted_entry(mapper, connection, entry):
+    if connection.dialect.name == 'sqlite':
+        connection.execute(AppointmentExpense.__table__.delete().where(
+            AppointmentExpense.user_id == entry.user_id, AppointmentExpense.entry_id == entry.id,
+        ))
+        if isinstance(entry, ServiceEntry):
+            connection.execute(AppointmentTask.__table__.update().where(
+                AppointmentTask.user_id == entry.user_id, AppointmentTask.service_id == entry.id,
+            ).values(service_id=None))

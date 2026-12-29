@@ -53,6 +53,10 @@ operations. Status persists across restarts and does not require Redis.
   changes retain queue identity. Credentials remain encrypted in account settings
   and are read only when claiming work; jobs contain no credentials or URLs.
   Provider failures shown in status and application logs use generic messages.
+- The last source can be removed too. Settings asks first, then saves an empty
+  source list with sync switched off; nothing changes until that is confirmed,
+  and a failed request leaves the list as it was. Switching sync off instead
+  keeps the source and its waiting changes.
 
 ## Migration, operation and rollback
 
@@ -78,3 +82,21 @@ Before downgrading, stop consumers, retain a full database backup and resolve or
 export outstanding queue/tombstone state. The migration downgrade drops the
 queue, losing pending deliveries. Older application versions restore the former
 best-effort calendar behavior; a downgrade cannot undo remote writes.
+
+## Calendar subscription (ICS link)
+
+The subscription link in Settings is separate from CalDAV sync. It is a
+read-only feed that a calendar app fetches, valid for 90 days and revocable.
+
+It contains reminders only, and only those the owner chose: a reminder is in
+the feed when **Show in my calendar subscription** is ticked on it
+(`calendar_sync`), it has a date, it is not completed and its vehicle is not
+archived. The choice is off for a new reminder. The next occurrence of a
+repeating reminder keeps the choice of the one it follows.
+
+Settings shows how many reminders the subscription has and, when some pending
+dated reminders are not in it, a button to add them (`POST /api/calendar/sync-all`).
+That button changes only reminders that are not included yet. `GET
+/api/calendar/sync-status` returns `in_subscription` and `can_be_added`.
+Revoking the link stops every link issued before; the choices on the reminders
+stay.

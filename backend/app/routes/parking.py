@@ -12,10 +12,13 @@ from sqlalchemy.orm import selectinload
 
 from app import db
 from app.models import Vehicle, ParkingEntry
+from app.models.parking import PERMIT_PARKING_TYPES
 from app.routes.auth import token_required
+from app.routes.reviewed_receipt import expense_source
 from app.services.calendar_service import sync_entry_to_calendar_safe
 from app.utils.entryparse import (
-    InvalidFieldError, invalid_field_response, parse_amount, parse_iso_date,
+    InvalidFieldError, check_plausible_date, invalid_field_response, parse_amount,
+    parse_currency_code, parse_iso_date,
 )
 from app.utils.timeutils import utc_today
 
@@ -76,13 +79,20 @@ def create_parking_entry(current_user):
     """Create a new parking entry."""
     data = request.get_json()
     
-    vehicle = Vehicle.query.filter_by(
-        id=data.get('vehicle_id'),
-        user_id=current_user.id
-    ).first()
-    
-    if not vehicle:
-        return jsonify({'error': 'Vehicle not found'}), 404
+    vehicle, receipt, error = expense_source(current_user.id, data)
+    if error:
+        return error
+    reviewed = receipt is not None
+    if reviewed and not data.get('parking_type'):
+        return jsonify({'error': 'Select a parking type.'}), 400
+
+    # A form may retain fields from a previous selection. A reviewed one-off
+    # must never seed a permit reminder or a recurring payment.
+    allow_permit = not reviewed or data['parking_type'] in ('monthly', 'permit')
+    is_recurring = data.get('recurring', False)
+    if reviewed:
+        is_recurring = allow_permit and is_recurring is True
+    recurrence_type = data.get('recurrence_type') if not reviewed or is_recurring else None
     
     # Every parse below raises InvalidFieldError on malformed input, caught once
     # at the end of the block — a bad date used to escape as a 500.
@@ -102,26 +112,38 @@ def create_parking_entry(current_user):
 
         # Parse permit expiry
         permit_expires = None
-        if data.get('permit_valid_until'):
+        if allow_permit and data.get('permit_valid_until'):
             permit_expires = parse_iso_date(data['permit_valid_until'])
-        elif data.get('permit_expires'):
+        elif allow_permit and data.get('permit_expires'):
             permit_expires = parse_iso_date(data['permit_expires'])
 
-        amount = parse_amount(
-            data.get('total_cost') or data.get('cost') or data.get('amount') or 0)
+        if reviewed:
+            amount = parse_amount(data.get('amount', data.get('total_cost', data.get('cost'))))
+            currency = parse_currency_code(data['currency'])
+            if amount <= 0:
+                return jsonify({'error': 'Check the reviewed parking total.'}), 400
+            if permit_expires:
+                # The legacy permit_valid_until alias also needs bounds before date arithmetic.
+                check_plausible_date(permit_expires)
+                if permit_expires < entry_date:
+                    return jsonify({'error': 'Permit expiry precedes the parking payment.'}), 400
+            if is_recurring and (not permit_expires or
+                                 recurrence_type not in ('weekly', 'monthly', 'quarterly', 'annual')):
+                return jsonify({'error': 'Select a renewal frequency and permit expiry.'}), 400
+        else:
+            amount = parse_amount(
+                data.get('total_cost') or data.get('cost') or data.get('amount') or 0)
+            currency = data.get('currency') or current_user.chosen_currency
 
         # Parse next due date for recurring
         next_due_date = None
-        if data.get('next_due_date'):
+        if not reviewed and data.get('next_due_date'):
             next_due_date = parse_iso_date(data['next_due_date'])
     except InvalidFieldError as invalid:
         payload, status = invalid_field_response(invalid)
         return jsonify(payload), status
 
-    is_recurring = data.get('recurring', False)
-    recurrence_type = data.get('recurrence_type')
-
-    # An explicit next_due_date from the client wins; otherwise derive it. Uses
+    # Only ordinary entries accept a client next_due_date. Otherwise derive it using
     # the shared helper the generator uses — the old inline chain fell through
     # to "annual" for the 'quarterly' option the form offers, scheduling a
     # quarterly permit's first renewal nine months late.
@@ -134,7 +156,7 @@ def create_parking_entry(current_user):
         vehicle_id=vehicle.id,
         date=entry_date,
         amount=amount,
-        currency=data.get('currency') or current_user.chosen_currency,
+        currency=currency,
         title=data.get('location_name') or data.get('location'),
         description=data.get('notes'),
         parking_type=data.get('parking_type', 'hourly'),
@@ -147,7 +169,7 @@ def create_parking_entry(current_user):
         recurrence_type=recurrence_type,
         next_due_date=next_due_date,
         reminder_days=data.get('reminder_days', 7),
-        permit_number=data.get('permit_number'),
+        permit_number=data.get('permit_number') if allow_permit else None,
         permit_expires=permit_expires,
         notes=data.get('notes'),
         # Fines (F14) — default a fine to 'pending' so it surfaces as unpaid
@@ -157,6 +179,8 @@ def create_parking_entry(current_user):
                      or ('pending' if data.get('parking_type') == 'fine' else None)),
     )
     
+    if reviewed:
+        entry.attachments.append(receipt)
     db.session.add(entry)
     commit_mutation()
 
@@ -421,7 +445,7 @@ def get_active_permits(current_user):
         active_vehicle_condition(ParkingEntry),
         Vehicle.user_id == current_user.id,
         db.or_(
-            ParkingEntry.parking_type.in_(('permit', 'subscription', 'monthly')),
+            ParkingEntry.parking_type.in_(PERMIT_PARKING_TYPES),
             ParkingEntry.permit_expires.isnot(None),
         ),
         db.or_(

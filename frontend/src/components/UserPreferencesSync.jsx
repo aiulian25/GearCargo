@@ -13,34 +13,24 @@ import { AccountCurrencyScope, useLanguage } from '../contexts/LanguageContext'
 export default function UserPreferencesSync({ children }) {
   const { user, isAuthenticated } = useAuth()
   const { loadThemeFromUser } = useTheme()
-  const { language, isLoaded, loadLanguageFromUser } = useLanguage()
-  const lastSyncedPreferences = useRef(null)
-
-  // Sync preferences when user logs in or user data changes
-  useEffect(() => {
-    // Apply the profile after local preference loading, so a stale local read cannot override it.
-    if (isAuthenticated && user && isLoaded) {
-      const previous = lastSyncedPreferences.current
-      // Sync theme from user data
-      if (user.theme && previous?.id !== user.id) {
-        loadThemeFromUser(user)
-      }
-      
-      // Sync language from user data
-      if (user.language && (previous?.id !== user.id || previous?.language !== user.language)) {
-        loadLanguageFromUser(user)
-      }
-      
-      lastSyncedPreferences.current = { id: user.id, language: user.language }
-    }
-    
-    // Reset when logged out
-    if (!isAuthenticated) {
-      lastSyncedPreferences.current = null
-    }
-  }, [user, isAuthenticated, isLoaded, loadThemeFromUser, loadLanguageFromUser])
-  
+  const { language, loadLanguageFromUser } = useLanguage()
   const preferences = isAuthenticated ? user : null
+  const lastThemeUser = useRef(null)
+
+  // A newly arrived profile supersedes even a pending local read. Waiting for
+  // that read could replay the old profile after the user picks a language.
+  const profileLanguage = preferences?.language
+  useEffect(() => {
+    if (profileLanguage) loadLanguageFromUser({ language: profileLanguage })
+  }, [preferences?.id, profileLanguage, loadLanguageFromUser])
+
+  useEffect(() => {
+    if (preferences?.theme && lastThemeUser.current !== preferences.id) {
+      loadThemeFromUser(preferences)
+    }
+    lastThemeUser.current = preferences?.id
+  }, [preferences, loadThemeFromUser])
+
   return <AccountCurrencyScope currencyCode={preferences?.currency}>
     <DateFormatProvider language={language} dateFormat={preferences?.date_format} timezone={preferences?.timezone}>
       {children}

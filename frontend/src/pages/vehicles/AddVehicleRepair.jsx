@@ -1,15 +1,14 @@
 import { localDate } from '../../utils/dateFormat'
 import useExpenseNavigation from '../../hooks/useExpenseNavigation'
-import { readPrivateNavigationState } from '../../utils/privateNavigation'
-import toast from 'react-hot-toast'
 import { saveExpenseWithReceipt } from '../../utils/receiptExpense'
-import { useMutationIntent } from '../../hooks/useMutationIntent'
+import VehicleRecordForm from '../../components/vehicles/VehicleRecordForm'
 import { useState, useEffect } from 'react'
-import { useParams, useSearchParams, useLocation } from 'react-router-dom'
+import useInvoiceReview from '../../hooks/useInvoiceReview'
+import { InvoiceSource, InvoiceConfirmation } from '../../components/vehicles/InvoiceReview'
 import { isOfflineWriteError, announceOfflineSaved } from '../../utils/offlineWrite'
 import { useForm, useWatch } from 'react-hook-form'
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges'
-import { repairApi, vehicleApi } from '../../services/api'
+import { repairApi } from '../../services/api'
 import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import { normalizeDistanceUnit } from '../../utils/fuelEconomy'
 import ReceiptUpload from '../../components/ReceiptUpload'
@@ -35,135 +34,80 @@ const Icons = {
 }
 
 export default function AddVehicleRepair() {
-  const mutation = useMutationIntent()
-  const { id: vehicleId } = useParams()
-  const [searchParams] = useSearchParams()
-  const editId = searchParams.get('edit')
+  return <VehicleRecordForm acceptReceipt="repair" form={RepairForm} getRecord={repairApi.get} />
+}
+
+function RepairForm({ vehicleId, editId, vehicle, entry, mutation, prefill, owner }) {
   const isEditMode = !!editId
   const navigate = useExpenseNavigation(vehicleId)
   const { t } = useTranslation()
   const { currency, symbolFor } = useCurrency()
   
-  const [vehicle, setVehicle] = useState(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState('')
-  const [isLoading, setIsLoading] = useState(true)
   const [receiptFile, setReceiptFile] = useState(null)
-  const [existingAttachments, setExistingAttachments] = useState([])
-  const [selectedRepairTypes, setSelectedRepairTypes] = useState([])
-  const [uploadedAttachmentId, setUploadedAttachmentId] = useState(null)
-  
-  const { register, handleSubmit, formState: { errors, isDirty }, setValue, control, reset, watch } = useForm({
+  const [selectedRepairTypes, setSelectedRepairTypes] = useState(() =>
+    entry?.repair_types?.length ? entry.repair_types : entry?.repair_type ? [entry.repair_type] : [])
+  const receipt = prefill?.receipt
+  const review = useInvoiceReview(receipt, owner, navigate)
+  const [uploadedAttachmentId, setUploadedAttachmentId] = useState(receipt?.attachmentId ?? null)
+
+  const { register, handleSubmit, formState: { errors, isDirty }, setValue, control, watch } = useForm({
     defaultValues: {
-      date: localDate(),
-      mileage: '',
-      description: '',
-      root_cause: '',
-      parts_cost: '',
-      labor_cost: '',
-      labor_hours: '',
-      total_cost: '',
-      currency: currency.code,
-      shop_name: '',
-      notes: '',
-      warranty_months: '',
-      warranty_km: '',
-      warranty_covered: false,
+      date: entry?.date?.split('T')[0] || prefill?.date || (receipt ? '' : localDate()),
+      mileage: entry?.odometer ?? '',
+      description: entry?.description || (receipt && prefill.repairDescription) || '',
+      root_cause: entry?.root_cause || '',
+      parts_cost: entry?.parts_cost ?? '',
+      labor_cost: entry?.labor_cost ?? '',
+      labor_hours: entry?.labor_hours ?? '',
+      total_cost: entry?.amount ?? prefill?.amount ?? '',
+      currency: entry?.currency || prefill?.currency || currency.code,
+      shop_name: entry?.garage_name || entry?.provider || prefill?.vendor || '',
+      notes: entry?.notes || '',
+      warranty_months: entry?.warranty_months ?? '',
+      warranty_km: entry?.warranty_km ?? '',
+      warranty_covered: entry?.under_warranty || false,
     }
   })
   const entryCurrencySymbol = symbolFor(watch('currency'))
   
+  const fieldError = name => receipt && errors[name] && (
+    <p role="alert" className="text-xs text-red-500 mt-1">{errors[name].message}</p>
+  )
+
   // Watch parts_cost and labor_cost for auto-calculation
   const partsCost = useWatch({ control, name: 'parts_cost' })
   const laborCost = useWatch({ control, name: 'labor_cost' })
   
-  // Auto-calculate total cost
+  // Opening a saved record must preserve its total, including any adjustments.
   useEffect(() => {
+    if (receipt) return
+    if (entry && partsCost === (entry.parts_cost ?? '') && laborCost === (entry.labor_cost ?? '')) return
     const parts = parseFloat(partsCost) || 0
     const labor = parseFloat(laborCost) || 0
     if (parts > 0 || labor > 0) {
       setValue('total_cost', (parts + labor).toFixed(2))
     }
-  }, [partsCost, laborCost, setValue])
-  
-  useEffect(() => {
-    const fetchData = async () => {
-      try {
-        const response = await vehicleApi.getById(vehicleId)
-        setVehicle(response.data)
-        
-        // If edit mode, fetch the entry
-        if (isEditMode) {
-          const entryRes = await repairApi.get(editId)
-          const entry = entryRes.data
-          mutation.capture(entry)
-          
-          reset({
-            date: entry.date ? entry.date.split('T')[0] : localDate(),
-            mileage: entry.odometer || '',
-            description: entry.description || '',
-            root_cause: entry.root_cause || '',
-            parts_cost: entry.parts_cost || '',
-            labor_cost: entry.labor_cost || '',
-            labor_hours: entry.labor_hours ?? '',
-            total_cost: entry.amount || '',
-            currency: entry.currency || currency.code,
-            shop_name: entry.garage_name || entry.provider || '',
-            notes: entry.notes || '',
-            warranty_months: entry.warranty_months ?? '',
-            warranty_km: entry.warranty_km ?? '',
-            warranty_covered: entry.under_warranty || false,
-          })
-          
-          // Restore multi-select repair types
-          if (entry.repair_types && entry.repair_types.length > 0) {
-            setSelectedRepairTypes(entry.repair_types)
-          } else if (entry.repair_type) {
-            setSelectedRepairTypes([entry.repair_type])
-          }
-          
-        }
-      } catch (error) {
-        console.error('Failed to fetch data:', error)
-        navigate('/vehicles')
-      } finally {
-        setIsLoading(false)
-      }
-    }
-    
-    fetchData()
-  }, [vehicleId, editId, isEditMode, navigate, reset, mutation, currency.code])
-
-  // Opened from a bank statement row: start from its date, amount, currency and vendor.
-  const location = useLocation()
-  useEffect(() => {
-    const st = readPrivateNavigationState(location.state)
-    if (!st || isEditMode) return
-    const d = st.prefill || {}
-    if (d.date) setValue('date', d.date, { shouldDirty: true })
-    if (d.currency) setValue('currency', d.currency, { shouldDirty: true })
-    if (d.amount != null) setValue('total_cost', String(d.amount), { shouldDirty: true })
-    if (d.vendor) setValue('shop_name', d.vendor, { shouldDirty: true })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [partsCost, laborCost, setValue, entry, receipt])
 
   const [typesDirty, setTypesDirty] = useState(false)
-  const markSaved = useUnsavedChanges(isDirty || receiptFile || uploadedAttachmentId || typesDirty)
+  const markSaved = useUnsavedChanges(isDirty || prefill || receiptFile || uploadedAttachmentId || typesDirty)
 
   const onSubmit = async (data) => {
-    setIsSubmitting(true)
-    setError('')
-    
-    // Additional frontend validation
+    // Validate multi-select repair types
     if (selectedRepairTypes.length === 0) {
       setError(t('addRepair.repairTypeRequired') || 'Repair type is required')
-      setIsSubmitting(false)
       return
     }
-    
+    if (!review.beginSave()) return
+    setIsSubmitting(true)
+    setError('')
+
     try {
       const payload = {
         ...data,
+        ...review.link,
         vehicle_id: parseInt(vehicleId),
         repair_types: selectedRepairTypes,
         repair_type: selectedRepairTypes[0],
@@ -179,9 +123,8 @@ export default function AddVehicleRepair() {
       }
       
       if (receiptFile || uploadedAttachmentId) {
-        const result = await saveExpenseWithReceipt({ resource: 'repairs', editId,
+        await saveExpenseWithReceipt({ resource: 'repairs', editId,
           payload, config: mutation.options(), file: receiptFile, attachmentId: uploadedAttachmentId })
-        if (result.receiptPending) toast(t('pwa.sync.receipts.savedPending'), { duration: 8000 })
       } else if (isEditMode) {
         await repairApi.update(editId, payload, mutation.options())
       } else {
@@ -202,7 +145,10 @@ export default function AddVehicleRepair() {
       // language; the repair-type 400 still identifies itself by its text.
       const data = err.response?.data
       const backendError = data?.error || ''
-      if (data?.message_key) {
+      review.unlock()
+      if (err.message === 'RECEIPT_ALREADY_QUEUED') {
+        setError(t('receiptReview.pending'))
+      } else if (data?.message_key) {
         setError(t(data.message_key) || backendError || t('addRepair.error'))
       } else if (backendError.toLowerCase().includes('repair type')) {
         setError(t('addRepair.repairTypeRequired') || 'Repair type is required')
@@ -242,22 +188,15 @@ export default function AddVehicleRepair() {
   ]
 
   const distUnit = normalizeDistanceUnit(vehicle?.distance_unit) === 'miles' ? 'mi' : 'km'
+  const selectedTypeClass = receipt
+    ? 'bg-(--color-accent) text-white border-(--color-accent)'
+    : 'bg-(--color-primary) text-white border-(--color-primary)'
 
-  if (isLoading) {
-    return (
-      <div className="p-4">
-        <div className="skeleton h-12 rounded-xl mb-4" />
-        <div className="skeleton h-40 rounded-xl mb-4" />
-        <div className="skeleton h-40 rounded-xl" />
-      </div>
-    )
-  }
-  
   return (
     <div className="pb-4">
       {/* Header */}
       <div className="bg-(--color-bg-card) border-b border-(--color-border) px-4 py-3 flex items-center gap-3">
-        <button aria-label={t('common.close')} onClick={() => navigate(-1)} className="btn-icon">
+        <button aria-label={t('common.close')} onClick={review.close} disabled={!!receipt && isSubmitting} className="btn-icon">
           {Icons.close}
         </button>
         <div className="flex-1">
@@ -266,18 +205,19 @@ export default function AddVehicleRepair() {
           </h1>
           <p className="text-xs text-(--color-text-secondary)">{vehicle?.name}</p>
         </div>
-        <button 
+        {!receipt && <button
           onClick={handleSubmit(onSubmit)}
           disabled={isSubmitting}
           className="btn btn-primary btn-sm"
         >
           {isSubmitting ? Icons.spinner : (t('common.save') || 'Save')}
-        </button>
+        </button>}
       </div>
       
-      <form onSubmit={handleSubmit(onSubmit)} className="p-4 space-y-4">
-        {error && (
-          <div className="bg-red-500/10 border border-red-500/20 text-red-500 px-4 py-3 rounded-xl text-sm">
+      <form onSubmit={handleSubmit(onSubmit)} className="p-4 space-y-4"
+        onChange={review.onChange}>
+        {error && !receipt && (
+          <div role="alert" className="bg-red-500/10 border border-red-500/20 text-red-500 px-4 py-3 rounded-xl text-sm">
             {error}
           </div>
         )}
@@ -295,6 +235,9 @@ export default function AddVehicleRepair() {
           </div>
         </div>
         
+        {receipt && <InvoiceSource prefill={prefill} />}
+
+        <fieldset className="min-w-0 space-y-4" disabled={!!receipt && isSubmitting}>
         {/* Repair Details */}
         <div className="card space-y-4">
           <div className="grid grid-cols-2 gap-3">
@@ -305,9 +248,13 @@ export default function AddVehicleRepair() {
               <input
                 id="date"
                 type="date"
-                {...register('date', { required: t('addRepair.dateRequired') || 'Date is required' })}
+                {...register('date', {
+                  required: t('addRepair.dateRequired') || 'Date is required',
+                  ...review.rules.date,
+                })}
                 className="input"
               />
+              {fieldError('date')}
             </div>
             
             <div>
@@ -317,10 +264,11 @@ export default function AddVehicleRepair() {
               <input
                 id="mileage"
                 type="number" inputMode="decimal"
-                {...register('mileage')}
+                {...register('mileage', review.rules.mileage)}
                 className="input"
-                placeholder="0"
+                placeholder={receipt ? t('addRepair.optional') : '0'}
               />
+              {fieldError('mileage')}
             </div>
           </div>
           
@@ -338,7 +286,12 @@ export default function AddVehicleRepair() {
                   <button
                     key={type.value}
                     type="button"
+                    aria-pressed={isSelected}
                     onClick={() => {
+                      if (receipt) {
+                        review.setConfirmed(false)
+                        setError('')
+                      }
                       setTypesDirty(true)
                       setSelectedRepairTypes(prev =>
                         prev.includes(type.value)
@@ -346,9 +299,9 @@ export default function AddVehicleRepair() {
                           : [...prev, type.value]
                       )
                     }}
-                    className={`px-3 py-1.5 rounded-full text-sm font-medium border transition-all ${
+                    className={`px-3 py-1.5 rounded-full text-sm font-medium border transition-all ${receipt ? 'min-h-11' : ''} ${
                       isSelected
-                        ? 'bg-(--color-primary) text-white border-(--color-primary)'
+                        ? selectedTypeClass
                         : 'bg-(--color-bg-tertiary) text-(--color-text-secondary) border-(--color-border) hover:border-(--color-primary) hover:text-(--color-primary)'
                     }`}
                   >
@@ -373,13 +326,16 @@ export default function AddVehicleRepair() {
             </label>
             <textarea
               id="description"
-              {...register('description', { required: t('addRepair.descRequired') || 'Description is required' })}
+              {...register('description', {
+                required: t('addRepair.descRequired') || 'Description is required',
+                validate: value => !receipt || !!value.trim() || t('addRepair.descRequired'),
+              })}
               className="input resize-none"
               rows={3}
               placeholder={t('addRepair.descPlaceholder') || 'What was repaired...'}
             />
             {errors.description && (
-              <p className="text-xs text-red-500 mt-1">{errors.description.message}</p>
+              <p role="alert" className="text-xs text-red-500 mt-1">{errors.description.message}</p>
             )}
           </div>
 
@@ -413,10 +369,11 @@ export default function AddVehicleRepair() {
                 id="parts_cost"
                 type="number" inputMode="decimal"
                 step="0.01"
-                {...register('parts_cost')}
+                {...register('parts_cost', review.rules.parts_cost)}
                 className="input"
                 placeholder="0.00"
               />
+              {fieldError('parts_cost')}
             </div>
             
             <div>
@@ -427,25 +384,27 @@ export default function AddVehicleRepair() {
                 id="labor_cost"
                 type="number" inputMode="decimal"
                 step="0.01"
-                {...register('labor_cost')}
+                {...register('labor_cost', review.rules.labor_cost)}
                 className="input"
                 placeholder="0.00"
               />
+              {fieldError('labor_cost')}
             </div>
           </div>
           
           <div>
             <label htmlFor="total_cost" className="block text-xs text-(--color-text-muted) mb-1">
-              {t('addRepair.totalCost') || 'Total Cost'} ({entryCurrencySymbol})
+              {t('addRepair.totalCost') || 'Total Cost'} ({entryCurrencySymbol}){receipt && ' *'}
             </label>
             <input
               id="total_cost"
               type="number" inputMode="decimal"
               step="0.01"
-              {...register('total_cost')}
+              {...register('total_cost', review.rules.total_cost)}
               className="input"
               placeholder="0.00"
             />
+            {fieldError('total_cost')}
           </div>
 
           {/* F56 — labor hours (structured; was only expressible in notes) */}
@@ -457,10 +416,11 @@ export default function AddVehicleRepair() {
               id="labor_hours"
               type="number" inputMode="decimal"
               step="0.5" min="0"
-              {...register('labor_hours')}
+              {...register('labor_hours', review.rules.labor_hours)}
               className="input"
               placeholder="0"
             />
+            {fieldError('labor_hours')}
           </div>
         </div>
 
@@ -478,10 +438,11 @@ export default function AddVehicleRepair() {
               <input
                 id="warranty_months"
                 type="number" inputMode="numeric" min="0"
-                {...register('warranty_months')}
+                {...register('warranty_months', review.rules.warranty_months)}
                 className="input"
                 placeholder={t('addRepair.optional') || 'Optional'}
               />
+              {fieldError('warranty_months')}
             </div>
 
             <div>
@@ -491,10 +452,11 @@ export default function AddVehicleRepair() {
               <input
                 id="warranty_km"
                 type="number" inputMode="numeric" min="0"
-                {...register('warranty_km')}
+                {...register('warranty_km', review.rules.warranty_km)}
                 className="input"
                 placeholder={t('addRepair.optional') || 'Optional'}
               />
+              {fieldError('warranty_km')}
             </div>
           </div>
 
@@ -525,6 +487,7 @@ export default function AddVehicleRepair() {
             </label>
             <input
               id="shop_name"
+              maxLength={receipt ? 100 : undefined}
               type="text"
               {...register('shop_name')}
               className="input"
@@ -546,8 +509,12 @@ export default function AddVehicleRepair() {
           </div>
         </div>
         
+        {receipt && <InvoiceConfirmation kind={receipt.kind} review={review} error={error}
+          busy={isSubmitting} spinner={Icons.spinner} />}
+        </fieldset>
+
         {/* Receipt Upload + OCR Scan Banner */}
-        <div className="card">
+        {!receipt && <div className="card">
           <ReceiptUpload
             durableDraft
             selectedFile={receiptFile}
@@ -561,7 +528,7 @@ export default function AddVehicleRepair() {
             vehicleId={parseInt(vehicleId)}
             onUploadComplete={(id) => setUploadedAttachmentId(id)}
           />
-        </div>
+        </div>}
       </form>
     </div>
   )

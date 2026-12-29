@@ -11,6 +11,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useTranslation } from '../../contexts/LanguageContext'
 import { checklistApi } from '../../services/api'
+import VehicleInspections from './VehicleInspections'
 
 // SVG Icons
 const Icons = {
@@ -140,6 +141,7 @@ function ChecklistItem({ item, checklistId, onToggle, onRemove, t }) {
     <div className="flex items-center gap-2">
       <button
         onClick={handleToggle}
+        aria-pressed={item.completed}
         disabled={isLoading}
         className={`
           flex-1 min-w-0 flex items-center gap-3 p-3 rounded-lg transition-all duration-200
@@ -223,6 +225,7 @@ function ChecklistCard({ checklist, onToggleItem, onReset, onDismiss, onAddItem,
       {/* Header */}
       <button
         onClick={() => setIsExpanded(!isExpanded)}
+        aria-expanded={isExpanded}
         className="w-full p-4 flex items-center gap-3 touch-manipulation"
       >
         <div className={`w-10 h-10 rounded-xl ${config.bgColor} flex items-center justify-center ${config.color}`}>
@@ -403,12 +406,13 @@ function ChecklistCard({ checklist, onToggleItem, onReset, onDismiss, onAddItem,
 }
 
 // Main Component
-export default function SeasonalChecklists({ compact = false, showOnlyInSeason = true }) {
+export default function SeasonalChecklists({ compact = false, showOnlyInSeason = true, garage }) {
   const { t } = useTranslation()
   const [checklists, setChecklists] = useState([])
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState(null)
   const [showDismissed, setShowDismissed] = useState(false)
+  const [supportsInspections, setSupportsInspections] = useState(false)
   
   // Fetch checklists from API
   const fetchChecklists = useCallback(async () => {
@@ -416,7 +420,9 @@ export default function SeasonalChecklists({ compact = false, showOnlyInSeason =
       setIsLoading(true)
       setError(null)
       const response = await checklistApi.getChecklists()
-      setChecklists(response.data.checklists || [])
+      if (!Array.isArray(response.data?.checklists)) throw new Error('Missing checklists')
+      setChecklists(response.data.checklists)
+      setSupportsInspections(response.data.inspection_version === 1)
     } catch (err) {
       console.error('Failed to load checklists:', err)
       setError(t('seasonalChecklists.loadError'))
@@ -546,6 +552,7 @@ export default function SeasonalChecklists({ compact = false, showOnlyInSeason =
   if (isLoading) {
     return (
       <div className="space-y-3">
+        <p role="status" className="sr-only">{t('seasonalChecklists.title')} — {t('common.loading')}</p>
         {[1, 2].map(i => (
           <div key={i} className="skeleton h-24 rounded-xl" />
         ))}
@@ -556,7 +563,7 @@ export default function SeasonalChecklists({ compact = false, showOnlyInSeason =
   if (error) {
     return (
       <div className="card p-4 text-center">
-        <p className="text-sm text-red-400">{error}</p>
+        <p role="alert" className="text-sm text-red-400">{error}</p>
         <button
           onClick={fetchChecklists}
           className="mt-2 text-sm text-(--color-accent) hover:underline"
@@ -567,8 +574,7 @@ export default function SeasonalChecklists({ compact = false, showOnlyInSeason =
     )
   }
   
-  if (visibleChecklists.length === 0 && !showDismissed) {
-    return (
+  const accountLists = visibleChecklists.length === 0 && !showDismissed ? (
       <div className="card p-6 text-center">
         <div className="w-12 h-12 rounded-full bg-green-500/10 flex items-center justify-center mx-auto mb-3">
           <span className="text-green-500">{Icons.check}</span>
@@ -585,10 +591,7 @@ export default function SeasonalChecklists({ compact = false, showOnlyInSeason =
           </button>
         )}
       </div>
-    )
-  }
-  
-  return (
+  ) : (
     <div className="space-y-4">
       {/* Header */}
       <div className="flex items-center justify-between">
@@ -650,4 +653,8 @@ export default function SeasonalChecklists({ compact = false, showOnlyInSeason =
       )}
     </div>
   )
+
+  return supportsInspections && !compact && !showOnlyInSeason
+    ? <VehicleInspections garage={garage} checklists={checklists}>{accountLists}</VehicleInspections>
+    : accountLists
 }

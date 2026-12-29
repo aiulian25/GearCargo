@@ -34,3 +34,14 @@ export function announceFuelWarnings(warnings, t, unit) {
       { duration: FUEL_WARNING_TOAST_DURATION_MS, icon: FUEL_WARNING_TOAST_ICON })
   }
 }
+
+// Older cached rows may predate the pending flag. Never interpret their stored
+// quantities through the current gallon preference.
+export function pendingElectric(entry) {
+  return entry?.pending_electric || entry?.measurement_status === 'pending_electric'
+    || entry?.fuel_type?.trim().toLowerCase() === 'electric'
+}
+
+export function electricReviewPath(vehicleId, entryId) {
+  return '/vehicles/' + vehicleId + '/fuel/review' + (entryId ? '?entry=' + entryId : '')
+}

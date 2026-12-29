@@ -1,27 +1,35 @@
 import { localDate } from '../../utils/dateFormat'
 import useExpenseFilters from '../../hooks/useExpenseFilters'
 import useExpenseRecords from '../../hooks/useExpenseRecords'
+import { useReceiptRefresh } from '../../hooks/useReceiptConfirmation'
 import ExpensePagination from '../../components/ui/ExpensePagination'
 import useExpenseSummary from '../../hooks/useExpenseSummary'
 import FinancialTotalsStatus from '../../components/ui/FinancialTotalsStatus'
 import CurrencyReviewPrompt from '../../components/vehicles/CurrencyReviewPrompt'
+import { TaskSummary } from '../../components/vehicles/TaskOptions'
 import { mutationOptions } from '../../utils/mutationProtocol'
-import { useState, useEffect, useMemo, useId, Fragment } from 'react'
-import { useParams, useNavigate, useLocation } from 'react-router-dom'
+import { useState, useEffect, useId, useRef, Fragment } from 'react'
+import { Link, useParams, useNavigate, useLocation } from 'react-router-dom'
 import { vehicleApi, fuelApi, serviceApi, repairApi, taxApi, reminderApi, insuranceApi, parkingApi, consumableApi } from '../../services/api'
 import api from '../../services/api'
+import { chargingApi } from '../../services/chargingApi'
+import { supportsChargingQueue } from '../../utils/chargingQueue'
 import toast from 'react-hot-toast'
 import { isOfflineWriteError, announceOfflineSaved } from '../../utils/offlineWrite'
+import ChargingSummary, { ChargingIcon } from '../../components/vehicles/ChargingSummary'
+import ChargingComparison from '../../components/vehicles/ChargingComparison'
 import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import { useAuth } from '../../contexts/AuthContext'
 import { litersToDisplayVolume, pricePerLiterToDisplay, volumeUnitLabel } from '../../utils/fuelEconomy'
-import { UNIT_PRICE_FRACTION_DIGITS } from '../../utils/currencyFormat'
-import { measurementReason } from '../../utils/fuelMeasurement'
+import { incompleteCostLabel, UNIT_PRICE_FRACTION_DIGITS } from '../../utils/currencyFormat'
+import { electricReviewPath, measurementReason, pendingElectric } from '../../utils/fuelMeasurement'
 import { useDateFormat } from '../../hooks/useDateFormat'
 import { Skeleton, SkeletonScreen } from '../../components/ui/Skeleton'
 import AttachmentViewer from '../../components/ui/AttachmentViewer'
 import { useConfirm } from '../../components/ui/ConfirmDialog'
 import { documentsChoice, deleteRequestConfig, notifyKeptDocuments } from '../../utils/expenseDocuments'
+
+const receiptTabs = { services: 'service', repairs: 'repair', taxes: 'tax', consumables: 'consumable' }
 
 // Icons
 const Icons = {
@@ -135,11 +143,13 @@ const Icons = {
 // Donut Chart Component
 const DonutChart = ({ data, centerText, centerSubtext, currency }) => {
   const { formatCurrency } = useCurrency()
-  const total = data.reduce((sum, item) => sum + item.value, 0)
+  // Credits reduce the net expense, but a pie cannot represent negative shares.
+  const hasCredits = data.some(item => item.value < 0)
+  const total = data.reduce((sum, item) => sum + Math.max(0, item.value), 0)
   let currentAngle = -90 // Start from top
   
-  const segments = data.map((item, index) => {
-    const percentage = total > 0 ? (item.value / total) * 100 : 0
+  const segments = data.map(item => {
+    const percentage = total > 0 && item.value > 0 ? (item.value / total) * 100 : 0
     const angle = (percentage / 100) * 360
     const startAngle = currentAngle
     currentAngle += angle
@@ -169,7 +179,7 @@ const DonutChart = ({ data, centerText, centerSubtext, currency }) => {
           <circle cx="100" cy="100" r="80" fill="var(--color-bg-tertiary)" />
         )}
         {segments.map((segment, i) => (
-          segment.path && (
+          segment.percentage === 100 ? <circle key={i} cx="100" cy="100" r="80" fill={segment.color} /> : segment.path && (
             <path
               key={i}
               d={segment.path}
@@ -198,8 +208,8 @@ const DonutChart = ({ data, centerText, centerSubtext, currency }) => {
               <span className="text-(--color-text-primary)">{item.label}</span>
             </div>
             <div className="flex items-center gap-2">
-              <span className="text-(--color-text-primary)">{formatCurrency(item.value, { currency })}</span>
-              <span className="text-(--color-text-secondary)">({((item.value / (total || 1)) * 100).toFixed(1)}%)</span>
+              <span className="text-(--color-text-primary)">{item.notice || formatCurrency(item.value, { currency })}</span>
+              {!item.notice && !hasCredits && <span className="text-(--color-text-secondary)">({((item.value / (total || 1)) * 100).toFixed(1)}%)</span>}
             </div>
           </div>
         ))}
@@ -216,8 +226,11 @@ const BarChart = ({ data, categories, title, onMonthClick, selectedMonth, hintTe
   const { formatCurrency } = useCurrency()
   const chartId = useId()
   const maxValue = Math.max(...data.map(d => d.total), 1)
-  const months = monthNames.map((name, i) => ({ name, shortName: monthNamesShort[i],
-    total: data.find(d => d.month === i + 1)?.total ?? 0 }))
+  const months = monthNames.map((name, i) => {
+    const { total } = data[i]
+    const amount = incompleteCostLabel(t, total, data[i]) ?? formatCurrency(total, { currency })
+    return { name, shortName: monthNamesShort[i], total, amount }
+  })
   const selection = selectedMonth === null
     ? t('expenses.showingYear').replace('{year}', year)
     : t('expenses.showingMonth').replace('{month}', monthNames[selectedMonth]).replace('{year}', year)
@@ -235,7 +248,7 @@ const BarChart = ({ data, categories, title, onMonthClick, selectedMonth, hintTe
             const height = (month.total / maxValue) * 100
             const isSelected = selectedMonth === i
             const label = t('expenses.monthFilterLabel').replace('{month}', month.name)
-              .replace('{year}', year).replace('{total}', formatCurrency(month.total, { currency }))
+              .replace('{year}', year).replace('{total}', month.amount)
             return (
               <button
                 key={i}
@@ -281,7 +294,7 @@ const BarChart = ({ data, categories, title, onMonthClick, selectedMonth, hintTe
             <th scope="col" className="py-2 text-right">{t('expenses.totalColumn')}</th></tr></thead>
           <tbody>{months.map((month, i) => <tr key={i}>
             <th scope="row" className="py-1 font-normal">{month.name}</th>
-            <td className="py-1 text-right tabular-nums">{formatCurrency(month.total, { currency })}</td>
+            <td className="py-1 text-right tabular-nums">{month.amount}</td>
           </tr>)}</tbody>
         </table>
       </details>
@@ -300,6 +313,7 @@ const BarChart = ({ data, categories, title, onMonthClick, selectedMonth, hintTe
 
 // Tab colors matching VehicleDetail
 const tabColors = {
+  charging: 'bg-teal-700',
   fuel: 'bg-amber-500',
   service: 'bg-blue-500',
   tax: 'bg-rose-500',
@@ -314,7 +328,8 @@ const tabColors = {
 const TabButton = ({ active, icon, label, count, onClick, tabId }) => (
   <button
     onClick={onClick}
-    className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-all ${
+    aria-pressed={active}
+    className={`focus-visible:outline-2 focus-visible:outline-offset-2 flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-all ${
       active 
         ? `${tabColors[tabId] || 'bg-(--color-accent)'} text-white` 
         : 'bg-(--color-bg-tertiary) text-(--color-text-primary) hover:bg-(--color-bg-secondary)'
@@ -351,9 +366,80 @@ function RecurringChip({ entry, t }) {
   )
 }
 
+function ChargingActions({ vehicleId, entry, returnState, refresh }) {
+  const { t } = useTranslation()
+  const askToConfirm = useConfirm()
+  const intent = useRef(null)
+  const [deleting, setDeleting] = useState(false)
+  const [queued, setQueued] = useState(false)
+  const [error, setError] = useState(null)
+
+  const remove = async () => {
+    if (deleting) return
+    if (!navigator.onLine && !(await supportsChargingQueue())) {
+      setError('chargingForm.online')
+      return
+    }
+    const answer = await askToConfirm({
+      title: t('common.confirmDelete'), confirmLabel: t('common.delete'), ...documentsChoice(entry, t),
+    })
+    if (!answer) return
+    if (answer.choice && !navigator.onLine) {
+      setError('chargingForm.deleteFilesOnline')
+      return
+    }
+    setDeleting(true)
+    setError(null)
+    try {
+      // A lost response leaves the same revision and document choice retryable.
+      const deleteFiles = Boolean(answer.choice)
+      if (intent.current?.revision !== entry.revision || intent.current?.deleteFiles !== deleteFiles) {
+        intent.current = { revision: entry.revision, deleteFiles, options: deleteRequestConfig(mutationOptions(entry), answer) }
+      }
+      await chargingApi.delete(vehicleId, entry.id, intent.current.options)
+      refresh()
+    } catch (failure) {
+      if (isOfflineWriteError(failure)) {
+        setQueued(true)
+        announceOfflineSaved(t)
+        return
+      }
+      const status = failure.response?.status
+      setError(status === 403 ? 'chargingForm.disabled'
+        : [404, 409, 412, 428].includes(status) ? 'chargingForm.conflict'
+          : navigator.onLine === false ? 'chargingForm.online' : 'common.deleteFailed')
+    } finally {
+      setDeleting(false)
+    }
+  }
+  const reload = error === 'chargingForm.conflict' || error === 'chargingForm.disabled'
+  if (queued) return <span role="status" className="text-sm">{t('pwa.sync.savedOffline')}</span>
+  return <>
+    {!deleting && !reload && (
+      <Link to={`/vehicles/${vehicleId}/charging/${entry.id}/edit`} state={returnState}
+        className="btn btn-secondary min-h-11 gap-2" aria-describedby={`charge-${entry.id}`}>
+        {Icons.edit}{t('common.edit')}
+      </Link>
+    )}
+    {deleting ? <span role="status">{t('common.loading')}</span> : !reload && (
+      <button type="button" onClick={remove} aria-describedby={`charge-${entry.id}`}
+        className="btn btn-secondary min-h-11 gap-2">
+        {Icons.delete}{t('common.delete')}
+      </button>
+    )}
+    {error && <p role="alert" className="basis-full text-sm">{t(error)}{' '}
+      {reload && <button type="button" className="btn btn-secondary min-h-11" onClick={refresh}>{t('expensePages.retry')}</button>}
+    </p>}
+  </>
+}
+
 export default function VehicleExpenses() {
-  const { formatDate, monthNames, monthNamesShort } = useDateFormat()
   const { id } = useParams()
+  return <VehicleExpensesPage key={id} id={id} />
+}
+
+function VehicleExpensesPage({ id }) {
+  const { formatDate, monthNames, monthNamesShort } = useDateFormat()
   const navigate = useNavigate()
   const location = useLocation()
   const { t } = useTranslation()
@@ -380,16 +466,22 @@ export default function VehicleExpenses() {
   const [viewerInitialShowOcr, setViewerInitialShowOcr] = useState(false)
   
   const [expandedInsurance, setExpandedInsurance] = useState(null)
-  const expenseState = useExpenseSummary(id, selectedYear, refreshKey)
+  // Parent confirmation changes annual totals. A linked file only changes
+  // the matching category's rows, including outstanding parking fines.
+  const totalsRefresh = useReceiptRefresh(id)
+  const rowsRefresh = useReceiptRefresh(id, ({ resource, stage }) =>
+    (receiptTabs[resource] || resource) === activeTab ||
+    (activeTab === 'charging' && resource === 'fuel' && stage === 'parent'))
+  const expenseState = useExpenseSummary(id, selectedYear, refreshKey + totalsRefresh)
   const expenseSummary = expenseState.data
-  const detailState = useExpenseRecords(id, { category: activeTab, year: selectedYear, month, page }, refreshKey)
-  const fineState = useExpenseRecords(id, { category: 'parking', scope: 'outstanding', page: finePage }, refreshKey, activeTab === 'parking')
+  const detailState = useExpenseRecords(id, { category: activeTab, year: selectedYear, month, page }, refreshKey + rowsRefresh)
+  const fineState = useExpenseRecords(id, { category: 'parking', scope: 'outstanding', page: finePage }, refreshKey + rowsRefresh, activeTab === 'parking')
 
   useEffect(() => {
     let active = true
     setLoading(true)
     setVehicleError(false)
-    vehicleApi.getById(id)
+    vehicleApi.getHeader(id)
       .then(response => { if (active) setVehicle(response.data) })
       .catch(() => { if (active) setVehicleError(true) })
       .finally(() => { if (active) setLoading(false) })
@@ -424,56 +516,35 @@ export default function VehicleExpenses() {
     if (fineState.data && finePage > Math.max(1, fineState.data.pages)) setFinePage(Math.max(1, fineState.data.pages))
   }, [fineState.data, finePage])
 
-  const categoryTotals = Object.fromEntries(['fuel', 'service', 'tax', 'parking', 'repair', 'insurance', 'consumable']
-    .map(key => [`${key}Total`, expenseSummary?.totals?.[key] ?? 0]))
+  const canCharge = vehicle && !vehicle.archived && vehicle.charging_writes_enabled !== false
+  const showCharging = expenseSummary?.entry_counts?.charging > 0 || activeTab === 'charging'
+    || ['electric', 'hybrid', 'plugin_hybrid'].includes(vehicle?.fuel_type)
+  const categories = [
+    { key: 'fuel', label: t('expenses.fuel') || 'Fuel', color: '#3b82f6' },
+    ...(showCharging ? [{ key: 'charging', label: t('financial.charging'), color: '#0d9488' }] : []),
+    { key: 'service', label: t('expenses.service') || 'Service', color: '#22c55e' },
+    { key: 'tax', label: t('expenses.tax') || 'Tax', color: '#a855f7' },
+    { key: 'parking', label: t('expenses.parking') || 'Parking', color: '#f59e0b' },
+    { key: 'repair', label: t('expenses.repair') || 'Repairs', color: '#ef4444' },
+    { key: 'insurance', label: t('financial.insurance'), color: '#10b981' },
+    { key: 'consumable', label: t('financial.consumable'), color: '#06b6d4' },
+  ]
   const monthlyData = Array.from({ length: 12 }, (_, i) => {
     const row = expenseSummary?.monthly?.find(item => Number(item.month.slice(5)) === i + 1)
-    return { month: i + 1, total: row?.total ?? 0, breakdown: row?.breakdown ?? {} }
+    return row ?? { total: 0, breakdown: {} }
   })
-
-  // Donut data: full-year or filtered to selectedMonth
-  const activeDonutData = useMemo(() => {
-    const colorMap = { fuel: '#3b82f6', service: '#22c55e', tax: '#a855f7', parking: '#f59e0b', repair: '#ef4444', insurance: '#10b981', consumable: '#06b6d4' }
-    const labelMap = {
-      fuel: t('expenses.fuel') || 'Fuel',
-      service: t('expenses.service') || 'Service',
-      tax: t('expenses.tax') || 'Tax',
-      parking: t('expenses.parking') || 'Parking',
-      repair: t('expenses.repair') || 'Repairs',
-      insurance: t('financial.insurance'),
-      consumable: t('financial.consumable'),
-    }
-    if (selectedMonth !== null) {
-      const breakdown = monthlyData[selectedMonth]?.breakdown || {}
-      return Object.entries(breakdown)
-        .filter(([, v]) => v > 0)
-        .map(([key, value]) => ({ label: labelMap[key] || key, value, color: colorMap[key] || '#6b7280' }))
-    }
-    return [
-      { label: labelMap.fuel, value: categoryTotals.fuelTotal, color: colorMap.fuel },
-      { label: labelMap.service, value: categoryTotals.serviceTotal, color: colorMap.service },
-      { label: labelMap.tax, value: categoryTotals.taxTotal, color: colorMap.tax },
-      { label: labelMap.parking, value: categoryTotals.parkingTotal, color: colorMap.parking },
-      { label: labelMap.repair, value: categoryTotals.repairTotal, color: colorMap.repair },
-      { label: labelMap.insurance, value: categoryTotals.insuranceTotal, color: colorMap.insurance },
-      { label: labelMap.consumable, value: categoryTotals.consumableTotal, color: colorMap.consumable },
-    ]
-  }, [selectedMonth, monthlyData, categoryTotals, t])
-
-  const categories = [
-    { label: t('expenses.fuel') || 'Fuel', color: '#3b82f6' },
-    { label: t('expenses.service') || 'Service', color: '#22c55e' },
-    { label: t('expenses.tax') || 'Tax', color: '#a855f7' },
-    { label: t('expenses.parking') || 'Parking', color: '#f59e0b' },
-    { label: t('expenses.repair') || 'Repairs', color: '#ef4444' },
-    { label: t('financial.insurance'), color: '#10b981' },
-    { label: t('financial.consumable'), color: '#06b6d4' },
-  ]
-
+  const period = selectedMonth === null ? expenseSummary : monthlyData[selectedMonth]
+  const breakdown = selectedMonth === null ? period?.totals : period.breakdown
+  const activeDonutData = categories.map(item => {
+    const value = breakdown?.[item.key] ?? 0
+    const notice = ['fuel', 'charging'].includes(item.key) ? incompleteCostLabel(t, value, period, item.key) : null
+    return { ...item, value, notice }
+  }).filter(item => selectedMonth === null || item.value !== 0 || item.notice || (item.key === 'charging' && period.charging_count))
   const years = [...new Set([selectedYear, ...(expenseSummary?.available_years || [])])].sort((a, b) => b - a)
-  const categoryTotal = month == null ? expenseSummary?.totals?.[activeTab]
-    : expenseSummary?.monthly?.find(row => Number(row.month.slice(5)) === month)?.breakdown?.[activeTab] ?? 0
-
+  const formatTotal = (value, scope, periodTotal = false) => {
+    const notice = ['fuel', 'charging'].includes(activeTab) ? incompleteCostLabel(t, value, scope, periodTotal ? activeTab : undefined) : null
+    return notice ?? formatCurrency(value ?? 0, { currency: scope.display_currency ?? expenseSummary?.display_currency })
+  }
 
   const recordFor = (type, entryId) => ({ fuel: fuelEntries, service: serviceEntries,
     repair: repairEntries, tax: taxEntries, parking: parkingEntries,
@@ -692,6 +763,8 @@ export default function VehicleExpenses() {
   // Tab definitions
   const tabs = [
     { id: 'consumable', label: t('financial.consumable'), icon: Icons.service, count: activeTab === 'consumable' ? detailState.data?.total : undefined },
+    ...(showCharging ? [{ id: 'charging', label: t('financial.charging'), icon: <ChargingIcon />,
+      count: activeTab === 'charging' ? detailState.data?.total : undefined }] : []),
     { id: 'fuel', label: t('expenses.fuel') || 'Fuel', icon: Icons.fuel, count: activeTab === 'fuel' ? detailState.data?.total : undefined },
     { id: 'service', label: t('expenses.service') || 'Service', icon: Icons.service, count: activeTab === 'service' ? detailState.data?.total : undefined },
     { id: 'tax', label: t('expenses.tax') || 'Tax', icon: Icons.tax, count: activeTab === 'tax' ? detailState.data?.total : undefined },
@@ -702,9 +775,40 @@ export default function VehicleExpenses() {
     { id: 'reminder', label: t('expenses.reminders') || 'Reminders', icon: Icons.reminder, count: activeTab === 'reminder' ? detailState.data?.total : undefined },
   ]
 
+  const reviewState = { expenseReturnTo: location.pathname + location.search }
   // Render table based on active tab
   const renderTable = () => {
     switch (activeTab) {
+      case 'charging':
+        return (
+          <ul aria-label={t('financial.charging')} className="divide-y divide-(--color-border)">
+            {detailState.data.records.map(entry => (
+              <li key={entry.id} className="flex flex-wrap justify-between gap-2 p-3">
+                <div id={`charge-${entry.id}`} className="min-w-0 flex-1 basis-36">
+                  <time dateTime={entry.date} className="text-xs text-(--color-text-secondary)">{formatDate(entry.date)}</time>
+                  <ChargingSummary entry={entry} distanceUnit={vehicle?.distance_unit} />
+                </div>
+                <div className="ml-auto max-w-full wrap-anywhere text-right tabular-nums">
+                  <p className="font-medium">{entry.cost == null ? t('financial.costUnknown')
+                    : formatCurrency(entry.cost, { currency: entry.currency })}</p>
+                  {entry.period_amount != null && entry.currency !== detailState.data.display_currency && (
+                    <p className="text-sm text-(--color-text-secondary)">
+                      {formatCurrency(entry.period_amount, { currency: detailState.data.display_currency })}
+                    </p>
+                  )}
+                </div>
+                {(canCharge || entry.attachments?.length > 0) && (
+                  <div className="flex basis-full flex-wrap items-center justify-end gap-2 text-sm">
+                    {entry.attachments?.length > 0 && <div className="mr-auto [&_button]:min-h-11 [&_button]:min-w-11">
+                      {renderAttachmentButton(entry)}
+                    </div>}
+                    {canCharge && <ChargingActions vehicleId={id} entry={entry} returnState={reviewState} refresh={refresh} />}
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        )
       case 'consumable':
         return <table className="w-full"><thead><tr className="text-left text-sm">
           <th className="p-3">{t('common.date')}</th><th className="p-3">{t('addService.description')}</th>
@@ -732,20 +836,25 @@ export default function VehicleExpenses() {
               </tr>
             </thead>
             <tbody>
-              {fuelEntries.map(entry => (
-                <tr key={entry.id} className="border-b border-(--color-border) hover:bg-(--color-bg-tertiary)">
+              {fuelEntries.map(entry => {
+                const pending = pendingElectric(entry)
+                const amount = entry.total_price ?? entry.amount ?? entry.cost
+                return <tr key={entry.id} className="border-b border-(--color-border) hover:bg-(--color-bg-tertiary)">
                   <td className="py-3 px-4">{formatDate(entry.date)}</td>
                   <td className="py-3 px-4">
                     {entry.odometer?.toLocaleString()} {vehicle?.distance_unit || 'km'}
                     {renderMeasurementReason(entry)}
                   </td>
                   <td className="py-3 px-4">
-                    {entry.liters != null ? litersToDisplayVolume(entry.liters, user).toFixed(2) : '--'} {volumeUnitLabel(user, t)}
+                    {pending ? <Link className="underline focus-visible:outline-2" to={electricReviewPath(id, entry.id)}
+                      state={reviewState}>{t('electricReview.review')}</Link>
+                      : entry.liters != null ? litersToDisplayVolume(entry.liters, user).toFixed(2) + ' ' + volumeUnitLabel(user, t) : '--'}
                   </td>
                   <td className="py-3 px-4 text-(--color-accent)">
-                    {formatCurrency(entry.price_per_liter != null ? pricePerLiterToDisplay(entry.price_per_liter, user) : entry.price_per_liter, { currency: entry.currency, decimals: UNIT_PRICE_FRACTION_DIGITS })}
+                    {pending || entry.price_per_liter == null ? '—' : formatCurrency(pricePerLiterToDisplay(entry.price_per_liter, user),
+                      { currency: entry.currency, decimals: UNIT_PRICE_FRACTION_DIGITS })}
                   </td>
-                  <td className="py-3 px-4 text-(--color-accent) font-medium">{formatCurrency(entry.total_price, { currency: entry.currency })}</td>
+                  <td className="py-3 px-4 text-(--color-accent) font-medium">{amount == null ? t('financial.costUnknown') : formatCurrency(amount, { currency: entry.currency })}</td>
                   <td className="py-3 px-4">{entry.fuel_type || '-'}</td>
                   <td className="py-3 px-4">{entry.station || '-'}</td>
                   <td className="py-3 px-4">
@@ -753,13 +862,13 @@ export default function VehicleExpenses() {
                   </td>
                   <td className="py-3 px-4">
                     <div className="flex items-center gap-2">
-                      <button 
+                      {!pending && <button
                         onClick={() => handleEdit('fuel', entry.id)}
                         className="text-(--color-accent) hover:text-(--color-accent) p-1"
                         title={t('common.edit') || 'Edit'}
                       >
                         {Icons.edit}
-                      </button>
+                      </button>}
                       <button 
                         onClick={() => handleDelete('fuel', entry.id)}
                         className="text-red-500 hover:text-red-400 p-1"
@@ -770,7 +879,7 @@ export default function VehicleExpenses() {
                     </div>
                   </td>
                 </tr>
-              ))}
+              })}
               {fuelEntries.length === 0 && (
                 <tr><td colSpan={9} className="py-8 text-center text-(--color-text-muted)">{t('expenses.noEntries') || 'No entries found'}</td></tr>
               )}
@@ -1240,7 +1349,7 @@ export default function VehicleExpenses() {
             <tbody>
               {todoEntries.map(entry => (
                 <tr key={entry.id} className="border-b border-(--color-border) hover:bg-(--color-bg-tertiary)">
-                  <td className="py-3 px-4">{entry.title}</td>
+                  <td className="py-3 px-4">{entry.title}<TaskSummary task={entry} /></td>
                   <td className="py-3 px-4 max-w-xs truncate">{entry.description || '-'}</td>
                   <td className="py-3 px-4">
                     <span className={`px-2 py-0.5 rounded text-xs ${
@@ -1411,6 +1520,8 @@ export default function VehicleExpenses() {
 
       <div className="p-4 md:p-6">
       <CurrencyReviewPrompt onRelabelled={refresh} />
+      <Link className="inline-flex min-h-11 items-center text-sm underline underline-offset-4 mb-2 focus-visible:outline-2"
+        to={electricReviewPath(id)} state={reviewState}>{t('electricReview.title')}</Link>
       <FinancialTotalsStatus data={expenseSummary} error={expenseState.error} />
       {expenseState.error && <button className="btn btn-secondary" onClick={refresh}>{t('expensePages.retry')}</button>}
       {/* Top Section - Charts */}
@@ -1519,21 +1630,29 @@ export default function VehicleExpenses() {
               </li>
             ))}
           </ul>
-          {fineState.data.converted === false && <p>{t('financial.partial')}</p>}
+          <FinancialTotalsStatus data={fineState.data} alreadyShown={[expenseSummary]} />
           <ExpensePagination data={fineState.data} page={finePage} onPage={setFinePage} />
         </div>
       )}
 
       {/* Data Table */}
+      {activeTab === 'charging' && (canCharge ? (
+        <Link to={`/vehicles/${id}/fuel/add?energy=charging`} state={reviewState}
+          className="btn btn-primary min-h-11 mb-4 gap-2">
+          <ChargingIcon />{t('chargingForm.add')}
+        </Link>
+      ) : <p role="status" className="mb-4 text-sm">{t(vehicle?.archived ? 'archive.viewingArchived' : 'chargingForm.disabled')}</p>)}
       {detailState.loading ? <p role="status">{t('common.loading')}</p>
         : detailState.error ? <p role="alert">{t('expensePages.loadFailed')} <button onClick={refresh}>{t('expensePages.retry')}</button></p>
         : detailState.data && <>
+          {activeTab === 'charging' && <ChargingComparison data={detailState.data.charging_comparison}
+            currency={detailState.data.display_currency} />}
           {detailState.data.records.length ? <div className="bg-(--color-bg-secondary) rounded-xl border border-(--color-border) overflow-x-auto">{renderTable()}</div>
             : <p>{t('expenses.noEntries')}</p>}
           {!['todo', 'reminder'].includes(activeTab) && <div className="text-sm py-2">
-            <p>{t('expensePages.pageTotal')}: {formatCurrency(detailState.data.page_total, { currency: detailState.data.display_currency })}</p>
-            {detailState.data.converted === false && <p>{t('financial.partial')}</p>}
-            {expenseSummary && <p>{t('expensePages.periodTotal')}: {formatCurrency(categoryTotal ?? 0, { currency: expenseSummary.display_currency })}</p>}
+            <p>{t('expensePages.pageTotal')}: {formatTotal(detailState.data.page_total, detailState.data)}</p>
+            <FinancialTotalsStatus data={detailState.data} alreadyShown={[expenseSummary, fineState.data]} />
+            {expenseSummary && <p>{t('expensePages.periodTotal')}: {formatTotal(breakdown?.[activeTab], period, true)}</p>}
           </div>}
           <ExpensePagination data={detailState.data} page={page} onPage={setPage} />
         </>}

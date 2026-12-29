@@ -1,119 +1,108 @@
-"""
-GearCargo - Currency normalization (F1).
+"""Display conversions use one lazy EUR-based snapshot per request or report."""
 
-Per-entry amounts are stored in whatever currency the user logged them in
-(a record saved without one takes its owner's; older records may still carry the
-former built-in EUR or USD label), while each user has a preferred display
-currency (User.currency defaults 'GBP').
-Aggregations that sum amounts across entries must therefore convert each amount
-into the display currency BEFORE summing — otherwise GBP + EUR + USD are added
-as if identical.
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-Conversion pivots through EUR using the ECB rates already fetched (and Redis
-cached 24h) by fuel_price_service.get_live_eur_rates: an EUR-based dict of the
-form {'GBP': 0.86, 'USD': 1.08, ...} = "units of X per 1 EUR". EUR is the base
-and is treated as rate 1.0 (it is not a key in that dict).
+from flask import has_request_context, request
 
-A missing/invalid rate degrades gracefully: the amount is passed through
-unconverted and the result is flagged so callers can surface an "≈"/"rate
-unavailable" hint instead of dropping money from a total.
-"""
+from app.services.exchange_rates import MAX_RATE, MIN_RATE, rate_cache
 
-from datetime import timedelta
-
-# Pivot base for all conversions (matches get_live_eur_rates).
 BASE_CURRENCY = 'EUR'
 
 
-def _rate(rates, ccy):
-    """Return the EUR→ccy rate as a positive float, or None if unusable.
+class _LazyRates:
+    """Do not even read Redis for a same-currency, empty or zero total."""
 
-    EUR (the base) is always 1.0. Any missing / non-numeric / non-positive rate
-    returns None so the caller can flag the amount as unconverted.
-    """
-    if not ccy or ccy == BASE_CURRENCY:
-        return 1.0
-    if not rates:
-        return None
-    raw = rates.get(ccy)
-    if raw is None:
-        return None
-    try:
-        val = float(raw)
-    except (TypeError, ValueError):
-        return None
-    return val if val > 0 else None
+    def __init__(self, app):
+        self.app = app
+        self.snapshot = None
 
-
-def to_display(amount, from_ccy, to_ccy, rates):
-    """Convert ``amount`` from ``from_ccy`` into ``to_ccy`` via EUR-based ``rates``.
-
-    Returns ``(converted_amount: float, ok: bool)``. ``ok`` is False only when a
-    needed rate is missing/invalid — in that case the amount is returned
-    UNCHANGED (never silently dropped) so the caller can show a "rate
-    unavailable" hint. A same-currency or zero conversion is always ok.
-    """
-    amt = float(amount or 0)
-    src = (from_ccy or BASE_CURRENCY).upper()
-    dst = (to_ccy or BASE_CURRENCY).upper()
-    if amt == 0 or src == dst:
-        return amt, True
-    r_from = _rate(rates, src)
-    r_to = _rate(rates, dst)
-    if r_from is None or r_to is None:
-        return amt, False
-    # amount(src) -> EUR -> amount(dst)
-    return (amt / r_from) * r_to, True
-
-
-def sum_to_display(pairs, to_ccy, rates):
-    """Convert and sum ``(currency, amount)`` pairs into ``to_ccy``.
-
-    Returns ``(total: float, converted: bool, fx_applied: bool)`` where:
-      * ``converted`` is False if ANY pair needed a rate that was unavailable
-        (the total is then only an approximation — some amounts unconverted),
-        or had no currency at all (that amount is left out of the total);
-      * ``fx_applied`` is True if ANY pair was in a currency other than
-        ``to_ccy`` (i.e. a real FX conversion happened, so the total is an
-        approximation subject to exchange rates).
-    """
-    dst = (to_ccy or BASE_CURRENCY).upper()
-    total = 0.0
-    converted = True
-    fx_applied = False
-    for ccy, amount in pairs:
-        if not ccy:
-            # No currency was recorded, so the amount belongs in no total. A zero changes nothing.
-            converted = converted and not float(amount or 0)
-            continue
-        src = ccy.upper()
-        conv, ok = to_display(amount, src, dst, rates)
-        total += conv
-        if not ok:
-            converted = False
-        if src != dst:
-            fx_applied = True
-    return total, converted, fx_applied
+    def get(self, currency, default=None):
+        if self.snapshot is None:
+            self.snapshot = rate_cache(self.app).read()
+        return self.snapshot.get(currency, default)
 
 
 def get_rates_cached(app):
-    """EUR-based ECB rates, Redis-cached 24h.
+    if has_request_context():
+        # Multiple sections of one response must agree even if a refresh finishes.
+        return request.environ.setdefault('gearcargo.rates', _LazyRates(app))
+    return _LazyRates(app)
 
-    Never raises: on total failure it returns an empty dict, which makes
-    conversions of any non-EUR amount fall back to unconverted (flagged) rather
-    than error.
-    """
-    # Imported lazily to avoid a circular import at module load: get_cached lives
-    # in the external route blueprint (which imports auth), and get_live_eur_rates
-    # in the fuel-price service.
-    from app.routes.external import get_cached
-    from app.services.fuel_price_service import get_live_eur_rates
 
+def rate_metadata(rates, *, converted=True, fx_applied=False):
+    """Reading the label must never trigger the lookup. Missing takes precedence."""
+    snapshot = getattr(rates, 'snapshot', rates)
+    if not converted:
+        status = 'missing'
+    elif not fx_applied:
+        status = 'not_needed'
+    else:
+        # Explicit rate dictionaries (e.g. the fixed benchmark) have no fetch time.
+        status = getattr(snapshot, 'status', 'fresh' if snapshot is not None else 'missing')
+    stamp = getattr(snapshot, 'fetched_at', None) if fx_applied else None
+    return {
+        'rate_status': status,
+        'rates_as_of': datetime.fromtimestamp(stamp, timezone.utc).isoformat() if stamp is not None else None,
+    }
+
+
+def _rate(rates, currency):
+    if currency == BASE_CURRENCY:
+        return Decimal(1)
     try:
-        return get_cached(
-            'currency_rates_eur',
-            lambda: get_live_eur_rates(app),
-            timedelta(hours=24),
-        ) or {}
-    except Exception:  # pragma: no cover - defensive; conversions degrade gracefully
-        return {}
+        rate = Decimal(str(rates.get(currency))) if rates is not None else None
+    except (InvalidOperation, ValueError):
+        return None
+    return rate if rate is not None and rate.is_finite() and MIN_RATE <= rate <= MAX_RATE else None
+
+
+def _exchange(amount, source, target, rates):
+    source = (source or '').upper()
+    target = (target or '').upper()
+    if not amount:
+        return amount
+    if not source or not target:
+        return None
+    if source == target:
+        return amount
+    src, dst = _rate(rates, source), _rate(rates, target)
+    return amount / src * dst if src and dst else None
+
+
+def money(value):
+    return Decimal(str(value or 0)).quantize(Decimal('.01'), rounding=ROUND_HALF_UP)
+
+
+def convert(amount, source, target, rates):
+    """Round each recorded cost to cents before aggregation, as in the ledger."""
+    value = _exchange(money(amount), source, target, rates)
+    return money(value) if value is not None else None
+
+
+def to_display(amount, from_ccy, to_ccy, rates):
+    """Unrounded unit prices. Only use the returned value when ok is True."""
+    value = _exchange(Decimal(str(amount or 0)), from_ccy, to_ccy, rates)
+    if value is None:
+        return float(amount or 0), False
+    return float(value), True
+
+
+def sum_to_display(pairs, to_ccy, rates, *, unconverted=None):
+    """Sum only convertible amounts and flag any excluded nonzero amount."""
+    to_ccy = (to_ccy or BASE_CURRENCY).upper()
+    total = Decimal(0)
+    converted = True
+    fx_applied = False
+    for ccy, amount in pairs:
+        value = convert(amount, ccy, to_ccy, rates)
+        if ccy and ccy.upper() != to_ccy and amount:
+            fx_applied = True
+        if value is None:
+            converted = False
+            if unconverted is not None:
+                key = (ccy or 'UNKNOWN').upper()
+                unconverted[key] = float(money(unconverted.get(key)) + money(amount))
+        else:
+            total += value
+    return float(total), converted, fx_applied

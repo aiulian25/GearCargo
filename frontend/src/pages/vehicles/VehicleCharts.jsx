@@ -1,11 +1,15 @@
 import useExpenseFilters, { expensePath } from '../../hooks/useExpenseFilters'
 import useExpenseSummary from '../../hooks/useExpenseSummary'
+import ForecastChart from '../../components/charts/ForecastChart'
+import ChargingChart from '../../components/charts/ChargingChart'
+import { useReceiptRefresh } from '../../hooks/useReceiptConfirmation'
+import { forecastSummary } from '../../utils/forecast'
 import FinancialTotalsStatus from '../../components/ui/FinancialTotalsStatus'
 import { useState, useEffect, useMemo } from 'react'
 import { useParams, useNavigate, Link } from 'react-router-dom'
 import { vehicleApi } from '../../services/api'
 import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
-import { UNIT_PRICE_FRACTION_DIGITS } from '../../utils/currencyFormat'
+import { incompleteCostLabel, UNIT_PRICE_FRACTION_DIGITS } from '../../utils/currencyFormat'
 
 // SVG Icons
 const Icons = {
@@ -61,10 +65,10 @@ const BarChart = ({ data, maxValue, color, label }) => {
           <div className="flex-1 h-6 bg-(--color-bg-tertiary) rounded-full overflow-hidden">
             <div 
               className={`h-full ${color} rounded-full transition-all duration-500`}
-              style={{ width: `${maxValue > 0 ? (item.value / maxValue) * 100 : 0}%` }}
+              style={{ width: `${maxValue > 0 ? (Math.max(0, item.value) / maxValue) * 100 : 0}%` }}
             />
           </div>
-          <span className="text-xs font-medium w-16 text-right shrink-0">
+          <span className="text-xs font-medium min-w-16 max-w-[40%] text-right shrink-0">
             {item.displayValue}
           </span>
         </div>
@@ -218,56 +222,12 @@ const TrendBadge = ({ trend, t }) => {
   )
 }
 
-// F11 — forward 12-month projected-cost bar chart with a monthly-budget line.
-// One sequential hue for cost; over-budget months switch to a status colour
-// (the "flag"), and the budget is a dashed reference line.
-const ForecastChart = ({ buckets, budget, formatCurrency, monthShort, t }) => {
-  const W = 340, H = 168, PL = 8, PR = 8, PT = 22, PB = 26
-  const n = buckets.length
-  if (!n) return null
-  const maxVal = Math.max(budget || 0, ...buckets.map((b) => b.projected), 1)
-  const cellW = (W - PL - PR) / n
-  const xAt = (i) => PL + (i + 0.5) * cellW
-  const bw = cellW * 0.62
-  const yAt = (v) => (H - PB) - (Math.max(0, v) / maxVal) * (H - PT - PB)
-  const budgetY = budget ? yAt(budget) : null
-
-  return (
-    <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto" role="img"
-      aria-label={t('forecast.title') || 'Projected monthly costs'}>
-      {buckets.map((b, i) => {
-        const y = yAt(b.projected)
-        const h = Math.max(0, (H - PB) - y)
-        return (
-          <rect key={`b${i}`} x={xAt(i) - bw / 2} y={y} width={bw} height={h} rx="2"
-            fill={b.over_budget ? '#ef4444' : 'var(--color-accent)'}
-            opacity={b.over_budget ? 0.92 : 0.85}>
-            <title>{`${monthShort(b.month)}: ${formatCurrency(b.projected)}${b.over_budget ? ' — ' + (t('forecast.overBudget') || 'over budget') : ''}`}</title>
-          </rect>
-        )
-      })}
-      {budgetY != null && (
-        <g>
-          <line x1={PL} x2={W - PR} y1={budgetY} y2={budgetY}
-            stroke="var(--color-text-muted)" strokeWidth="1.5" strokeDasharray="4 3" />
-          <text x={W - PR} y={Math.max(8, budgetY - 3)} textAnchor="end"
-            className="fill-(--color-text-muted)" style={{ fontSize: '8px', fontWeight: 600 }}>
-            {t('forecast.budgetLine') || 'Budget'} {formatCurrency(budget)}
-          </text>
-        </g>
-      )}
-      {buckets.map((b, i) => (i % 2 === 0) && (
-        <text key={`t${i}`} x={xAt(i)} y={H - 8} textAnchor="middle"
-          className="fill-(--color-text-muted)" style={{ fontSize: '8px' }}>
-          {monthShort(b.month)}
-        </text>
-      ))}
-    </svg>
-  )
-}
-
 export default function VehicleCharts() {
   const { id } = useParams()
+  return <VehicleChartsPage key={id} id={id} />
+}
+
+function VehicleChartsPage({ id }) {
   const navigate = useNavigate()
   const { t } = useTranslation()
   const { language, formatCurrency } = useCurrency()
@@ -279,19 +239,19 @@ export default function VehicleCharts() {
   const { year: selectedYear, setYear: setSelectedYear } = useExpenseFilters()
 
   useEffect(() => {
-    const fetchData = async () => {
-      try {
-        const vehicleRes = await vehicleApi.getById(id)
-        setVehicle(vehicleRes.data)
-      } catch (error) {
+    let active = true
+    vehicleApi.getHeader(id)
+      .then(({ data }) => {
+        if (!active) return
+        setVehicle(data)
+        setIsLoading(false)
+      })
+      .catch(error => {
+        if (!active) return
         console.error('Failed to fetch data:', error)
         navigate('/vehicles')
-      } finally {
-        setIsLoading(false)
-      }
-    }
-
-    fetchData()
+      })
+    return () => { active = false }
   }, [id, navigate])
 
   // Cost-trend / forecast analytics — fetched independently so a failure here
@@ -325,8 +285,14 @@ export default function VehicleCharts() {
     }
   }
 
-  const expenseState = useExpenseSummary(id, selectedYear)
+  const refresh = useReceiptRefresh(id)
+  const expenseState = useExpenseSummary(id, selectedYear, refresh, true)
   const expenseSummary = expenseState.data
+  const hasAnalytics = analytics?.series?.some(s => s.cost > 0 || s.cost_complete != null)
+  const analyticsComplete = analytics?.cost_complete !== false && analytics?.converted !== false
+  const ownership = hasAnalytics ? analytics.ownership : null
+  const projection = forecast?.buckets && forecastSummary(forecast)
+  const hasForecast = projection?.buckets.some(b => b.projected == null || b.projected > 0)
   const formatAnalyticsAmount = amount => formatCurrency(amount, { currency: analytics?.display_currency })
   const formatPerDistance = amount => formatCurrency(amount, { currency: analytics?.display_currency, decimals: UNIT_PRICE_FRACTION_DIGITS })
   const formatForecastAmount = amount => formatCurrency(amount, { currency: forecast?.display_currency })
@@ -338,19 +304,22 @@ export default function VehicleCharts() {
     
     const years = [...new Set([selectedYear, ...(expenseSummary.available_years || [])])].sort((a, b) => b - a)
     const { grand_total: totalExpenses, ...categoryTotals } = expenseSummary.totals
-    const monthlyExpenses = Array.from({ length: 12 }, (_, i) =>
-      expenseSummary.monthly.find(row => Number(row.month.slice(5)) === i + 1)?.total || 0)
+    const hasCharging = expenseSummary.entry_counts?.charging > 0 || Boolean(categoryTotals.charging)
+    // Keep known subtotals alongside the exclusion notice, but never call a missing price free.
+    const displayCost = (value, coverage, category) => incompleteCostLabel(t, value, coverage, category)
+      ?? formatCurrency(value, { currency: expenseSummary.display_currency })
 
     const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
-    const monthlyData = monthlyExpenses.map((value, idx) => ({
-      label: monthNames[idx],
-      value,
-      displayValue: formatCurrency(value, { currency: expenseSummary.display_currency })
-    }))
+    const monthlyData = monthNames.map((label, idx) => {
+      const month = expenseSummary.monthly.find(row => Number(row.month.slice(5)) === idx + 1)
+      const value = month?.total ?? 0
+      return { label, value, displayValue: displayCost(value, month) }
+    })
     
     // Donut chart data
     const categoryColors = {
       fuel: '#f59e0b',
+      charging: '#14b8a6',
       service: '#3b82f6',
       repair: '#ef4444',
       tax: '#f43f5e',
@@ -358,22 +327,30 @@ export default function VehicleCharts() {
       other: '#6b7280', insurance: '#10b981', consumable: '#06b6d4'
     }
     
+    // A credit can make a positive category exceed 100% of net spending.
+    const showDonut = totalExpenses > 0 && expenseSummary.cost_complete !== false
+      && !Object.values(categoryTotals).some(value => value < 0)
     const donutData = Object.entries(categoryTotals)
-      .filter(([_, value]) => value > 0)
+      .filter(([key, value]) => value !== 0 || (key === 'charging' && hasCharging)
+        || (key === 'fuel' && expenseSummary.unpriced_fuel_count > 0))
       .map(([key, value]) => ({
-        label: t(['insurance', 'consumable'].includes(key) ? `financial.${key}` : `charts.${key}`),
+        label: t(['insurance', 'consumable', 'charging'].includes(key) ? `financial.${key}` : `charts.${key}`),
         value,
+        displayValue: displayCost(value, ['fuel', 'charging'].includes(key) ? expenseSummary : null, key),
         color: categoryColors[key],
-        percentage: totalExpenses > 0 ? ((value / totalExpenses) * 100).toFixed(1) : 0
+        percentage: showDonut ? ((value / totalExpenses) * 100).toFixed(1) : null
       }))
     
     return {
       years,
       totalExpenses,
+      displayTotal: displayCost(totalExpenses, expenseSummary),
+      empty: totalExpenses === 0 && !hasCharging && !expenseSummary.unpriced_fuel_count,
       categoryTotals,
       monthlyData,
       donutData,
-      maxMonthly: Math.max(...monthlyExpenses)
+      showDonut,
+      maxMonthly: Math.max(0, ...monthlyData.map(item => item.value))
     }
   }, [expenseSummary, selectedYear, t, formatCurrency])
   
@@ -430,18 +407,15 @@ export default function VehicleCharts() {
       <div className="p-4 max-w-5xl mx-auto space-y-4">
         {/* Cost-per-distance trend + 12-month forecast (deterministic analytics).
             Shown above the year-scoped charts and independent of the year selector. */}
-        {analytics && analytics.series?.some((s) => s.cost > 0) && (() => {
+        {analytics && <FinancialTotalsStatus data={analytics} />}
+        {hasAnalytics && (() => {
           const unit = analytics.distance_unit === 'miles' ? (t('common.miles') || 'mi') : (t('common.km') || 'km')
-          const hasCpd = analytics.series.some((s) => s.cost_per_distance != null)
-          const cpdPoints = analytics.series.map((s) => ({ label: monthShort(s.month), value: s.cost_per_distance }))
+          const cpdPoints = analytics.series.map(s => ({
+            label: monthShort(s.month), value: s.cost_complete === false ? null : s.cost_per_distance,
+          }))
+          const hasCpd = cpdPoints.some(point => point.value != null)
           return (
             <>
-            {analytics.converted === false && (
-              <p className="text-2xs text-(--color-text-muted) flex items-start gap-1.5">
-                <span aria-hidden="true">≈</span>
-                <span>{t('financial.partial')}</span>
-              </p>
-            )}
             <div className="grid md:grid-cols-2 gap-4">
               {/* Cost per distance */}
               <div className="bg-(--color-bg-secondary) rounded-2xl p-6">
@@ -449,7 +423,7 @@ export default function VehicleCharts() {
                   <h2 className="text-sm font-medium text-(--color-text-secondary)">
                     {(t('charts.costPerDistance') || 'Cost per {unit}').replace('{unit}', unit)}
                   </h2>
-                  {analytics.cost_per_distance_lifetime != null && (
+                  {analyticsComplete && analytics.cost_per_distance_lifetime != null && (
                     <span className="text-lg font-bold whitespace-nowrap shrink-0">
                       {formatPerDistance(analytics.cost_per_distance_lifetime)}
                       <span className="text-xs text-(--color-text-secondary) font-normal">/{unit}</span>
@@ -464,13 +438,13 @@ export default function VehicleCharts() {
                   />
                 ) : (
                   <p className="text-xs text-(--color-text-muted)">
-                    {t('charts.costPerDistanceNoOdo') || 'Add odometer readings to your entries to see cost per distance over time.'}
+                    {analyticsComplete ? t('charts.costPerDistanceNoOdo') : t('financial.unavailable')}
                   </p>
                 )}
               </div>
 
               {/* 12-month forecast */}
-              {analytics.forecast && (
+              {analyticsComplete && analytics.forecast && (
                 <div className="bg-(--color-bg-secondary) rounded-2xl p-6">
                   <h2 className="text-sm font-medium text-(--color-text-secondary) mb-4">
                     {t('charts.forecastTitle') || 'Predicted next 12 months'}
@@ -501,6 +475,7 @@ export default function VehicleCharts() {
               </h2>
               {analytics.ownership ? (
                 <>
+                  <FinancialTotalsStatus data={analytics.ownership} alreadyShown={[analytics]} />
                   <p className="text-2xs text-(--color-text-muted) mb-4">
                     {formatCurrency(analytics.ownership.purchase_price, { currency: analytics.ownership.purchase_currency })}
                     {analytics.ownership.purchase_date && ` • ${analytics.ownership.purchase_date}`}
@@ -513,11 +488,11 @@ export default function VehicleCharts() {
                         {t('ownership.totalWithPurchase') || 'Total incl. purchase'}
                       </p>
                       <p className="text-lg font-bold tabular-nums whitespace-nowrap">
-                        {analytics.ownership.total_with_purchase == null ? t('financial.unavailable') : formatAnalyticsAmount(analytics.ownership.total_with_purchase)}
+                        {!analyticsComplete || analytics.ownership.total_with_purchase == null ? t('financial.unavailable') : formatAnalyticsAmount(analytics.ownership.total_with_purchase)}
                       </p>
                     </div>
 
-                    {analytics.ownership.avg_monthly_ownership != null && (
+                    {analyticsComplete && analytics.ownership.avg_monthly_ownership != null && (
                       <div className="rounded-lg p-3 bg-(--color-bg-tertiary)">
                         <p className="text-xs text-(--color-text-muted)">
                           {t('ownership.perMonth') || 'Per month owned'}
@@ -528,7 +503,7 @@ export default function VehicleCharts() {
                       </div>
                     )}
 
-                    {analytics.ownership.cost_per_distance_with_purchase != null && (
+                    {analyticsComplete && analytics.ownership.cost_per_distance_with_purchase != null && (
                       <div className="rounded-lg p-3 bg-(--color-bg-tertiary)">
                         <p className="text-xs text-(--color-text-muted)">
                           {(t('ownership.perDistanceWithPurchase') || 'Per {unit} incl. purchase').replace('{unit}', unit)}
@@ -556,59 +531,52 @@ export default function VehicleCharts() {
         {/* F11 — forward 12-month projected-cost forecast (recurring costs
             vs monthly budget). Independent of the year selector; shown only when
             there is something to project. */}
-        {forecast && forecast.buckets?.some((b) => b.projected > 0) && (() => {
-          const total = forecast.buckets.reduce((a, b) => a + (b.projected || 0), 0)
-          const overCount = forecast.buckets.filter((b) => b.over_budget).length
-          return (
-            <div className="bg-(--color-bg-secondary) rounded-2xl p-6">
-              <div className="flex items-start justify-between gap-3 mb-4">
-                <h2 className="text-sm font-medium text-(--color-text-secondary)">
-                  {t('forecast.title') || 'Projected costs — next 12 months'}
-                </h2>
-                <span className="text-lg font-bold whitespace-nowrap shrink-0">{formatForecastAmount(total)}</span>
-              </div>
-
-              {forecast.converted === false && (
-                <p className="text-2xs text-(--color-text-muted) flex items-start gap-1.5 mb-3">
-                  <span aria-hidden="true">≈</span>
-                  <span>{t('financial.partial')}</span>
-                </p>
-              )}
-
-              <ForecastChart
-                buckets={forecast.buckets}
-                budget={forecast.monthly_budget}
-                formatCurrency={formatForecastAmount}
-                monthShort={monthShort}
-                t={t}
-              />
-
-              <div className="flex items-center justify-between flex-wrap gap-2 mt-3 text-2xs text-(--color-text-muted)">
-                {forecast.monthly_budget != null ? (
-                  <span className="inline-flex items-center gap-1.5">
-                    <span className="inline-block w-3 border-t border-dashed border-(--color-text-muted)" aria-hidden="true" />
-                    {t('forecast.budgetLine') || 'Monthly budget'}: {formatForecastAmount(forecast.monthly_budget)}
-                  </span>
-                ) : <span />}
-                {overCount > 0 && (
-                  <span className="inline-flex items-center gap-1.5 text-red-500">
-                    <span className="inline-block w-2.5 h-2.5 rounded-xs bg-red-500" aria-hidden="true" />
-                    {(t('forecast.overBudget') || 'Over budget')} · {overCount}
-                  </span>
-                )}
-              </div>
+        {hasForecast && (
+          <div className="bg-(--color-bg-secondary) rounded-2xl p-6">
+            <div className="flex items-start justify-between gap-3 mb-4">
+              <h2 className="text-sm font-medium text-(--color-text-secondary)">
+                {t('forecast.title') || 'Projected costs — next 12 months'}
+              </h2>
+              <span className="text-lg font-bold whitespace-nowrap shrink-0">{projection.total == null ? t('financial.unavailable') : formatForecastAmount(projection.total)}</span>
             </div>
-          )
-        })()}
+
+            <FinancialTotalsStatus data={forecast} alreadyShown={[analytics, ownership]} />
+
+            <ForecastChart
+              buckets={projection.buckets}
+              budget={projection.budget}
+              formatCurrency={formatForecastAmount}
+              monthShort={monthShort}
+              t={t}
+            />
+
+            <div className="flex items-center justify-between flex-wrap gap-2 mt-3 text-2xs text-(--color-text-muted)">
+              {projection.budget != null ? (
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="inline-block w-3 border-t border-dashed border-(--color-text-muted)" aria-hidden="true" />
+                  {t('forecast.budgetLine') || 'Monthly budget'}: {formatForecastAmount(projection.budget)}
+                </span>
+              ) : <span />}
+              {projection.overCount > 0 && (
+                <span className="inline-flex items-center gap-1.5 text-red-500">
+                  <span className="inline-block w-2.5 h-2.5 rounded-xs bg-red-500" aria-hidden="true" />
+                  {(t('forecast.overBudget') || 'Over budget')} · {projection.overCount}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* I17: Two distinct empty states.
             Case 1 — no entries at all: chartData is null.
             Case 2 — entries exist in other years but not the selected year:
                      chartData is set but totalExpenses is 0; year selector
                      remains visible in the header so the user can switch. */}
-        <FinancialTotalsStatus data={expenseSummary} error={expenseState.error} />
+        <FinancialTotalsStatus data={expenseSummary} error={expenseState.error} alreadyShown={[analytics, ownership, hasForecast && forecast]} />
         {expenseState.error && <button className="btn btn-secondary" onClick={expenseState.retry}>{t('expensePages.retry')}</button>}
-        {!chartData ? null : chartData.totalExpenses === 0 ? (
+        {!chartData ? null : chartData.empty && expenseSummary.converted === false ? (
+          <p>{t('charts.totalExpenses')} ({selectedYear}) — {t('financial.unavailable')}</p>
+        ) : chartData.empty ? (
           /* Case 2: entries exist but none in the currently selected year */
           <div className="flex flex-col items-center justify-center py-16 px-6 text-center">
             <div className="w-20 h-20 mx-auto mb-6 rounded-2xl bg-(--color-bg-secondary) flex items-center justify-center opacity-60">
@@ -628,7 +596,7 @@ export default function VehicleCharts() {
               <h2 className="text-sm font-medium text-(--color-text-secondary) mb-2">
                 {t('charts.totalExpenses') || 'Total Expenses'} ({selectedYear})
               </h2>
-              <p className="text-3xl font-bold">{formatExpenseCurrency(chartData.totalExpenses)}</p>
+              <p className="text-3xl font-bold">{chartData.displayTotal}</p>
             </div>
             
             {/* Category breakdown + monthly spend — two per row; stacks on phones */}
@@ -640,15 +608,15 @@ export default function VehicleCharts() {
               </h2>
 
               <div className="flex flex-col items-center gap-4">
-                <DonutChart 
-                  data={chartData.donutData} 
+                {chartData.showDonut && <DonutChart
+                  data={chartData.donutData}
                   total={chartData.totalExpenses}
-                  centerLabel={formatExpenseCurrency(chartData.totalExpenses)}
+                  centerLabel={chartData.displayTotal}
                   totalLabel={t('common.total') || 'Total'}
-                />
+                />}
                 
                 {/* Legend */}
-                <div className="flex-1 space-y-2">
+                <div className="w-full space-y-2">
                   {chartData.donutData.map((item, idx) => (
                     <div key={idx} className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
@@ -659,10 +627,10 @@ export default function VehicleCharts() {
                         <span className="text-sm">{item.label}</span>
                       </div>
                       <div className="text-right">
-                        <span className="text-sm font-medium">{formatExpenseCurrency(item.value)}</span>
-                        <span className="text-xs text-(--color-text-secondary) ml-2">
+                        <span className="text-sm font-medium">{item.displayValue}</span>
+                        {chartData.showDonut && <span className="text-xs text-(--color-text-secondary) ml-2">
                           ({item.percentage}%)
-                        </span>
+                        </span>}
                       </div>
                     </div>
                   ))}
@@ -684,6 +652,8 @@ export default function VehicleCharts() {
               />
             </div>
             </div>
+
+            <ChargingChart summary={expenseSummary} year={selectedYear} />
 
             {/* Stats summary */}
             <div className="bg-(--color-bg-secondary) rounded-2xl p-6">

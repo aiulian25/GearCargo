@@ -9,11 +9,13 @@ const output = resolve(process.env.GC_BROWSER_OUTPUT || '/tmp/gearcargo-gc031/br
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright')
 await mkdir(output, { recursive: true })
 let saveMode = 'success', account = 1
+let editReads
+const releaseHeader = Promise.withResolvers()
 const records = []
 const vehicle = { id: 1, name: 'Navigation fixture', make: 'Fixture', model: 'Car', year: 2026, revision: 1, distance_unit: 'km', current_mileage: 100 }
 const user = () => ({ id: account, username: `Account ${account}`, name: `Account ${account}`, email: `account${account}@example.invalid`, currency: 'GBP', language: 'en', date_format: 'DD/MM/YYYY', timezone: 'Europe/London', volume_unit: 'liters' })
 const identity = () => ({ owner_id: account, owner_key: String(account).repeat(64), generation: 'a'.repeat(64) })
-const entry = { id: 5, revision: 1, date: '2026-01-01', odometer: 100, liters: 10, price_per_liter: 2, total_price: 20, currency: 'GBP', notes: 'Original note', station: 'Fixture station', full_tank: true, attachments: [] }
+const entry = { id: 5, vehicle_id: 1, revision: 3, date: '2026-01-01', odometer: 100, liters: 10, price_per_liter: 2, total_price: 20, currency: 'GBP', notes: 'Original note', station: 'Fixture station', full_tank: true, attachments: [] }
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost')
@@ -25,6 +27,12 @@ const server = http.createServer(async (req, res) => {
       if (url.pathname === '/api/auth/offline-identity') { res.end(JSON.stringify(identity())); return }
       if (url.pathname === '/api/auth/csrf-token') { res.end(JSON.stringify({ csrf_token: 'fixture-csrf' })); return }
       if (url.pathname === '/api/auth/login') { account = 2; res.end(JSON.stringify({ user: user() })); return }
+      if (editReads && req.method === 'GET' && ['/api/vehicles/1', '/api/fuel/5'].includes(url.pathname)) {
+        editReads.push(url.pathname + url.search)
+        // Hold the header until the edit GET reaches the server, in either arrival order.
+        if (url.pathname === '/api/vehicles/1') await releaseHeader.promise
+        else releaseHeader.resolve()
+      }
       if (url.pathname === '/api/vehicles/1' && req.method === 'GET') { res.end(JSON.stringify(vehicle)); return }
       if (url.pathname === '/api/vehicles') { res.end(JSON.stringify({ vehicles: [vehicle] })); return }
       if (url.pathname === '/api/fuel/5' && req.method === 'GET') { res.end(JSON.stringify(entry)); return }
@@ -89,9 +97,17 @@ try {
   // Warm the expense destination and open its edit link through the actual UI.
   const expense = '/vehicles/1/expenses?year=2026&month=1&category=fuel&page=1'
   await page.goto(origin + expense); await page.getByText('Fixture station', { exact: true }).waitFor()
+  editReads = []
   const edit = page.getByRole('button', { name: 'Edit', exact: true }).first(); await edit.click()
-  const notes = page.locator('[name="notes"]'); await notes.waitFor(); await notes.fill('Durable offline note')
+  const notes = page.locator('[name="notes"]')
+  assert.equal(await notes.inputValue(), entry.notes)
+  assert.deepEqual(editReads.sort(), ['/api/fuel/5', '/api/vehicles/1?view=header'])
+  editReads = null
   await context.setOffline(true)
+  await page.reload()
+  assert.equal(await notes.inputValue(), entry.notes)
+  record('Fuel edit starts both reads together and restores saved values on an offline revisit')
+  await notes.fill('Durable offline note')
   await page.getByRole('button', { name: 'Save', exact: true }).click()
   await page.waitForURL(url => url.pathname === '/vehicles/1/expenses')
   assert.equal(new URL(page.url()).search, new URL(origin + expense).search)
@@ -110,6 +126,8 @@ try {
     })
   })
   assert.ok(JSON.stringify(queued).includes('Durable offline note'), JSON.stringify(queued))
+  assert.equal(queued.length, 1)
+  assert.equal(queued[0].headers['If-Match'], `"${entry.revision}"`)
   await writeFile(join(output, 'offline-queue.json'), JSON.stringify(queued, null, 2))
   record('Real production worker durably queues the offline edit; save returns to identical expense filters without prompting')
   await context.setOffline(false)
@@ -151,4 +169,4 @@ try {
     await writeFile(join(output, 'failure.txt'), await page.locator('body').innerText()).catch(() => {})
   }
   console.error({ results, errors }); throw error
-} finally { await browser.close(); await new Promise(resolve => server.close(resolve)) }
+} finally { releaseHeader.resolve(); await browser.close(); await new Promise(resolve => server.close(resolve)) }

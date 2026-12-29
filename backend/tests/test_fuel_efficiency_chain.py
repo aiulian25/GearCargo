@@ -6,8 +6,11 @@ partial fills, and editing/deleting never touched the stored figures.
 
 from datetime import timedelta
 
+import pytest
+
 from app import db
-from app.models import Vehicle, FuelEntry
+from app.models import Vehicle, FuelEntry, User
+from app.services.fuel_efficiency import weighted_efficiency_by_vehicle, weighted_efficiency_query
 from app.utils.timeutils import utc_today
 
 TODAY = utc_today()
@@ -108,6 +111,41 @@ def test_stats_avg_consumption_uses_only_full_windows(app, client, user, auth_he
                        headers=auth_headers(user.id)).get_json()
     # Exactly one efficiency point exists (the second full fill) → avg == 5.0.
     assert round(stats['avg_consumption'], 2) == 5.0
+
+
+def test_grouped_efficiency_matches_weighted_windows_and_skips_unknown_units(user):
+    cars = [Vehicle(user_id=user.id, name=unit, distance_unit=unit)
+            for unit in ('km', 'miles', 'mi', 'unknown')]
+    db.session.add_all(cars)
+    db.session.flush()
+    for car in cars:
+        for distance, rate in [(100, 10), (300, 6), (0, 99), (100, -1), (100, None)]:
+            db.session.add(FuelEntry(user_id=user.id, vehicle_id=car.id, date=TODAY,
+                                     trip_distance=distance, fuel_efficiency=rate))
+    db.session.flush()
+    grouped = weighted_efficiency_by_vehicle(user.id, [car.id for car in cars])
+    assert grouped == pytest.approx({car.id: 7.0 for car in cars[:3]})
+    for car in cars:
+        assert grouped.get(car.id) == weighted_efficiency_query(FuelEntry.vehicle_id == car.id)
+
+
+def test_grouped_efficiency_scopes_both_owners_and_preserves_zero(user):
+    other = User(username='other', email='other@example.invalid', password_hash='unused')
+    db.session.add(other)
+    db.session.flush()
+    car = Vehicle(user_id=user.id, name='Mine')
+    archived = Vehicle(user_id=user.id, name='Archived', archived=True)
+    foreign = Vehicle(user_id=other.id, name='Other')
+    omitted = Vehicle(user_id=user.id, name='Not requested')
+    db.session.add_all([car, archived, foreign, omitted])
+    db.session.flush()
+    for owner, vehicle, rate in [(user, car, 0), (other, car, 8), (user, foreign, 9),
+                                 (user, archived, 10), (user, omitted, 11)]:
+        db.session.add(FuelEntry(user_id=owner.id, vehicle_id=vehicle.id, date=TODAY,
+                                 trip_distance=100, fuel_efficiency=rate))
+    db.session.flush()
+    assert weighted_efficiency_by_vehicle(user.id, []) == {}
+    assert weighted_efficiency_by_vehicle(user.id, [car.id, archived.id, foreign.id]) == {car.id: 0.0}
 
 
 def test_full_fill_without_odometer_accumulates(app, client, user, auth_headers):

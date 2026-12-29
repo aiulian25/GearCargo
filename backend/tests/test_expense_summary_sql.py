@@ -8,8 +8,9 @@ from sqlalchemy import event
 from app import db
 from app.models import (ConsumableEntry, Entry, FuelEntry, InsurancePolicy, ParkingEntry, RepairEntry, ServiceEntry,
                         TaxEntry, User, Vehicle)
-from app.services.expense_ledger import aggregate, load_expenses
+from app.services.expense_ledger import aggregate, load_expenses, summarize_vehicle_statistics
 from app.utils.timeutils import utc_today
+from tests.benchmark_api import sql_meter
 
 RATES = {'GBP': '0.85', 'USD': '1.10'}
 DISPLAY_CURRENCIES = ['GBP', 'EUR', 'XYZ']
@@ -126,3 +127,27 @@ def test_statistics_do_not_load_each_entry(app, client, user, auth_headers, long
     totals = response.json['totals']
     assert totals['fuel'] == float(FILL_AMOUNT * HISTORY_FILLS)
     assert len(loaded_entries) == LOADED_ENTRIES_ALLOWED
+
+
+@pytest.mark.parametrize('currency', DISPLAY_CURRENCIES)
+def test_statistics_match_independent_periods_in_three_reads(history, currency, loaded_entries):
+    today = utc_today()
+    car = history[0]
+    # Count SQL across all periods and annualisation, including any deferred
+    # policy attributes the calculation might accidentally load per policy.
+    with sql_meter(db.engine) as measure, measure() as counts:
+        lifetime, year, month, annual, policy_count = summarize_vehicle_statistics(
+            car, currency, RATES, today)
+
+    assert counts.sql == 3
+    assert not loaded_entries
+    assert policy_count == 1
+    assert annual['insurance_estimate'] == {'GBP': 374.04, 'EUR': 440.05, 'XYZ': 0}[currency]
+    assert annual['converted'] == (currency != 'XYZ')
+
+    for actual, start in [(lifetime, None), (year, today.replace(month=1, day=1)),
+                          (month, today.replace(day=1))]:
+        expected = aggregate(load_expenses([car], start, today), currency, RATES, start, today)
+        # The stats route consumes the totals, never the per-month chart series.
+        expected['monthly'] = []
+        assert actual == expected

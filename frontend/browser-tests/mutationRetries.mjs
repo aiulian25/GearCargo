@@ -45,9 +45,13 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.url.startsWith('/api/') || req.url.startsWith('/__gc007/')) {
       if (blockWrites && ordinaryWrite(req)) { req.socket.destroy(); return }
+      const capture = loseFuelResponse && req.url === '/api/fuel' && req.method === 'POST'
+      const headers = { ...req.headers, 'x-gc007-fixture': 'disposable-browser-only' }
+      // The lost response is parsed directly by Node, before browser decompression.
+      if (capture) headers['accept-encoding'] = 'identity'
       const proxy = http.request({ socketPath: process.env.GC_BACKEND_SOCKET, method: req.method,
-        path: req.url, headers: { ...req.headers, 'x-gc007-fixture': 'disposable-browser-only' } }, response => {
-        if (loseFuelResponse && req.url === '/api/fuel' && req.method === 'POST') {
+        path: req.url, headers }, response => {
+        if (capture) {
           loseFuelResponse = false
           blockWrites = true
           committedFuelKey = req.headers['idempotency-key']
@@ -132,6 +136,74 @@ async function sync(page, queueName = 'gearcargo-account-queue-v1') {
   await cdp.send('ServiceWorker.dispatchSyncEvent', { origin, registrationId, tag: `workbox-background-sync:${queueName}`, lastChance: true })
   await cdp.detach()
 }
+async function offlineCharging(page, vehicleId) {
+  const url = `/vehicles/${vehicleId}/charging`
+  const session = { vehicle_id: vehicleId, date: '2025-05-01', location_type: 'public',
+    energy_basis: 'metered', energy_kwh: '20.000', tariff_per_kwh: '0.250000', fixed_fee: '1.50' }
+  async function replay(method, entry, data) {
+    blockWrites = true
+    const saved = await page.evaluate(async ({ method, vehicleId, entry, data }) => {
+      const { chargingApi, mutationOptions } = window.gc007
+      const config = mutationOptions(entry)
+      try {
+        if (method === 'POST') await chargingApi.create(vehicleId, data, config)
+        else if (method === 'PUT') await chargingApi.update(vehicleId, entry.id, data, config)
+        else await chargingApi.delete(vehicleId, entry.id, config)
+      } catch (error) {
+        return { code: error.code, status: error.response?.status, key: config.headers['Idempotency-Key'] }
+      }
+    }, { method, vehicleId, entry, data })
+    assert.equal(saved?.code, 'OFFLINE_QUEUED')
+    assert.equal(saved.status, 202)
+    const pending = await rows(page)
+    assert.equal(pending.length, 1)
+    const [row] = pending
+    assert.equal(row.method, method)
+    assert.equal(row.path, '/api' + url + (entry ? '/' + entry.id : ''))
+    assert.equal(row.metadata.operationId, saved.key)
+    assert.equal(row.headers['Idempotency-Key'], saved.key)
+    assert.equal(row.headers['If-Match'], entry ? `"${entry.revision}"` : undefined)
+    assert.deepEqual(JSON.parse(row.body), data)
+    blockWrites = false
+    await sync(page)
+    await until(async () => (await rows(page)).length === 0, `charging ${method} drains`)
+    return page.evaluate(async url => (await window.gc007.api.get(url)).data, url)
+  }
+  const created = await replay('POST', null, session)
+  assert.equal(created.total, 1)
+  const [entry] = created.entries
+  assert.equal(entry.vehicle_id, vehicleId)
+  assert.equal(entry.amount, '6.50')
+
+  // Older tabs do send mutation headers, but do not recognise a durable 202.
+  // They must see a failed request, as must inherently online-only actions.
+  blockWrites = true
+  const failures = await page.evaluate(async ({ vehicleId, url, session, entry }) => {
+    const { api, chargingApi, mutationOptions } = window.gc007
+    const item = url + '/' + entry.id
+    const writes = [
+      api.post(url, session, mutationOptions()),
+      api.put(item, { billed_total: '9.00' }, mutationOptions(entry)),
+      api.delete(item, mutationOptions(entry)),
+      chargingApi.setDefaults({ currency: 'GBP', tariff_per_kwh: '0.300000' }, mutationOptions()),
+      chargingApi.delete(vehicleId, entry.id, { ...mutationOptions(entry), params: { documents: 'delete' } }),
+    ]
+    return Promise.all(writes.map(request => request.then(() => 'unexpected success', error => error.code)))
+  }, { vehicleId, url, session, entry })
+  assert.deepEqual(failures, Array(5).fill('ERR_NETWORK'))
+  assert.deepEqual(await rows(page), [])
+
+  const edited = await replay('PUT', entry, { vehicle_id: vehicleId, billed_total: '6.20' })
+  assert.equal(edited.total, 1)
+  const [updated] = edited.entries
+  assert.equal(updated.id, entry.id)
+  assert.equal(updated.amount, '6.20')
+  assert.notEqual(updated.revision, entry.revision)
+  const deleted = await replay('DELETE', updated, null)
+  assert.equal(deleted.total, 0)
+  results.push({ scenario: 'Offline charging create, edit and delete', queuedAndReplayed: 3,
+    unmarkedAndOnlineOnlyRejected: failures.length, remaining: deleted.total })
+}
 try {
   const context = await browser.newContext()
   const page = await pageIn(context)
@@ -198,6 +270,42 @@ try {
   const held = await message(page, { type: 'REVIEW_OFFLINE_QUEUE', action: 'export', identity: scope })
   assert(held.entries.some(entry => entry.reason === 'mutation_conflict' && entry.body.includes('Queued stale draft')))
   results.push({ scenario: 'Offline revision conflict', retainedForReview: true })
+
+  if (mode !== 'before') {
+    const charge = await page.evaluate(async id => {
+      const { api, mutationOptions } = window.gc007
+      const url = '/vehicles/' + id + '/charging'
+      const base = '/vehicles/' + id
+      const history = [base + '/timeline', base + '/recent-activity', '/vehicles/recent-transactions', '/vehicles/charging-defaults',
+        base + '/timeline?type=charging', base + '/expense-records?category=charging&year=2025']
+      await api.get(history[0]) // warm a previously cacheable page
+      const intent = mutationOptions()
+      const data = { date: '2025-04-30', location_type: 'public', energy_basis: 'metered',
+        energy_kwh: '20.000', tariff_per_kwh: '0.250000', fixed_fee: '1.50' }
+      const first = (await api.post(url, data, intent)).data.entry
+      const retry = (await api.post(url, data, intent)).data.entry
+      const item = url + '/' + first.id
+      const bill = (await api.put(item, { billed_total: '6.20' }, mutationOptions(first))).data.entry
+      const list = (await api.get(url)).data
+      const saved = (await api.get(item)).data
+      for (const path of history) {
+        const response = await api.get(path)
+        if (response.headers['x-gearcargo-online-only'] !== '1') throw new Error('Missing online-only marker on ' + path)
+      }
+      const cached = (await Promise.all((await caches.keys()).map(async key =>
+        (await (await caches.open(key)).keys()).some(req => {
+          const { pathname, search } = new URL(req.url)
+          return pathname.startsWith('/api' + url) || history.some(path => pathname + search === '/api' + path)
+        })
+      ))).some(Boolean)
+      await api.delete(item, mutationOptions(bill))
+      return { estimate: first.amount, same: first.id === retry.id, total: list.total,
+        billed: saved.amount, cached, remaining: (await api.get(url)).data.total }
+    }, vehicle.id)
+    assert.deepEqual(charge, { estimate: '6.50', same: true, total: 1, billed: '6.20', cached: false, remaining: 0 })
+    results.push({ scenario: 'Charging retry and online-only reads', ...charge })
+    await offlineCharging(page, vehicle.id)
+  }
   console.log(JSON.stringify(results, null, 2))
   await context.close()
 } finally {

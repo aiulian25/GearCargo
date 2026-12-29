@@ -9,8 +9,8 @@ from sqlalchemy.exc import OperationalError
 
 from app import db
 from app.models import (Attachment, ActivityLog, Backup, BackupSchedule, BlockedDevice,
-                        BlockedIP, ConsumableEntry, DueDismissal, EmailConsentLog, Entry,
-                        FuelEntry, InsurancePolicy, NotificationLog, ParkingEntry, Passkey,
+                        BlockedIP, ChargingEntry, ConsumableEntry, DueDismissal, EmailConsentLog, Entry,
+                        FuelEntry, InspectionResult, InsurancePolicy, NotificationLog, ParkingEntry, Passkey,
                         PushSubscription, Reminder, RepairEntry,
                         ReportShare, ServiceEntry, TaxEntry, Todo, User, UserSession, Vehicle)
 from app.utils.timeutils import utc_naive_now, utc_today
@@ -36,6 +36,18 @@ def write_file(root, relative, data=b'private receipt'):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     return path
+
+
+def write_vehicle_photo(vid):
+    from app.routes.backup import get_uploads_folder
+    from app.services.vehicle_photos import thumbnail_references
+
+    photo = f'/uploads/vehicles/{vid}.jpg'
+    db.session.get(Vehicle, vid).photo = photo
+    variants = thumbnail_references(photo)
+    assert set(variants) == {128, 640}
+    return [write_file(get_uploads_folder(), ref.removeprefix('/uploads/'), ref.encode())
+            for ref in (photo, variants[128], variants[640])]
 
 
 def simple_vehicle(app, user):
@@ -68,8 +80,16 @@ def test_commit_failure_preserves_vehicle_and_receipt(app, user, monkeypatch):
     assert Attachment.query.filter_by(vehicle_id=vid).count() == 1
 
 
+def add_charge(uid, vid):
+    charge = ChargingEntry(user_id=uid, vehicle_id=vid, date=utc_today(), location_type='home',
+                           energy_kwh=20, energy_basis='metered', measurement_point='supply',
+                           charger_type='ac', tariff_per_kwh='0.25', cost_basis='calculated', amount=5)
+    db.session.add(charge)
+    db.session.flush()
+    return charge.id
+
+
 def populate_all(app, user):
-    from app.routes.backup import get_uploads_folder
     vid, receipt = simple_vehicle(app, user)
     uid = user.id
     entries = []
@@ -77,6 +97,10 @@ def populate_all(app, user):
         row = cls(user_id=uid, vehicle_id=vid, date=utc_today(), title=cls.__name__, amount=10)
         db.session.add(row); db.session.flush(); entries.append(row)
     service = entries[1]
+    charge_id = add_charge(uid, vid)
+    charge_file = write_file(app.config['UPLOAD_FOLDER'], f'{uid}/charge.pdf')
+    db.session.add(Attachment(user_id=uid, vehicle_id=vid, entry_id=charge_id,
+                              filename='charge.pdf', filepath=str(charge_file)))
     indirect_file = write_file(app.config['UPLOAD_FOLDER'], f'{uid}/indirect.pdf')
     indirect = Attachment(user_id=uid, vehicle_id=vid, entry_id=service.id, filename='indirect.pdf', filepath=str(indirect_file))
     db.session.add(indirect); db.session.flush()
@@ -87,8 +111,18 @@ def populate_all(app, user):
         start_date=utc_today(), end_date=utc_today()+timedelta(days=60), renewed_from_id=policy.id)
     entries[3].insurance_policy_id = policy.id
     reminder = Reminder(user_id=uid, title='Reminder', due_date=utc_today(), source_service_id=service.id)
-    todo = Todo(user_id=uid, vehicle_id=vid, title='Task')
-    db.session.add_all([renewal, reminder, todo]); db.session.flush()
+    todo = Todo(user_id=uid, vehicle_id=vid, title='Task', estimate_amount=0,
+                estimate_currency='GBP', due_date=utc_today(), reminder_enabled=True)
+    selected = Reminder(user_id=uid, vehicle_id=vid, title='Oil', due_mileage=15000,
+                        maintenance_component='oil_change', maintenance_service_id=service.id,
+                        maintenance_basis={'date': None, 'odometer': 5000, 'months': None,
+                                           'distance': 10000, 'manual': False})
+    inspection = InspectionResult(user_id=uid, vehicle_id=vid, checklist_id='winter',
+                                  season_year=2025, occurrence=1, item_id='winter_tires',
+                                  status='failed', note='Replace both')
+    db.session.add_all([renewal, reminder, selected, todo, inspection]); db.session.flush()
+    inspection.todo_id = todo.id
+    inspection.task_linked_at = utc_naive_now()
     db.session.add(NotificationLog(user_id=uid, reminder_id=reminder.id,
                                     title='Notice', notification_type='reminder', channel='push'))
     kinds = {'service': service.id, 'tax': entries[3].id, 'fine': entries[4].id,
@@ -96,8 +130,7 @@ def populate_all(app, user):
              'document': indirect.id, 'reminder': reminder.id, 'todo': todo.id}
     for kind, rid in kinds.items():
         db.session.add(DueDismissal(user_id=uid, kind=kind, ref_id=rid))
-    photo = write_file(get_uploads_folder(), f'vehicles/{vid}.jpg', b'car photo')
-    db.session.get(Vehicle, vid).photo = f'/uploads/vehicles/{vid}.jpg'
+    photos = write_vehicle_photo(vid)
     share = ReportShare(user_id=uid, token_hash='a'*64, vehicle_ids=[vid], expires_at=utc_naive_now()+timedelta(days=1))
     db.session.add(share); db.session.commit()
     # Reproduce a pre-GC017 omitted vehicle through maintenance SQL. Normal ORM
@@ -107,7 +140,7 @@ def populate_all(app, user):
     with db.engine.begin() as connection:
         connection.execute(Attachment.__table__.update().where(Attachment.id == indirect_id).values(vehicle_id=None))
     db.session.expire_all()
-    return vid, [receipt, indirect_file, photo]
+    return vid, [receipt, indirect_file, charge_file, *photos]
 
 
 def other_owner():
@@ -121,14 +154,17 @@ def other_owner():
 def test_vehicle_deletes_every_child_with_constraints(app, user, client, auth_headers):
     vid, files = populate_all(app, user)
     oid, ovid = other_owner()
+    survivor = add_charge(oid, ovid)
+    db.session.commit()
     response = client.delete(f'/api/vehicles/{vid}?hard=true', headers=auth_headers(user.id))
     assert response.status_code == 200, response.json
     assert response.json['cleanup']['state'] == 'completed'
     db.session.expire_all()
-    for cls in (Entry, Attachment, Reminder, Todo, InsurancePolicy, NotificationLog, DueDismissal):
+    for cls in (Entry, Attachment, Reminder, Todo, InspectionResult, InsurancePolicy, NotificationLog, DueDismissal):
         assert cls.query.filter_by(user_id=user.id).count() == 0, cls
     assert db.session.get(Vehicle, vid) is None
     assert db.session.get(Vehicle, ovid).user_id == oid
+    assert db.session.scalars(select(ChargingEntry.__table__.c.id)).all() == [survivor]
     assert all(not path.exists() for path in files)
     assert ReportShare.query.filter_by(user_id=user.id).one().revoked
 
@@ -152,7 +188,11 @@ def account_fixture(app, user):
     abandoned = write_file(get_uploads_folder(), f'avatars/{user.id}/old.jpg')
     files.extend([avatar, history, abandoned])
     user.avatar = f'/uploads/avatars/{user.id}/current.jpg'
-    user.preferences = {'avatar_history': [f'/uploads/avatars/{user.id}/history.jpg']}
+    user.preferences = {
+        'avatar_history': [f'/uploads/avatars/{user.id}/history.jpg'],
+        'dashboard_layout': {'version': 1, 'widgets': [], 'pinned_actions': ['add_fuel'],
+                             'favourite_vehicle_id': vid},
+    }
     sub = PushSubscription(user_id=user.id, endpoint='https://push.invalid', p256dh_key='key', auth_key='key')
     db.session.add(sub); db.session.flush()
     db.session.add(NotificationLog(user_id=user.id, subscription_id=sub.id,
@@ -191,6 +231,8 @@ def test_account_deletes_owned_pii_unbound_files_and_every_fk(app, user, client,
     from app.models import DeletionTask
     uid = user.id
     oid, ovid, files = account_fixture(app, user)
+    survivor = add_charge(oid, ovid)
+    db.session.commit()
     # No Redis service in this fixture; model a deployment without Redis.
     monkeypatch.setitem(app.config, 'REDIS_URL', 'memory://')
     response, actor_id = delete_account(client, auth_headers, uid, oid)
@@ -199,6 +241,7 @@ def test_account_deletes_owned_pii_unbound_files_and_every_fk(app, user, client,
     db.session.expire_all()
     assert db.session.get(User, uid) is None
     assert db.session.get(Vehicle, ovid).user_id == oid
+    assert db.session.scalars(select(ChargingEntry.__table__.c.id)).all() == [survivor]
     for table in db.metadata.tables.values():
         if 'user_id' in table.c:
             assert db.session.execute(select(table.c.id).where(table.c.user_id == uid)).first() is None, table.name
@@ -284,6 +327,43 @@ def test_shared_file_survives_for_other_owner(app, user):
     assert receipt.exists()
 
 
+def test_shared_photo_and_thumbnails_survive_until_last_vehicle_deleted(app, user):
+    from app.services.deletion import cleanup_pending, delete_owned_data
+    vid, _ = simple_vehicle(app, user)
+    oid, ovid = other_owner()
+    files = write_vehicle_photo(vid)
+    survivor = db.session.get(Vehicle, ovid)
+    survivor.photo = f'vehicles/{vid}.jpg'  # A legacy reference to the same upload.
+    survivor.archived = True
+    db.session.commit()
+
+    delete_owned_data(user.id, vehicle_id=vid)
+    assert cleanup_pending()['pending'] == 0
+    assert all(path.is_file() for path in files)
+
+    delete_owned_data(oid, vehicle_id=ovid)
+    assert cleanup_pending()['pending'] == 0
+    assert all(not path.exists() for path in files)
+
+
+def test_only_changed_thumbnail_stays_pending_until_repaired(app, user):
+    from app.services.deletion import cleanup_pending, delete_owned_data
+    vid, receipt = simple_vehicle(app, user)
+    original, small, large = write_vehicle_photo(vid)
+    db.session.commit()
+    delete_owned_data(user.id, vehicle_id=vid)
+    expected = small.read_bytes()
+    small.write_bytes(b'different contents')
+    assert cleanup_pending() == {'completed': 3, 'pending': 1}
+    assert not any(path.exists() for path in (receipt, original, large))
+    assert small.read_bytes() == b'different contents'
+
+    small.write_bytes(expected)
+    db.session.remove()
+    assert cleanup_pending() == {'completed': 1, 'pending': 0}
+    assert not small.exists()
+
+
 def test_shared_file_survives_overlapping_storage_roots(app, user, monkeypatch):
     from app.routes import backup
     from app.services.deletion import delete_owned_data, cleanup_pending
@@ -343,6 +423,7 @@ def test_account_commit_failure_has_no_success_audit_or_file_loss(app, user, cli
     assert response[1] == 500
     db.session.expire_all()
     assert db.session.get(User, uid) is not None
+    assert ChargingEntry.query.filter_by(user_id=uid).one().energy_kwh == 20
     assert all(p.exists() for p in files)
     assert DeletionTask.query.count() == 0
     assert ActivityLog.query.filter_by(event_type='user_deleted').count() == 0
@@ -468,6 +549,7 @@ def test_missing_storage_retains_cleanup_task(app, user):
 def test_complete_inbound_foreign_key_inventory(app):
     """A new child table/link requires an explicit deletion-policy review."""
     expected = {
+        'inspection_results': {'user_id', 'vehicle_id', 'todo_id'},
         'statement_batches': {'user_id'},
         'statement_transactions': {'user_id', 'batch_id'},
         'statement_matches': {'user_id', 'transaction_id', 'entry_id'},
@@ -481,11 +563,11 @@ def test_complete_inbound_foreign_key_inventory(app):
         'import_batches': {'user_id'},
         'import_identities': {'user_id', 'first_batch_id', 'last_batch_id'},
         'vehicles': {'user_id'}, 'entries': {'user_id', 'vehicle_id'},
-        **{name: {'id'} for name in ('fuel_entries', 'service_entries', 'repair_entries', 'parking_entries', 'consumable_entries')},
+        **{name: {'id'} for name in ('fuel_entries', 'charging_entries', 'electric_reviews', 'service_entries', 'repair_entries', 'parking_entries', 'consumable_entries')},
         'tax_entries': {'id', 'insurance_policy_id'},
-        'attachments': {'entry_id', 'vehicle_id', 'user_id'},
+        'attachments': {'entry_id', 'reminder_id', 'todo_id', 'vehicle_id', 'user_id'},
         'insurance_policies': {'user_id', 'vehicle_id', 'document_attachment_id', 'renewed_from_id'},
-        'reminders': {'user_id', 'vehicle_id', 'source_service_id', 'completed_from_id'},
+        'reminders': {'user_id', 'vehicle_id', 'source_service_id', 'maintenance_service_id', 'completed_from_id'},
         'todos': {'user_id', 'vehicle_id', 'completed_from_id'},
         'notification_logs': {'user_id', 'subscription_id', 'reminder_id', 'vehicle_id'},
         **{name: {'user_id'} for name in ('backups', 'backup_schedules', 'push_subscriptions', 'email_consent_logs',

@@ -5,6 +5,7 @@ import { getQueueState, settleSignOut } from '../db/mutationQueue'
 import { beginIdentityTransition, establishOfflineIdentity, restoreOfflineIdentity, forgetBoundIdentity, getBoundIdentity } from '../utils/offlineIdentity'
 import { LOWEST_SERVER_ERROR, REQUEST_TIMEOUT, TOO_MANY_REQUESTS } from '../config/httpStatus'
 import { SIGN_OUT_URL } from '../config/session'
+import { sameLayout, supportsLayout } from '../utils/dashboardLayout'
 
 const AuthContext = createContext(null)
 
@@ -212,11 +213,27 @@ export function AuthProvider({ children }) {
   
   const updateUser = useCallback(async (data) => {
     const identity = getBoundIdentity()
+    if (data.expected_dashboard_layout) {
+      // Bind the editor to this account across retries. Profile changes stay
+      // online-only, even though they carry the same owner headers as records.
+      if (!identity || identity.owner_id !== user.id) throw new Error('Sign-in changed.')
+      const response = await api.put('/auth/me', data, { _offlineIdentity: identity })
+      const confirmed = response.data.user
+      if (confirmed?.id !== user.id || !supportsLayout(confirmed.dashboard_layout)
+          || !sameLayout(confirmed.dashboard_layout, data.dashboard_layout)) {
+        throw new Error('Dashboard update was not confirmed.')
+      }
+      // A layout save does not need the extra private fields returned by PUT.
+      const next = { ...user, dashboard_layout: confirmed.dashboard_layout }
+      await savePrivateProfile(next, identity)
+      setUser(next)
+      return next
+    }
     const response = await api.put('/auth/me', data)
     await savePrivateProfile(response.data.user, identity)
     setUser(response.data.user)
     return response.data.user
-  }, [])
+  }, [user])
   
   const refreshUser = useCallback(async () => {
     try {

@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { fuelApi, vehicleApi } from '../services/api'
 import AddVehicleFuel from '../pages/vehicles/AddVehicleFuel'
-import { privateNavigationState } from '../utils/privateNavigation'
+import { privateNavigationState, readPrivateNavigationState } from '../utils/privateNavigation'
 
 const { session, mutation } = vi.hoisted(() => ({
   session: {
@@ -13,7 +13,7 @@ const { session, mutation } = vi.hoisted(() => ({
   },
   mutation: { capture: vi.fn(), options: () => ({}) },
 }))
-vi.mock('../services/api', () => ({ fuelApi: { get: vi.fn(), create: vi.fn(), update: vi.fn() }, vehicleApi: { getById: vi.fn() } }))
+vi.mock('../services/api', () => ({ fuelApi: { get: vi.fn(), create: vi.fn(), update: vi.fn() }, vehicleApi: { getHeader: vi.fn() } }))
 vi.mock('../utils/offlineIdentity', () => ({
   getBoundIdentity: () => session.identity, requireCurrentIdentity: vi.fn(), workerMessage: vi.fn(),
 }))
@@ -36,10 +36,11 @@ const STATEMENT_ROW = { date: '2026-10-01', amount: 60, currency: 'EUR', vendor:
 const LITERS = '40'
 const PRICE_PER_LITER = '1.5'
 
-function renderForm(navigationState = null) {
-  return render(<MemoryRouter initialEntries={[{ pathname: ADD_FUEL_PATH, state: navigationState }]}>
+function renderForm(navigationState = null, search = '') {
+  return render(<MemoryRouter initialEntries={[{ pathname: ADD_FUEL_PATH, search, state: navigationState }]}>
     <Routes>
       <Route path="/vehicles/:id/fuel/add" element={<AddVehicleFuel />} />
+      <Route path="/vehicles/1/search" element={<p>Documents</p>} />
       <Route path="*" element={<p>Destination</p>} />
     </Routes>
   </MemoryRouter>)
@@ -61,7 +62,7 @@ const savedCurrency = () => waitFor(() => {
 
 beforeEach(() => {
   vi.clearAllMocks()
-  vehicleApi.getById.mockResolvedValue({ data: VEHICLE })
+  vehicleApi.getHeader.mockResolvedValue({ data: VEHICLE })
   fuelApi.create.mockResolvedValue({ data: {} })
 })
 afterEach(cleanup)
@@ -81,3 +82,47 @@ it('keeps the currency of the bank statement row an entry is drafted from', asyn
 
   expect(await savedCurrency()).toBe(STATEMENT_ROW.currency)
 })
+
+function reviewedReceipt(overrides = {}) {
+  return privateNavigationState({ prefill: {
+    ...STATEMENT_ROW, amount: '62.15',
+    receipt: { vehicleId: 1, attachmentId: 17, revision: 9, unit: 'liters', fuelVolume: '40', unitPrice: '1.5', ...overrides },
+  } })
+}
+
+it('consumes the review only once, retains the explicit foreign total and clears it at account change', async () => {
+  const state = reviewedReceipt()
+  const view = renderForm(state, '?receipt=17')
+  await view.findByText('receiptReview.attached')
+  expect(readPrivateNavigationState(state)).toBeNull()
+  expect(view.container.textContent).toContain('addFuel.totalCost (€)')
+  expect(view.container.querySelector('#station_name').value).toBe(STATEMENT_ROW.vendor)
+  expect(view.container.querySelector('#date').value).toBe(STATEMENT_ROW.date)
+  fireEvent.change(view.container.querySelector('#liters'), { target: { value: LITERS } })
+  fireEvent.change(view.container.querySelector('#price_per_liter'), { target: { value: PRICE_PER_LITER } })
+  expect(view.container.querySelector('#total_cost').value).toBe('62.15')
+  const original = session.identity
+  try {
+    session.identity = { ...original, generation: 'f'.repeat(64) }
+    act(() => window.dispatchEvent(new Event('offline-identity-changed')))
+    await view.findByText('receiptReview.expired')
+    expect(view.container.querySelector('form')).toBeNull()
+    expect(fuelApi.create).not.toHaveBeenCalled()
+  } finally {
+    session.identity = original
+  }
+})
+
+it.each(['reload', 'vehicle', 'attachment', 'archived', 'missing ID'])(
+  'offers recovery without exposing the reviewed values after %s', async reason => {
+    const state = reason === 'reload' ? null : reviewedReceipt(reason === 'vehicle' ? { vehicleId: 9 } : {})
+    if (reason === 'archived') vehicleApi.getHeader.mockResolvedValue({ data: { ...VEHICLE, archived: true } })
+    const view = renderForm(state, reason === 'missing ID' ? '' : reason === 'attachment' ? '?receipt=19' : '?receipt=17')
+    await view.findByText('receiptReview.expired')
+    expect(view.container.querySelector('form')).toBeNull()
+    expect(readPrivateNavigationState(state)).toBeNull()
+    fireEvent.click(view.getByText('shareTarget.viewDocuments'))
+    expect(await view.findByText('Documents')).toBeTruthy()
+    expect(fuelApi.create).not.toHaveBeenCalled()
+  },
+)

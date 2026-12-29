@@ -1,7 +1,7 @@
-import { calendarDaysBetween, localDate } from '../../utils/dateFormat'
-import { useState, useEffect } from 'react'
+import { calendarDaysBetween, parseCalendarDate } from '../../utils/dateFormat'
+import { useState, useEffect, useMemo, useRef } from 'react'
 import { Link } from 'react-router-dom'
-import { vehicleApi } from '../../services/api'
+import { checklistApi, vehicleApi } from '../../services/api'
 import { useTranslation } from '../../contexts/LanguageContext'
 import { useAuth } from '../../contexts/AuthContext'
 import SeasonalChecklists from '../../components/checklists/SeasonalChecklists'
@@ -51,12 +51,110 @@ const Icons = {
 
 export default function Checklists() {
   const { t } = useTranslation()
+  const [garage, setGarage] = useState(null)
+  return (
+    <div className="p-4 pb-24">
+      <div className="flex items-center gap-3 mb-6">
+        <div className="w-10 h-10 rounded-xl bg-(--color-accent)/10 flex items-center justify-center text-(--color-accent) shrink-0">
+          {Icons.checklist}
+        </div>
+        <h1 className="text-lg font-semibold min-w-0">{t('checklistsPage.title')}</h1>
+      </div>
+      <div className="mb-6">
+        <SeasonalChecklists showOnlyInSeason={false} garage={garage} />
+      </div>
+      <VehicleRecommendations onGarage={setGarage} />
+    </div>
+  )
+}
+
+// Both service and fuel signals may be null. A missing signal is not an
+// all-clear, and a malformed row should not discard the rest of the garage.
+function validRow(row) {
+  return Number.isInteger(row?.id) && typeof row.name === 'string'
+    && (row.next_service_days === null ? row.next_service === null
+      : Number.isInteger(row.next_service_days) && parseCalendarDate(row.next_service))
+    && (row.next_service_title == null || typeof row.next_service_title === 'string')
+    && (row.avg_consumption === null || Number.isFinite(row.avg_consumption))
+    && (row.insurance_expiry === null || parseCalendarDate(row.insurance_expiry))
+    && (row.tax_due_date === null || parseCalendarDate(row.tax_due_date))
+}
+
+const priorityOrder = { high: 0, medium: 1, low: 2 }
+
+function buildAlerts({ vehicles, asOf }, completed, t, distanceUnit, fuelSystem) {
+  const alerts = []
+  const mpgLabel = t(fuelSystem === 'us' ? 'units.mpgUs' : 'units.mpgUk')
+  for (const car of vehicles) {
+    const vehicle = { vehicleId: car.id, vehicleName: car.name }
+    const days = car.next_service_days
+    // Logging a health action doesn't close an underlying reminder. Keep the
+    // clicked occurrence and the log entry itself hidden for this visit only.
+    const ref = car.next_service_ref ?? car.next_service_title
+    const occurrence = `${car.id}:${car.next_service}:${ref}`
+    if (days !== null && !completed.has(occurrence) && !completed.has(car.next_service_ref)) {
+      alerts.push({
+        ...vehicle,
+        id: `service-${car.id}`,
+        type: 'service_due',
+        title: car.next_service_title || t('checklistsPage.serviceDue'),
+        occurrence,
+        daysUntil: days,
+        priority: days <= 7 ? 'high' : days <= 30 ? 'medium' : 'low',
+        icon: Icons.wrench,
+        color: 'text-blue-500',
+        bgColor: 'bg-blue-500/10',
+      })
+    }
+
+    function expiry(date, type, title, icon, color, bgColor) {
+      if (!date) return
+      const daysUntil = calendarDaysBetween(date, asOf)
+      if (daysUntil > 0 && daysUntil <= 60) {
+        alerts.push({
+          ...vehicle, id: `${type}-${car.id}`, type, title: t(title), daysUntil,
+          priority: daysUntil <= 14 ? 'high' : daysUntil <= 30 ? 'medium' : 'low',
+          icon, color, bgColor,
+        })
+      }
+    }
+    expiry(car.insurance_expiry, 'insurance', 'checklistsPage.insuranceExpiry',
+      Icons.shield, 'text-green-500', 'bg-green-500/10')
+    expiry(car.tax_due_date, 'tax', 'checklistsPage.taxDue',
+      Icons.clock, 'text-rose-500', 'bg-rose-500/10')
+
+    // The grouped read always supplies L/100km. Convert only for display.
+    if (car.avg_consumption > 12) {
+      alerts.push({
+        ...vehicle,
+        id: `fuel-${car.id}`,
+        type: 'fuel_efficiency',
+        title: t('checklistsPage.highFuelConsumption'),
+        consumption: formatFuelEconomy(car.avg_consumption, car.distance_unit || distanceUnit, 1, { system: fuelSystem, mpgLabel }),
+        priority: 'low',
+        icon: Icons.fuel,
+        color: 'text-amber-500',
+        bgColor: 'bg-amber-500/10',
+      })
+    }
+  }
+  return alerts.sort((a, b) => priorityOrder[a.priority] - priorityOrder[b.priority]
+    || (a.daysUntil ?? Infinity) - (b.daysUntil ?? Infinity))
+}
+
+function VehicleRecommendations({ onGarage }) {
+  const { t } = useTranslation()
   const { user } = useAuth()
   // F16: MPG gallon system (US vs Imperial) follows the user's region.
   const fuelSystem = resolveFuelSystem({ country: user?.country_preference, currency: user?.currency, volumeUnit: user?.volume_unit })
-  const mpgLabel = t(fuelSystem === 'us' ? 'units.mpgUs' : 'units.mpgUk') || 'MPG'
-  const [recommendations, setRecommendations] = useState([])
-  const [isLoading, setIsLoading] = useState(true)
+  const [snapshot, setSnapshot] = useState({ vehicles: [] })
+  const [completed, setCompleted] = useState(() => new Set())
+  const recommendations = useMemo(() => buildAlerts(snapshot, completed, t, user?.distance_unit, fuelSystem),
+    [snapshot, completed, t, user?.distance_unit, fuelSystem])
+  const [status, setStatus] = useState('loading')
+  const [attempt, setAttempt] = useState(0)
+  const heading = useRef(null)
+  const trigger = useRef(null)
 
   // Mark Done state
   const [completingRec, setCompletingRec] = useState(null)
@@ -65,48 +163,10 @@ export default function Checklists() {
   const [recError, setRecError] = useState(null)
   const [recSuccess, setRecSuccess] = useState(false)
 
-  useEffect(() => {
-    const fetchData = async () => {
-      try {
-        const vehiclesRes = await vehicleApi.getAll()
-        const vehiclesList = vehiclesRes.data.vehicles || []
-        const allRecommendations = []
-        
-        for (const vehicle of vehiclesList) {
-          try {
-            const statsRes = await vehicleApi.getStats(vehicle.id)
-            const stats = statsRes.data
-            
-            allRecommendations.push(...buildVehicleAlerts(vehicle, stats))
-          } catch (err) {
-            console.error(`Failed to fetch stats for vehicle ${vehicle.id}:`, err)
-          }
-        }
-
-        // Sort by priority and days until due
-        allRecommendations.sort((a, b) => {
-          const priorityOrder = { high: 0, medium: 1, low: 2 }
-          if (priorityOrder[a.priority] !== priorityOrder[b.priority]) {
-            return priorityOrder[a.priority] - priorityOrder[b.priority]
-          }
-          return (a.daysUntil || 999) - (b.daysUntil || 999)
-        })
-
-        setRecommendations(allRecommendations)
-
-      } catch (error) {
-        console.error('Failed to fetch data:', error)
-      } finally {
-        setIsLoading(false)
-      }
-    }
-
-    fetchData()
-  }, []) // eslint-disable-line react-hooks/exhaustive-deps
-
   const handleMarkDone = (rec, e) => {
     e.preventDefault()
     e.stopPropagation()
+    trigger.current = e.currentTarget
     setCompletingRec(rec)
     setRecForm({ mileage: '', notes: '' })
     setRecError(null)
@@ -114,7 +174,7 @@ export default function Checklists() {
   }
 
   const handleCompleteSubmit = async () => {
-    if (!completingRec) return
+    if (!completingRec || completing || recSuccess) return
     setCompleting(true)
     setRecError(null)
     try {
@@ -130,13 +190,10 @@ export default function Checklists() {
       if (recForm.notes.trim()) {
         payload.notes = recForm.notes.trim()
       }
-      await vehicleApi.completeHealthAction(completingRec.vehicleId, payload)
+      const { data } = await vehicleApi.completeHealthAction(completingRec.vehicleId, payload)
       setRecSuccess(true)
-      setTimeout(() => {
-        setRecommendations(prev => prev.filter(r => r.id !== completingRec.id))
-        setCompletingRec(null)
-        setRecSuccess(false)
-      }, 1000)
+      setCompleted(prev => new Set(prev).add(completingRec.occurrence).add(`service:${data.service_entry_id}`))
+      refreshAlerts()
     } catch (err) {
       setRecError(err.response?.data?.error || t('common.failed') || 'Failed. Please try again.')
     } finally {
@@ -144,102 +201,55 @@ export default function Checklists() {
     }
   }
 
-  const handleCloseRecModal = () => {
-    if (completing) return
+  function closeDialog() {
     setCompletingRec(null)
     setRecError(null)
     setRecSuccess(false)
+    const target = trigger.current?.isConnected ? trigger.current : heading.current
+    target?.focus()
   }
 
-  const buildVehicleAlerts = (vehicle, stats) => {
-    const alerts = []
-    const today = localDate()
+  const handleCloseRecModal = () => {
+    if (!completing) closeDialog()
+  }
 
-    // Next service due
-    if (stats?.next_service_days !== null && stats?.next_service_days !== undefined) {
-      alerts.push({
-        id: `service-${vehicle.id}`,
-        vehicleId: vehicle.id,
-        vehicleName: vehicle.name,
-        type: 'service_due',
-        title: stats.next_service_title || t('checklistsPage.serviceDue') || 'Service Due',
-        description: stats.next_service,
-        daysUntil: stats.next_service_days,
-        priority: stats.next_service_days <= 7 ? 'high' : stats.next_service_days <= 30 ? 'medium' : 'low',
-        icon: Icons.wrench,
-        color: 'text-blue-500',
-        bgColor: 'bg-blue-500/10',
-      })
-    }
+  useEffect(() => {
+    if (!recSuccess) return
+    const timer = setTimeout(closeDialog, 1000)
+    return () => clearTimeout(timer)
+  }, [recSuccess])
 
-    // Insurance expiry
-    if (vehicle?.insurance_expiry) {
-      const daysUntil = calendarDaysBetween(vehicle.insurance_expiry, today)
-      
-      if (daysUntil <= 60 && daysUntil > 0) {
-        alerts.push({
-          id: `insurance-${vehicle.id}`,
-          vehicleId: vehicle.id,
-          vehicleName: vehicle.name,
-          type: 'insurance_expiry',
-          title: t('checklistsPage.insuranceExpiry') || 'Insurance Expiry',
-          descriptionDate: vehicle.insurance_expiry,
-          daysUntil,
-          priority: daysUntil <= 14 ? 'high' : daysUntil <= 30 ? 'medium' : 'low',
-          icon: Icons.shield,
-          color: 'text-green-500',
-          bgColor: 'bg-green-500/10',
-        })
+  useEffect(() => {
+    let active = true
+    async function loadAlerts() {
+      const { data } = await checklistApi.getRecommendations()
+      if (!active) return
+      // Older grouped responses predate as_of. Service offsets also use UTC.
+      const asOf = data?.as_of ?? new Date().toISOString().slice(0, 10)
+      if (!Array.isArray(data?.vehicles) || !parseCalendarDate(asOf)) {
+        throw new Error('Missing checklist recommendations')
       }
+      const vehicles = data.vehicles.filter(validRow)
+      setSnapshot({ vehicles, asOf })
+      // Inspections use the same active, owner-scoped list. No third
+      // request on opening Checklists, even with many vehicles.
+      if (vehicles.length || data.vehicles.length === 0) onGarage(vehicles)
+      setStatus(vehicles.length === data.vehicles.length ? 'ready' : vehicles.length ? 'partial' : 'failed')
     }
+    loadAlerts().catch(() => {
+      if (active) setStatus('failed')
+    })
+    return () => { active = false }
+  }, [attempt, onGarage])
 
-    // Tax due
-    if (vehicle?.tax_due_date) {
-      const daysUntil = calendarDaysBetween(vehicle.tax_due_date, today)
-      
-      if (daysUntil <= 60 && daysUntil > 0) {
-        alerts.push({
-          id: `tax-${vehicle.id}`,
-          vehicleId: vehicle.id,
-          vehicleName: vehicle.name,
-          type: 'tax_due',
-          title: t('checklistsPage.taxDue') || 'Tax Due',
-          descriptionDate: vehicle.tax_due_date,
-          daysUntil,
-          priority: daysUntil <= 14 ? 'high' : daysUntil <= 30 ? 'medium' : 'low',
-          icon: Icons.clock,
-          color: 'text-rose-500',
-          bgColor: 'bg-rose-500/10',
-        })
-      }
-    }
+  function refreshAlerts() {
+    setStatus('loading')
+    setAttempt(value => value + 1)
+  }
 
-    // Fuel efficiency alert — direction depends on display unit:
-    //   L/100km: higher value = worse → flag if > 12
-    //   MPG:     lower value = worse  → flag if < 28  (28 MPG ≈ 12 L/100km)
-    const _fuelUnit = stats?.fuel_economy_unit || 'L/100km'
-    const _highConsumption = stats?.avg_consumption && (
-      _fuelUnit === 'mpg'
-        ? stats.avg_consumption < 28
-        : stats.avg_consumption > 12
-    )
-    if (_highConsumption) {
-      alerts.push({
-        id: `fuel-${vehicle.id}`,
-        vehicleId: vehicle.id,
-        vehicleName: vehicle.name,
-        type: 'fuel_efficiency',
-        title: t('checklistsPage.highFuelConsumption') || 'High Fuel Consumption',
-        description: formatFuelEconomy(stats.avg_consumption, vehicle.distance_unit || user?.distance_unit, 1, { system: fuelSystem, mpgLabel }),
-        priority: 'low',
-        icon: Icons.fuel,
-        color: 'text-amber-500',
-        bgColor: 'bg-amber-500/10',
-      })
-    }
-
-    return alerts
-
+  function retry() {
+    heading.current.focus({ preventScroll: true })
+    refreshAlerts()
   }
 
   const getPriorityBadge = (priority) => {
@@ -260,43 +270,34 @@ export default function Checklists() {
     )
   }
 
-  if (isLoading) {
-    return (
-      <div className="p-4">
-        <div className="skeleton h-8 w-48 rounded-lg mb-4" />
-        <div className="space-y-3">
-          {[1, 2, 3, 4, 5].map(i => (
-            <div key={i} className="skeleton h-20 rounded-xl" />
-          ))}
-        </div>
-      </div>
-    )
-  }
-
   return (
-    <div className="p-4 pb-24">
-      {/* Header */}
-      <div className="flex items-center gap-3 mb-6">
-        <div className="w-10 h-10 rounded-xl bg-(--color-accent)/10 flex items-center justify-center text-(--color-accent) shrink-0">
-          {Icons.checklist}
+    <section aria-labelledby="vehicle-alerts-title">
+      <h2 id="vehicle-alerts-title" ref={heading} tabIndex={-1} className="mb-4 text-sm font-semibold text-(--color-text-secondary)">
+        {t('checklistsPage.vehicleAlerts')}
+      </h2>
+
+      {status === 'loading' && (
+        <div className="space-y-3">
+          <p role="status" className="text-sm text-(--color-text-secondary)">{t('checklistsPage.loadingAlerts')}</p>
+          {!recommendations.length && <>
+            <div aria-hidden="true" className="skeleton h-20 rounded-xl" />
+            <div aria-hidden="true" className="skeleton h-20 rounded-xl" />
+          </>}
         </div>
-        <h1 className="text-lg font-semibold min-w-0">{t('checklistsPage.title')}</h1>
-      </div>
-
-      {/* Seasonal Checklists Section */}
-      <div className="mb-6">
-        <SeasonalChecklists showOnlyInSeason={false} />
-      </div>
-
-      {/* Vehicle Recommendations Section */}
-      <div className="mb-4">
-        <h2 className="text-sm font-semibold text-(--color-text-secondary)">
-          {t('checklistsPage.vehicleAlerts') || 'Vehicle Alerts'}
-        </h2>
-      </div>
+      )}
+      {(status === 'failed' || status === 'partial') && (
+        <div className="card mb-3 flex flex-wrap items-center justify-between gap-3 text-sm">
+          <p id="vehicle-alerts-error" role="alert">
+            {t(status === 'partial' ? 'checklistsPage.alertsIncomplete' : 'checklistsPage.alertsUnavailable')}
+          </p>
+          <button type="button" onClick={retry} aria-describedby="vehicle-alerts-error" className="btn btn-secondary scroll-my-24">
+            {t('common.retry')}
+          </button>
+        </div>
+      )}
 
       {/* Recommendations List */}
-      {recommendations.length === 0 ? (
+      {status === 'ready' && recommendations.length === 0 && (
         <div className="card text-center py-12">
           <div className="w-16 h-16 rounded-full bg-green-500/10 flex items-center justify-center mx-auto mb-4">
             <span className="text-green-500">{Icons.check}</span>
@@ -308,7 +309,8 @@ export default function Checklists() {
             {t('checklistsPage.noRecommendations') || 'No urgent recommendations for your vehicles'}
           </p>
         </div>
-      ) : (
+      )}
+      {recommendations.length > 0 && (
         <div className="space-y-3">
           {recommendations.map(rec => {
             const canMarkDone = rec.type === 'service_due'
@@ -327,14 +329,12 @@ export default function Checklists() {
                     <span className="text-(--color-text-muted)">{Icons.car}</span>
                     {rec.vehicleName}
                   </p>
-                  {rec.daysUntil !== undefined && (
-                    <p className="text-xs text-(--color-text-muted) mt-1">
-                      {rec.daysUntil <= 0 
-                        ? t('checklistsPage.overdue') || 'Overdue'
-                        : `${rec.daysUntil} ${t('common.days') || 'days'} ${t('checklistsPage.remaining') || 'remaining'}`
-                      }
-                    </p>
-                  )}
+                  <p className="text-xs text-(--color-text-muted) mt-1">
+                    {rec.consumption ?? (rec.daysUntil < 0
+                      ? t('checklistsPage.overdue')
+                      : rec.daysUntil === 0 ? t('common.today')
+                        : `${rec.daysUntil} ${t('common.days')} ${t('checklistsPage.remaining')}`)}
+                  </p>
                 </div>
               </>
             )
@@ -377,7 +377,7 @@ export default function Checklists() {
       )}
 
       {/* Summary */}
-      {recommendations.length > 0 && (
+      {status === 'ready' && recommendations.length > 0 && (
         <div className="mt-6 grid grid-cols-3 gap-3">
           <div className="card text-center py-3">
             <p className="text-lg font-semibold text-red-500">
@@ -417,6 +417,17 @@ export default function Checklists() {
             role="dialog"
             aria-modal="true"
             aria-labelledby="rec-mark-done-title"
+            onKeyDown={event => {
+              if (event.key === 'Escape') handleCloseRecModal()
+              if (event.key !== 'Tab') return
+              const fields = event.currentTarget.querySelectorAll('input:enabled, textarea:enabled, button:enabled')
+              const first = fields[0], last = fields[fields.length - 1]
+              if (event.shiftKey ? event.target === first : event.target === last) {
+                event.preventDefault()
+                const target = event.shiftKey ? last : first
+                target.focus()
+              }
+            }}
             className="bg-(--color-bg-card) rounded-2xl border border-(--color-border) w-full max-w-sm shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
@@ -441,10 +452,12 @@ export default function Checklists() {
             <div className="px-5 py-4 space-y-4">
               {/* Mileage — optional */}
               <div>
-                <label className="block text-sm font-medium mb-1.5">
+                <label htmlFor="rec-mark-done-mileage" className="block text-sm font-medium mb-1.5">
                   {t('vehicleHealth.markDoneMileageOptional') || 'Mileage at Service (optional)'}
                 </label>
                 <input
+                  id="rec-mark-done-mileage"
+                  autoFocus
                   type="number"
                   inputMode="numeric"
                   min="0"
@@ -475,14 +488,14 @@ export default function Checklists() {
 
               {/* Error */}
               {recError && (
-                <p className="text-xs text-red-500 bg-red-500/10 rounded-lg px-3 py-2">
+                <p role="alert" className="text-xs text-red-500 bg-red-500/10 rounded-lg px-3 py-2">
                   {recError}
                 </p>
               )}
 
               {/* Success */}
               {recSuccess && (
-                <p className="text-xs text-green-600 dark:text-green-400 bg-green-500/10 rounded-lg px-3 py-2 flex items-center gap-2">
+                <p role="status" className="text-xs text-green-600 dark:text-green-400 bg-green-500/10 rounded-lg px-3 py-2 flex items-center gap-2">
                   {Icons.check}
                   {t('vehicleHealth.markDoneSuccess') || 'Service recorded successfully'}
                 </p>
@@ -514,6 +527,6 @@ export default function Checklists() {
           </div>
         </div>
       )}
-    </div>
+    </section>
   )
 }

@@ -12,6 +12,7 @@ from sqlalchemy.orm import selectinload
 from app import db
 from app.models import Vehicle, RepairEntry
 from app.routes.auth import token_required
+from app.routes.reviewed_receipt import expense_source
 from app.utils.entryparse import (
     InvalidFieldError,
     invalid_field_response,
@@ -76,7 +77,7 @@ def get_repair_entries(current_user):
     # R4-15: batch the attachments the rows serialize — one query for the
     # page instead of one per entry.
     entries = query.options(selectinload(RepairEntry.attachments)) \
-        .order_by(RepairEntry.date.desc()).paginate(
+        .order_by(RepairEntry.date.desc(), RepairEntry.id.desc()).paginate(
         page=page, per_page=per_page, error_out=False
     )
     
@@ -94,14 +95,9 @@ def get_repair_entries(current_user):
 def create_repair_entry(current_user):
     """Create a new repair entry."""
     data = request.get_json()
-    
-    vehicle = Vehicle.query.filter_by(
-        id=data.get('vehicle_id'),
-        user_id=current_user.id
-    ).first()
-    
-    if not vehicle:
-        return jsonify({'error': 'Vehicle not found'}), 404
+    vehicle, receipt, error = expense_source(current_user.id, data)
+    if error:
+        return error
     
     if not data.get('repair_type') and not data.get('repair_types'):
         return jsonify({'error': 'Repair type is required'}), 400
@@ -114,7 +110,7 @@ def create_repair_entry(current_user):
         repair_types_list = [data['repair_type']]
     
     # Validate repair types — only allow known values (module-level set).
-    repair_types_list = [rt for rt in repair_types_list if rt in VALID_REPAIR_TYPES]
+    repair_types_list = [rt for rt in repair_types_list if isinstance(rt, str) and rt in VALID_REPAIR_TYPES]
     if not repair_types_list:
         return jsonify({'error': 'At least one valid repair type is required'}), 400
     
@@ -142,8 +138,14 @@ def create_repair_entry(current_user):
         parts_cost = parse_optional_amount(data.get('parts_cost'))
         currency = parse_currency_code(data.get('currency') or current_user.chosen_currency)
 
-        raw_amount = data.get('total_cost') or data.get('cost') or data.get('amount', 0)
-        amount = parse_amount(raw_amount) if raw_amount else 0.0
+        if receipt is not None:
+            # Parts and labour may exclude tax or discounts. Keep the reviewed final total.
+            amount = parse_amount(data.get('total_cost', data.get('cost', data.get('amount'))))
+            if amount <= 0:
+                return jsonify({'error': 'Check the reviewed invoice total.'}), 400
+        else:
+            raw_amount = data.get('total_cost') or data.get('cost') or data.get('amount', 0)
+            amount = parse_amount(raw_amount) if raw_amount else 0.0
     except InvalidFieldError as invalid:
         payload, status = invalid_field_response(invalid)
         return jsonify(payload), status
@@ -179,6 +181,8 @@ def create_repair_entry(current_user):
     if entry.odometer and entry.odometer > (vehicle.current_mileage or 0):
         vehicle.current_mileage = entry.odometer
     
+    if receipt is not None:
+        entry.attachments.append(receipt)
     db.session.add(entry)
     commit_mutation()
 

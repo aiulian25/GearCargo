@@ -3,10 +3,13 @@ GearCargo - Email Notification Service
 Handles all email notifications: alerts, reminders, reports
 """
 
+from collections import defaultdict
 from datetime import datetime, date, timedelta, timezone
+from decimal import Decimal
 from flask import current_app, render_template_string
 from flask_mail import Message
 from app import mail, db
+from app.services.shared_report import report_cost_note, report_rate_note
 from app.utils.timeutils import utc_today
 from typing import List, Dict, Any, Tuple
 import logging
@@ -162,6 +165,12 @@ WEEKLY_REPORT_TEMPLATE = """
             <span class="stat-label">Total Fuel Spent</span>
             <span class="stat-value currency">{{ summary.currency }}{{ summary.fuel_spent }}</span>
         </div>
+        {% if summary.charging_entries %}
+        <div class="stat-row">
+            <span class="stat-label">Charging ({{ summary.charging_entries }})</span>
+            <span class="stat-value currency">{{ summary.currency }}{{ summary.charging_total }}</span>
+        </div>
+        {% endif %}
         <div class="stat-row">
             <span class="stat-label">Services Performed</span>
             <span class="stat-value">{{ summary.services }}</span>
@@ -210,6 +219,12 @@ MONTHLY_REPORT_TEMPLATE = """
             <span class="stat-label">Fuel</span>
             <span class="stat-value currency">{{ summary.currency }}{{ summary.fuel_total }}</span>
         </div>
+        {% if summary.charging_entries %}
+        <div class="stat-row">
+            <span class="stat-label">Charging ({{ summary.charging_entries }})</span>
+            <span class="stat-value currency">{{ summary.currency }}{{ summary.charging_total }}</span>
+        </div>
+        {% endif %}
         <div class="stat-row">
             <span class="stat-label">Services</span>
             <span class="stat-value currency">{{ summary.currency }}{{ summary.services_total }}</span>
@@ -244,6 +259,7 @@ MONTHLY_REPORT_TEMPLATE = """
             <tr>
                 <th>Vehicle</th>
                 <th>Fuel</th>
+                {% if summary.charging_entries %}<th>Charging</th>{% endif %}
                 <th>Service</th>
                 <th>Total</th>
             </tr>
@@ -253,6 +269,7 @@ MONTHLY_REPORT_TEMPLATE = """
             <tr>
                 <td>{{ v.name }}</td>
                 <td class="currency">{{ summary.currency }}{{ v.fuel }}</td>
+                {% if summary.charging_entries %}<td class="currency">{{ summary.currency }}{{ v.charging }}</td>{% endif %}
                 <td class="currency">{{ summary.currency }}{{ v.service }}</td>
                 <td class="currency" style="font-weight: 500;">{{ summary.currency }}{{ v.total }}</td>
             </tr>
@@ -659,6 +676,9 @@ def get_service_alerts(user_id: int, days_ahead: int = 30) -> List[Dict]:
         Reminder.due_date.isnot(None),
         Reminder.due_date >= utc_today(),
         Reminder.due_date <= cutoff,
+        # Selected reminders use the reminder category and its own email
+        # preference and snooze filter. Never also include them as services.
+        Reminder.maintenance_component.is_(None),
         Reminder.reminder_type.in_(SERVICE_TYPES)
     ).all()
 
@@ -740,7 +760,7 @@ def _currency_symbol(currency_code: str) -> str:
     return CURRENCY_SYMBOLS.get(code, f'{code} ')
 
 
-APPROXIMATE_TOTALS_NOTE = 'Totals are approximate: some amounts have no currency or no exchange rate.'
+APPROXIMATE_TOTALS_NOTE = report_rate_note('missing')
 
 
 class _DisplayTotal:
@@ -751,29 +771,53 @@ class _DisplayTotal:
     currency, so a report must convert BEFORE adding — the same F1/F28 rule the
     dashboard, vehicle stats and the PDF report already follow.
 
-    ``note`` says so when a sum left out an amount with no currency, or added one
-    unconverted because its exchange rate was unavailable.
+    Use one snapshot across categories and the per-vehicle breakdown. Any
+    excluded amount makes the report partial, even if later subtotals are complete.
     """
 
     def __init__(self, display_currency: str):
         self.display_currency = display_currency
-        self.note = ''
+        self.rates = None
+        self.converted = True
+        self.fx_applied = False
+        self.unpriced_count = 0
 
-    def of(self, amounts) -> float:
-        pairs = [(currency.upper() if currency else None, float(amount or 0))
-                 for currency, amount in amounts]
-        # The FX lookup is skipped entirely when every amount is already in the
-        # display currency: that is the common case, and these builders run inside
-        # a scheduled job where an avoidable outbound call is pure cost.
-        if all(currency == self.display_currency for currency, _ in pairs):
-            return sum((amount for _, amount in pairs), 0.0)
+    @property
+    def note(self):
+        from app.services.currency import rate_metadata
+        metadata = rate_metadata(self.rates, converted=self.converted, fx_applied=self.fx_applied)
+        return report_cost_note(metadata['rate_status'], self.unpriced_count)
 
+    def charging(self, user_id, vehicle_ids, start, end):
+        """Fetch each active vehicle's session costs once, preserving unknowns and free charges."""
+        from app.models import Entry
+
+        rows = db.session.query(Entry.vehicle_id, Entry.currency, Entry.amount).filter(
+            Entry.type == 'charging', Entry.user_id == user_id, Entry.vehicle_id.in_(vehicle_ids),
+            Entry.date.between(start, min(end, utc_today())))
+        totals = defaultdict(Decimal)
+        count = 0
+        for vid, currency, amount in rows:
+            count += 1
+            if amount is None:
+                self.unpriced_count += 1
+            # Retain a vehicle row even if every charging cost is unknown or zero.
+            totals[vid] += self.of([(currency, amount)]) if amount is not None else Decimal(0)
+        return count, totals
+
+    def of(self, amounts) -> Decimal:
         from app.services import currency as currency_service
-        rates = currency_service.get_rates_cached(current_app._get_current_object())
-        total, converted, _fx_applied = currency_service.sum_to_display(
-            pairs, self.display_currency, rates)
-        if not converted:
-            self.note = APPROXIMATE_TOTALS_NOTE
+        total = Decimal(0)
+        for source, amount in amounts:
+            if amount and source and source.upper() != self.display_currency:
+                self.fx_applied = True
+                if self.rates is None:
+                    self.rates = currency_service.get_rates_cached(current_app._get_current_object())
+            value = currency_service.convert(amount, source, self.display_currency, self.rates)
+            if value is None:
+                self.converted = False
+            else:
+                total += value
         return total
 
 
@@ -801,7 +845,10 @@ def get_user_weekly_summary(user_id: int) -> Dict:
     ).all()
 
     display_total = _DisplayTotal(display_currency)
-    fuel_spent = display_total.of((e.currency, e.total_price or e.amount) for e in fuel_entries)
+    display_total.unpriced_count = sum(e.total_price is None and e.amount is None for e in fuel_entries)
+    fuel_spent = display_total.of((e.currency, e.total_price if e.total_price is not None else e.amount)
+                                  for e in fuel_entries)
+    charge_count, charges = display_total.charging(user_id, vehicle_ids, week_ago, utc_today())
 
     # Services
     services = ServiceEntry.query.filter(
@@ -825,6 +872,9 @@ def get_user_weekly_summary(user_id: int) -> Dict:
         'total_vehicles': len(vehicles),
         'fuel_entries': len(fuel_entries),
         'fuel_spent': f"{fuel_spent:.2f}",
+        'charging_entries': charge_count,
+        'charging_total': f"{sum(charges.values()):.2f}",
+        'cost_complete': display_total.converted and not display_total.unpriced_count,
         'services': services,
         'distance': f"{distance:,.0f}",
         'distance_unit': user.distance_unit or 'km',
@@ -879,39 +929,47 @@ def get_user_monthly_summary(user_id: int, month: int, year: int) -> Tuple[Dict,
     # R4-02: fuel books its total in `total_price`; every other entry type uses
     # the shared `amount` column (`cost` exists only as a to_dict alias).
     def _fuel_amounts(entries):
-        return ((e.currency, e.total_price or e.amount) for e in entries)
+        return ((e.currency, e.total_price if e.total_price is not None else e.amount) for e in entries)
 
     def _entry_amounts(entries):
         return ((e.currency, e.amount) for e in entries)
 
     display_total = _DisplayTotal(display_currency)
+    display_total.unpriced_count = sum(e.total_price is None and e.amount is None for e in fuel_entries)
     fuel_total = display_total.of(_fuel_amounts(fuel_entries))
     services_total = display_total.of(_entry_amounts(service_entries))
     repairs_total = display_total.of(_entry_amounts(repair_entries))
     parking_total = display_total.of(_entry_amounts(parking_entries))
     taxes_total = display_total.of(_entry_amounts(tax_entries))
     insurance_total = display_total.of((p.currency, p.premium) for p in policies)
+    charge_count, charges = display_total.charging(user_id, vehicle_ids, first_day, last_day)
+    charging_total = sum(charges.values())
 
     grand_total = (fuel_total + services_total + repairs_total
-                   + parking_total + taxes_total + insurance_total)
+                   + parking_total + taxes_total + insurance_total + charging_total)
 
     # Per-vehicle breakdown, grouped from the rows already fetched above.
     vehicle_breakdown = []
     for v in vehicles:
         v_fuel = display_total.of(_fuel_amounts(e for e in fuel_entries if e.vehicle_id == v.id))
         v_service = display_total.of(_entry_amounts(e for e in service_entries if e.vehicle_id == v.id))
-        v_total = v_fuel + v_service
+        v_charging = charges.get(v.id, 0)
+        v_total = v_fuel + v_service + v_charging
 
-        if v_total > 0:
+        if v_total > 0 or v.id in charges:
             vehicle_breakdown.append({
                 'name': v.name,
                 'fuel': f"{v_fuel:.2f}",
+                'charging': f"{v_charging:.2f}",
                 'service': f"{v_service:.2f}",
                 'total': f"{v_total:.2f}"
             })
 
     return {
         'fuel_total': f"{fuel_total:.2f}",
+        'charging_entries': charge_count,
+        'charging_total': f"{charging_total:.2f}",
+        'cost_complete': display_total.converted and not display_total.unpriced_count,
         'services_total': f"{services_total:.2f}",
         'repairs_total': f"{repairs_total:.2f}",
         'parking_total': f"{parking_total:.2f}",

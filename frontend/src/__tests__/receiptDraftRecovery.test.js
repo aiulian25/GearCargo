@@ -132,3 +132,78 @@ it('keeps the original file if a successful response does not confirm the intend
   expect(h.rows[0].status).toBe('parent_conflict')
   expect(h.rows[0].blob).toBe(original)
 })
+
+const charge = { resource: 'charging', parentRevision: 16 }
+const upload = { id: 8, vehicle_id: 3, entry_id: null, expense_link: null, filename: 'proof.pdf', revision: 5, category: 'receipt', is_pdf: true }
+const linkedCharge = { type: 'charging', id: 12, vehicle_id: 3, revision: 17, attachments: [{ ...upload, entry_id: 12 }] }
+
+it('reuses a charging upload and both revisions after losing the final link reply', async () => {
+  const h = harness(charge)
+  h.fetchFn.mockResolvedValueOnce(Response.json({ attachment: upload }, { status: 201 }))
+    .mockResolvedValueOnce(Response.json(upload)).mockRejectedValueOnce(new Error('lost response'))
+    .mockResolvedValueOnce(Response.json({ entry: linkedCharge }))
+  await h.manager.replay(Infinity)
+  expect(h.rows[0]).toMatchObject({ ...charge, attachmentId: 8, linkRevision: 5, blob: original, status: 'retry' })
+  h.advance(31000)
+  await h.manager.replay(Infinity)
+  const calls = h.fetchFn.mock.calls.map(([req]) => req)
+  expect(calls.map(req => req.method)).toEqual(['POST', 'GET', 'PUT', 'PUT'])
+  expect((await calls[0].formData()).get('category')).toBe('receipt')
+  for (const req of calls.slice(2)) {
+    expect(req.url).toBe('https://test.invalid/api/vehicles/3/charging/12')
+    expect(req.headers.get('If-Match')).toBe('"16"')
+    expect(req.headers.get('Idempotency-Key')).toBe('original-link-operation')
+    expect(await req.json()).toEqual({ vehicle_id: 3, receipt_attachment_id: 8, receipt_revision: 5 })
+  }
+  expect(h.rows).toHaveLength(0)
+})
+
+it('uses an existing eligible vehicle document without a second upload', async () => {
+  const h = harness({ ...charge, attachmentId: 8, blob: null })
+  h.fetchFn.mockResolvedValueOnce(Response.json({ ...upload, category: 'document' }))
+    .mockResolvedValueOnce(Response.json({ entry: linkedCharge }))
+  await h.manager.replay(Infinity)
+  expect(h.fetchFn.mock.calls.map(([req]) => req.method)).toEqual(['GET', 'PUT'])
+  expect(h.rows).toHaveLength(0)
+})
+
+it('only refreshes a changed file revision on explicit review and never changes the charge revision', async () => {
+  const h = harness({ ...charge, attachmentId: 8, linkRevision: 4, uploadFilename: upload.filename })
+  h.fetchFn.mockResolvedValueOnce(Response.json({ code: 'RECEIPT_PARENT_MISMATCH' }, { status: 409 }))
+    .mockResolvedValueOnce(Response.json(upload)).mockResolvedValueOnce(Response.json({ entry: linkedCharge }))
+  await h.manager.replay(Infinity)
+  await h.manager.replay(Infinity)
+  expect(h.fetchFn).toHaveBeenCalledOnce()
+  const [row] = h.rows
+  expect(row.status).toBe('mutation_conflict')
+  await h.manager.review(A, { type: 'retry', id: row.id, version: row.version })
+  await h.manager.replay(Infinity)
+  expect(h.fetchFn.mock.calls.map(([req]) => req.method)).toEqual(['PUT', 'GET', 'PUT'])
+  const [req] = h.fetchFn.mock.lastCall
+  expect(req.headers.get('If-Match')).toBe('"16"')
+  expect(req.headers.get('Idempotency-Key')).not.toBe('original-link-operation')
+  expect((await req.json()).receipt_revision).toBe(5)
+  expect(h.rows).toHaveLength(0)
+})
+
+it.each([{ vehicle_id: 4 }, { id: 9 }, { filename: 'different.pdf' }, { expense_link: { kind: 'insurance', id: 12 } },
+  { entry_id: 12, expense_link: { kind: 'fuel', id: 12 } }])('keeps the file when the original upload changed %j', async patch => {
+  const h = harness({ ...charge, attachmentId: 8, uploadFilename: upload.filename })
+  h.fetchFn.mockResolvedValue(Response.json({ ...upload, ...patch }))
+  await h.manager.replay(Infinity)
+  expect(h.fetchFn.mock.calls.map(([req]) => req.method)).toEqual(['GET'])
+  expect(h.rows[0]).toMatchObject({ status: 'parent_conflict', blob: original })
+})
+
+it.each([null, { type: 'fuel' }, { id: 13 }, { vehicle_id: 4 }, { attachments: [] },
+  { attachments: [{ ...upload, entry_id: 11 }] }])('never treats a charge conflict or wrong link as success %j', async patch => {
+  const h = harness({ ...charge, attachmentId: 8, linkRevision: 5 })
+  h.fetchFn.mockResolvedValue(patch ? Response.json({ entry: { ...linkedCharge, ...patch } })
+    : Response.json({ code: 'REVISION_CONFLICT', current: linkedCharge }, { status: 409 }))
+  await h.manager.replay(Infinity)
+  const [row] = h.rows
+  expect(row).toMatchObject({ status: 'parent_conflict', blob: original, attachmentId: 8 })
+  await expect(h.manager.review(A, { type: 'retry', id: row.id, version: row.version })).rejects.toThrow()
+  await h.manager.replay(Infinity)
+  expect(h.fetchFn).toHaveBeenCalledOnce()
+})

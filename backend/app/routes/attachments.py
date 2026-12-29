@@ -6,14 +6,17 @@ from app.services.vehicle_archive import active_vehicle_condition
 from app.services.mutations import mutation_endpoint, commit_mutation, defer_after_commit, after_rollback
 
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import uuid
 import re as _re
 from flask import Blueprint, request, jsonify, current_app, send_file
 from werkzeug.utils import secure_filename
 
-from sqlalchemy import func
+from sqlalchemy import case, func
 from app import db
-from app.models import Vehicle, Entry, Attachment
+from app.models import Vehicle, Entry, Attachment, Reminder, Todo
+from app.models.attachment import TASK_PARENTS
 from app.utils.entryparse import (
     InvalidFieldError,
     invalid_field_response,
@@ -31,6 +34,43 @@ attachments_bp = Blueprint('attachments', __name__)
 # VehicleDocuments.jsx (upload and edit) plus `insurance_document`, which the
 # upload route below uses to route an insurance attachment. `category` is a
 # String(50) that was written verbatim, so anything at all reached the column.
+TASK_MODELS = {'reminder_id': Reminder, 'todo_id': Todo}
+UNAVAILABLE_LINK = {'kind': 'unavailable'}
+PARENT_MISMATCH_CODE = 'RECEIPT_PARENT_MISMATCH'
+
+
+def _locked_task(field, task_id, owner_id):
+    return TASK_MODELS[field].query.filter_by(id=task_id, user_id=owner_id).with_for_update().first()
+
+
+def _positive_id(value):
+    """A JSON record ID as an integer, or None when it is not one."""
+    try:
+        if isinstance(value, bool) or int(value) <= 0 or str(int(value)) != str(value):
+            return None
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _task_links(attachments, owner_id, links):
+    """A task's document resolves to that task; a contradictory link stays unavailable."""
+    resolved = {}
+    for kind, field in TASK_PARENTS.items():
+        linked = [item for item in attachments if getattr(item, field) is not None]
+        if not linked:
+            continue
+        model = TASK_MODELS[field]
+        task_vehicles = dict(db.session.query(model.id, model.vehicle_id).filter(
+            model.id.in_({getattr(item, field) for item in linked}), model.user_id == owner_id).all())
+        for item in linked:
+            task_id = getattr(item, field)
+            consistent = (links[item.id] is None and task_id in task_vehicles
+                          and task_vehicles[task_id] == item.vehicle_id)
+            resolved[item.id] = {'kind': kind, 'id': task_id} if consistent else UNAVAILABLE_LINK
+    return resolved
+
+
 ATTACHMENT_CATEGORIES = frozenset({
     'receipt', 'invoice', 'insurance', 'insurance_document', 'registration',
     'maintenance', 'warranty', 'photo', 'document', 'manual', 'other',
@@ -243,6 +283,52 @@ def _transcode_heic_to_jpeg(src_path, dest_folder):
     return unique, temp
 
 
+def _expense_links(attachments, owner_id):
+    """Resolve one page of existing parents without guessing from editable categories.
+
+    Policies point back to the document and have a separate ID space. Count
+    every reference, but only expose one matching parent. Stale, ambiguous or
+    inconsistent links must not present a document as free to attach again.
+    """
+    from app.models import InsurancePolicy
+
+    revisions = {a.id: a.revision for a in attachments}
+    if not revisions:
+        return {}
+    links = dict.fromkeys(revisions, UNAVAILABLE_LINK)
+    policy_id = case((
+        (InsurancePolicy.user_id == owner_id) & (InsurancePolicy.vehicle_id == Attachment.vehicle_id),
+        InsurancePolicy.id,
+    ))
+    rows = db.session.query(
+        Attachment.id, Attachment.revision, Attachment.entry_id, Entry.type,
+        func.count(InsurancePolicy.id), func.max(policy_id),
+    ).select_from(Attachment).outerjoin(
+        Vehicle, Vehicle.id == Attachment.vehicle_id,
+    ).outerjoin(
+        Entry, (Entry.id == Attachment.entry_id) & (Entry.user_id == owner_id)
+        & (Entry.vehicle_id == Attachment.vehicle_id),
+    ).outerjoin(
+        InsurancePolicy, InsurancePolicy.document_attachment_id == Attachment.id,
+    ).filter(
+        Attachment.user_id == owner_id, Attachment.id.in_(revisions.keys()),
+        (Attachment.vehicle_id.is_(None) | (Vehicle.user_id == owner_id)),
+    ).group_by(Attachment.id, Attachment.revision, Attachment.entry_id, Entry.type)
+
+    for aid, revision, entry_id, kind, count, policy in rows:
+        if revision != revisions[aid]:
+            continue
+        if entry_id is not None:
+            if not count and kind in {'fuel', 'charging', 'service', 'tax', 'repair', 'parking', 'consumable'}:
+                links[aid] = {'kind': kind, 'id': entry_id}
+        elif count == 1 and policy is not None:
+            links[aid] = {'kind': 'insurance', 'id': policy}
+        elif not count:
+            links[aid] = None
+    links.update(_task_links(attachments, owner_id, links))
+    return links
+
+
 @attachments_bp.route('', methods=['GET'])
 @token_required
 def get_attachments(current_user):
@@ -267,6 +353,11 @@ def get_attachments(current_user):
     if entry_id:
         query = query.filter(Attachment.entry_id == entry_id)
 
+    for field in TASK_MODELS:
+        task_id = request.args.get(field, type=int)
+        if task_id:
+            query = query.filter(getattr(Attachment, field) == task_id)
+
     if category:
         query = query.filter(Attachment.category == category)
 
@@ -284,9 +375,12 @@ def get_attachments(current_user):
     attachments = query.order_by(Attachment.created_at.desc()).paginate(
         page=page, per_page=per_page, error_out=False
     )
+    expense_links = _expense_links(attachments.items, current_user.id) if vehicle_id else None
 
     def _with_snippet(a):
         d = a.to_dict()
+        if expense_links is not None:
+            d['expense_link'] = expense_links[a.id]
         # Inject a contextual OCR snippet around the matched text
         if q and a.ocr_text:
             idx = a.ocr_text.lower().find(q.lower())
@@ -343,8 +437,14 @@ def upload_attachment(current_user):
     try:
         vehicle_id = validate_field(Attachment, 'vehicle_id', request.form.get('vehicle_id') or None)
         entry_id = validate_field(Attachment, 'entry_id', request.form.get('entry_id') or None)
+        task_ids = {field: validate_field(Attachment, field, request.form.get(field) or None) for field in TASK_MODELS}
     except InvalidFieldError as invalid:
         return invalid_field_response(invalid)
+    # A reminder or to-do has its own key: its ID is never an expense ID.
+    chosen_tasks = [field for field, task_id in task_ids.items() if task_id]
+    if len(chosen_tasks) + bool(entry_id) > 1:
+        return jsonify({'error': 'Choose one document parent.'}), 400
+    task_field = chosen_tasks[0] if chosen_tasks else None
     if vehicle_id:
         vehicle = Vehicle.query.filter_by(
             id=vehicle_id,
@@ -365,7 +465,11 @@ def upload_attachment(current_user):
         }), 400
     
     parent = None
-    if entry_id and category != 'insurance_document':
+    if task_field:
+        parent = _locked_task(task_field, task_ids[task_field], current_user.id)
+        if not parent:
+            return jsonify({'error': 'Task not found'}), 404
+    elif entry_id and category != 'insurance_document':
         entry = Entry.query.filter_by(id=entry_id, user_id=current_user.id).with_for_update().first()
         parent = entry
         if not entry:
@@ -383,7 +487,11 @@ def upload_attachment(current_user):
         if vehicle_id is not None and vehicle_id != parent.vehicle_id:
             return jsonify({'error': 'Receipt vehicle does not match its parent.', 'code': 'RECEIPT_PARENT_MISMATCH'}), 409
         vehicle_id = parent.vehicle_id
-        if not Vehicle.query.filter_by(id=vehicle_id, user_id=current_user.id).first():
+        # Only a task may have no vehicle; its document is then unassigned too.
+        task_without_vehicle = task_field is not None and vehicle_id is None
+        vehicle_owned = vehicle_id is not None and Vehicle.query.filter_by(
+            id=vehicle_id, user_id=current_user.id).first() is not None
+        if not (vehicle_owned or task_without_vehicle):
             return jsonify({'error': 'Receipt parent has inconsistent vehicle ownership.', 'code': 'RECEIPT_PARENT_MISMATCH'}), 409
 
     # Generate unique filename
@@ -457,6 +565,7 @@ def upload_attachment(current_user):
         user_id=current_user.id,
         vehicle_id=vehicle_id,
         entry_id=entry_id if category != 'insurance_document' else None,
+        **({task_field: parent.id} if task_field else {}),
         filename=unique_filename,
         original_filename=original_filename,
         filepath=filepath,
@@ -576,7 +685,20 @@ def get_attachment(current_user, attachment_id):
     if not attachment:
         return jsonify({'error': 'Attachment not found'}), 404
     
-    return jsonify(attachment.to_dict())
+    expense_link = _expense_links([attachment], current_user.id)[attachment.id]
+    result = {**attachment.to_dict(), 'expense_link': expense_link}
+    # A new client must not send an atomic save to a server that would
+    # silently ignore the receipt fields and create an unlinked expense.
+    if expense_link is None and attachment.is_receipt_candidate:
+        result['fuel_receipt_revision'] = attachment.revision
+        result['service_receipt_revision'] = attachment.revision
+        result['repair_receipt_revision'] = attachment.revision
+        result['parking_receipt_revision'] = attachment.revision
+        result['tax_receipt_revision'] = attachment.revision
+        result['consumable_receipt_revision'] = attachment.revision
+    if expense_link is None and attachment.is_insurance_candidate:
+        result['insurance_receipt_revision'] = attachment.revision
+    return jsonify(result)
 
 @attachments_bp.route('/<int:attachment_id>/ocr', methods=['GET'])
 @token_required
@@ -667,6 +789,60 @@ def download_attachment(current_user, attachment_id):
     )
 
 
+@attachments_bp.route('/<int:attachment_id>/clean-download', methods=['GET'])
+@token_required
+def download_clean_attachment(current_user, attachment_id):
+    """Export a disposable copy. The original download/preview stays separate."""
+    from app.services.clean_pdf import CleanPdfError, export_clean_pdf
+    from app.services.image_decoder import ImageDecodeError, export_clean_image
+
+    attachment = Attachment.query.filter_by(id=attachment_id, user_id=current_user.id).first()
+    if not attachment:
+        return jsonify(error='Attachment not found'), 404
+
+    source = Path(attachment.filepath)
+    folder = Path(get_upload_folder()) / str(current_user.id)
+    if (source.parent.absolute() != folder.absolute() or folder.is_symlink()
+            or source.is_symlink() or not source.is_file()):
+        return jsonify(error='File not found on server'), 404
+
+    # Use the stored extension, never the display name, OCR, tags or supplied MIME.
+    if not allowed_file(attachment.filename):
+        return jsonify(error='Unsupported attachment type'), 415
+    mime = safe_attachment_mime(attachment.filename)
+    try:
+        with TemporaryDirectory(prefix='gc-export-') as work:
+            output = Path(work) / 'copy'
+            if mime.startswith('image/'):
+                mime = export_clean_image(source, output)
+            else:
+                if mime != 'application/pdf':
+                    from app.services.clean_office import render_office
+                    source = render_office(source, Path(attachment.filename).suffix.lower(), Path(work))
+                export_clean_pdf(source, output)
+                mime = 'application/pdf'
+
+            name = {'image/jpeg': 'attachment.jpg', 'image/png': 'attachment.png',
+                    'application/pdf': 'attachment.pdf'}[mime]
+            # Linux keeps the file handle alive for WSGI after unlinking the
+            # temporary directory. No source timestamps, path, or file-size copy.
+            stream = output.open('rb')
+            try:
+                response = send_file(stream, mimetype=mime, as_attachment=True,
+                                     download_name=name, conditional=False, etag=False)
+                response.content_length = os.fstat(stream.fileno()).st_size
+                response.headers['Cache-Control'] = 'private, no-store'
+                response.headers['X-Content-Type-Options'] = 'nosniff'
+                return response
+            except BaseException:
+                stream.close()
+                raise
+    except (DecoderBusy, OSError):
+        return jsonify(error='File conversion is temporarily unavailable'), 503
+    except (ImageDecodeError, CleanPdfError):
+        return jsonify(error='Could not create a clean copy of this file'), 422
+
+
 @attachments_bp.route('/<int:attachment_id>/token', methods=['GET'])
 @token_required
 def get_attachment_token(current_user, attachment_id):
@@ -743,7 +919,8 @@ def update_attachment(current_user, attachment_id):
     
     # Resolve the entire proposed tuple before mutating metadata or policy links.
     from app.models.insurance import InsurancePolicy
-    if data.get('entry_id') is not None and data.get('insurance_id') is not None:
+    requested_parents = [key for key in ('entry_id', 'insurance_id', *TASK_MODELS) if data.get(key) is not None]
+    if len(requested_parents) > 1:
         return jsonify({'error': 'Choose one receipt parent.'}), 400
     vehicle_id = data.get('vehicle_id', attachment.vehicle_id)
     if vehicle_id is not None and not Vehicle.query.filter_by(id=vehicle_id, user_id=current_user.id).first():
@@ -758,11 +935,8 @@ def update_attachment(current_user, attachment_id):
     parent_key = 'insurance_id' if data.get('insurance_id') is not None else 'entry_id'
     parent_id = data.get('insurance_id') if parent_key == 'insurance_id' else entry_id
     if parent_id is not None:
-        try:
-            if isinstance(parent_id, bool) or int(parent_id) <= 0 or str(int(parent_id)) != str(parent_id):
-                raise ValueError()
-            parent_id = int(parent_id)
-        except (TypeError, ValueError):
+        parent_id = _positive_id(parent_id)
+        if parent_id is None:
             return jsonify({'error': 'Invalid receipt parent.'}), 400
         model = InsurancePolicy if parent_key == 'insurance_id' else Entry
         parent = model.query.filter_by(id=parent_id, user_id=current_user.id).with_for_update().first()
@@ -777,13 +951,31 @@ def update_attachment(current_user, attachment_id):
             policy = parent
         elif data.get('entry_id') is not None and (retained_policies or data.get('category', attachment.category) == 'insurance_document'):
             return jsonify({'error': 'An insurance document cannot be linked as an expense receipt.', 'code': 'RECEIPT_PARENT_MISMATCH'}), 409
+    # A task link is explicit: null detaches it, and it never coexists with another parent.
+    task_links = {field: data.get(field, getattr(attachment, field)) for field in TASK_MODELS}
+    kept_tasks = [field for field, task_id in task_links.items() if task_id is not None]
+    has_other_parent = entry_id is not None or policy is not None or bool(retained_policies)
+    if len(kept_tasks) > 1 or (kept_tasks and has_other_parent):
+        return jsonify({'error': 'This document already has another parent.', 'code': PARENT_MISMATCH_CODE}), 409
+    newly_linked = kept_tasks[0] if kept_tasks and kept_tasks[0] in data else None
+    if newly_linked:
+        task_id = _positive_id(data[newly_linked])
+        if task_id is None:
+            return jsonify({'error': 'Invalid receipt parent.'}), 400
+        task = _locked_task(newly_linked, task_id, current_user.id)
+        if task is None:
+            return jsonify({'error': 'Receipt parent not found.'}), 404
+        if vehicle_id is not None and vehicle_id != task.vehicle_id:
+            return jsonify({'error': 'Receipt vehicle does not match its parent.', 'code': PARENT_MISMATCH_CODE}), 409
+        vehicle_id = task.vehicle_id
+        task_links[newly_linked] = task.id
     for linked in retained_policies:
         if vehicle_id is None:
             vehicle_id = linked.vehicle_id
         if vehicle_id != linked.vehicle_id:
             return jsonify({'error': 'Document vehicle does not match its policy.', 'code': 'RECEIPT_PARENT_MISMATCH'}), 409
 
-    updates = {'vehicle_id': vehicle_id, 'entry_id': entry_id}
+    updates = {'vehicle_id': vehicle_id, 'entry_id': entry_id, **task_links}
     for field in ('description', 'category', 'tags', 'expires_at'):
         if field not in data:
             continue

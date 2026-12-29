@@ -82,7 +82,7 @@ jobs:
             backend/requirements.txt
             backend/requirements-dev.txt
 
-      - name: Install redis-server and tesseract for the process tests
+      - name: Install Redis, OCR and attachment renderers for the process tests
         # test_redis_session_boundary / test_readiness start and stop a server
         # they own to prove outage recovery. The Redis service container above
         # cannot be stopped from inside the job, so the binary is needed too.
@@ -94,7 +94,9 @@ jobs:
           printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d >/dev/null
           sudo chmod +x /usr/sbin/policy-rc.d
           sudo apt-get update -qq
-          sudo apt-get install -y -qq redis-server tesseract-ocr tesseract-ocr-eng
+          sudo apt-get install -y -qq redis-server tesseract-ocr tesseract-ocr-eng \
+            poppler-utils fonts-liberation libseccomp2 \
+            libreoffice-writer libreoffice-calc libreoffice-impress
           redis-server --version
           tesseract --version
 
@@ -139,12 +141,12 @@ jobs:
           print(f"App booted OK with {len(rules)} routes; csrf-token -> {resp.status_code}; readiness -> {ready.json['status']}")
           PY
 
-      - name: Run unit tests (SQLite)
+      - name: Run unit tests and release query budgets (SQLite)
         # `python -m` prepends the backend/ cwd to sys.path so `import app`
         # resolves (the bare `pytest` console script does not).
         run: python -m pytest -q
 
-      - name: Run unit tests (Postgres)
+      - name: Run unit tests and release query budgets (Postgres)
         # R4-38: the same suite against the production engine. SQLite stores
         # over-long strings and out-of-range integers happily, so a defect that
         # only surfaces as a Postgres DataError is invisible to the pass above.
@@ -180,5 +182,8 @@ jobs:
       - name: Build (smoke)
         run: npm run build
 
-      - name: Run unit tests
+      - name: Check built release assets and performance harness
+        run: node --test browser-tests/releaseManifest.test.mjs browser-tests/performanceSummary.test.mjs browser-tests/performanceVitals.test.mjs
+
+      - name: Run unit tests and release request budgets
         run: npm test

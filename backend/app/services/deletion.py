@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from app import db
 from app.models import (Attachment, Backup, DeletionTask, User, Vehicle)
-from app.services import backup_mirror
+from app.services import backup_mirror, dashboard_layout
 from app.services.restore_transaction import activity_guard, digest, sync_dir
 
 # A deleted account's copies in the backup mirror. DeletionTask.kind holds 20 characters.
@@ -78,6 +78,15 @@ def queue_file(operation_id, storage, value, seen):
     }))
 
 
+def queue_vehicle_photo(operation_id, photo, seen):
+    """Track each existing file independently so partial cleanup can be retried."""
+    from app.services.vehicle_photos import thumbnail_references
+
+    queue_file(operation_id, 'uploads', photo, seen)
+    for variant in thumbnail_references(photo).values():
+        queue_file(operation_id, 'uploads', variant, seen)
+
+
 def _queue_folder(operation_id, storage, relative, seen):
     """Every file left in a folder that belonged to the account, whether a record names it or not."""
     folder = safe_path(storage, relative)
@@ -100,20 +109,22 @@ def _ids(name, condition):
 def _plan(user_id, vehicle_ids, account):
     """Inventory every FK-owned row, including links with no vehicle_id set."""
     chosen = {'vehicles': set(vehicle_ids)}
-    for name in ('entries', 'insurance_policies', 'reminders',
+    for name in ('entries', 'insurance_policies', 'reminders', 'inspection_results',
                  'todos', 'attachments', 'notification_logs', 'tire_sets', 'tires', 'tire_fitments', 'tread_readings', 'appointments', 'appointment_tasks', 'appointment_expenses'):
         table = _table(name)
         condition = table.c.vehicle_id.in_(vehicle_ids)
         if account:
             condition = or_(condition, table.c.user_id == user_id)
         chosen[name] = _ids(name, condition)
-    for name in ('fuel_entries', 'service_entries', 'repair_entries', 'tax_entries',
+    for name in ('fuel_entries', 'charging_entries', 'electric_reviews', 'service_entries', 'repair_entries', 'tax_entries',
                  'parking_entries', 'consumable_entries'):
         chosen[name] = _ids(name, _table(name).c.id.in_(chosen['entries']))
     chosen['statement_matches'] = _ids('statement_matches', _table('statement_matches').c.entry_id.in_(chosen['entries']))
     # Legacy/imported documents and generated reminders can omit vehicle_id.
     chosen['attachments'] |= _ids('attachments', _table('attachments').c.entry_id.in_(chosen['entries']))
     chosen['reminders'] |= _ids('reminders', _table('reminders').c.source_service_id.in_(chosen['service_entries']))
+    chosen['attachments'] |= _ids('attachments', or_(_table('attachments').c.reminder_id.in_(chosen['reminders']),
+                                                     _table('attachments').c.todo_id.in_(chosen['todos'])))
     logs = _table('notification_logs')
     chosen['notification_logs'] |= _ids('notification_logs', logs.c.reminder_id.in_(chosen['reminders']))
     if account:
@@ -185,7 +196,7 @@ def _delete_owned_data(user_id, *, vehicle_id=None, actor_id=None):
         raise DeletionConflict('Account no longer exists. Refresh and try again.')
     vehicles = Vehicle.query.filter_by(user_id=user_id)
     if not account:
-        vehicles = vehicles.filter_by(id=vehicle_id)
+        vehicles = vehicles.filter_by(id=vehicle_id).with_for_update()
     vehicles = vehicles.all()
     if not account and not vehicles:
         raise DeletionConflict('Vehicle no longer exists. Refresh and try again.')
@@ -201,7 +212,7 @@ def _delete_owned_data(user_id, *, vehicle_id=None, actor_id=None):
     for attachment in Attachment.query.filter(Attachment.id.in_(chosen['attachments'])):
         queue_file(operation_id, 'attachments', attachment.filepath, seen)
     for vehicle in vehicles:
-        queue_file(operation_id, 'uploads', vehicle.photo, seen)
+        queue_vehicle_photo(operation_id, vehicle.photo, seen)
     if account:
         for backup in Backup.query.filter(Backup.id.in_(chosen['backups'])):
             queue_file(operation_id, 'backups', backup.filepath, seen)
@@ -238,15 +249,17 @@ def _delete_owned_data(user_id, *, vehicle_id=None, actor_id=None):
                                    description='Account permanently deleted', success=True))
     else:
         from app.models import ReportShare
+        dashboard_layout.clear_favourite(user, vehicle_id)
         for share in ReportShare.query.filter_by(user_id=user_id):
             if share.vehicle_ids and set(share.vehicle_ids).intersection(chosen['vehicles']):
                 share.revoked = True
     # Flush the outbox/audit before issuing ordered Core deletes. Joined-table
-    # subclasses must be removed before entries; policy documents after policies.
+    # subclasses must be removed before entries; policy documents after policies,
+    # and before the reminders and to-dos they may belong to.
     db.session.flush()
-    order = ('statement_matches', 'statement_transactions', 'statement_batches', 'appointment_expenses', 'appointment_tasks', 'appointments', 'tread_readings', 'tire_fitments', 'tires', 'tire_sets', 'notification_logs', 'due_dismissals', 'reminders', 'todos',
-             'tax_entries', 'fuel_entries', 'service_entries', 'repair_entries', 'parking_entries',
-             'consumable_entries', 'insurance_policies', 'attachments', 'entries', 'vehicles',
+    order = ('statement_matches', 'statement_transactions', 'statement_batches', 'appointment_expenses', 'appointment_tasks', 'appointments', 'tread_readings', 'tire_fitments', 'tires', 'tire_sets', 'notification_logs', 'due_dismissals',
+             'inspection_results', 'tax_entries', 'insurance_policies', 'attachments', 'reminders', 'todos', 'fuel_entries', 'service_entries', 'repair_entries', 'parking_entries',
+             'consumable_entries', 'charging_entries', 'electric_reviews', 'entries', 'vehicles',
              'backup_schedules', 'backups', 'push_subscriptions', 'email_consent_logs',
              'activity_logs', 'user_sessions', 'passkeys', 'report_shares', 'mutation_operations', 'import_identities', 'import_batches', 'calendar_outbox', 'scheduled_effects', 'users')
     for name in order:
@@ -260,10 +273,20 @@ def _delete_owned_data(user_id, *, vehicle_id=None, actor_id=None):
 
 def _referenced(session, storage, relative):
     """A historical duplicate path must not erase another surviving record."""
+    from app.services.vehicle_photos import THUMBNAIL_FOLDER_NAME, thumbnail_references
+
     target = safe_path(storage, relative).resolve()
     values = [('attachments', value) for value in session.execute(select(Attachment.filepath)).scalars()]
     values.extend(('backups', value) for value in session.execute(select(Backup.filepath)).scalars())
-    values.extend(('uploads', value) for value in session.execute(select(Vehicle.photo)).scalars())
+    # Variants have no database column. Check the actual destination even when
+    # an overlapping attachment or backup root supplied the deletion task.
+    thumbnail = None
+    if target.parent == storage_roots()['uploads'].resolve() / THUMBNAIL_FOLDER_NAME:
+        thumbnail = f'/uploads/{THUMBNAIL_FOLDER_NAME}/{target.name}'
+    for photo in session.scalars(select(Vehicle.photo).where(Vehicle.photo.is_not(None))):
+        if thumbnail and thumbnail in thumbnail_references(photo).values():
+            return True
+        values.append(('uploads', photo))
     for avatar, preferences in session.execute(select(User.avatar, User.preferences)):
         values.extend(('uploads', value) for value in [avatar, *(preferences or {}).get('avatar_history', [])])
     for namespace, value in values:

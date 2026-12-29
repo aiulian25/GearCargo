@@ -9,16 +9,19 @@ import { CacheFirst, StaleWhileRevalidate } from 'workbox-strategies'
 import { ExpirationPlugin } from 'workbox-expiration'
 import { CacheableResponsePlugin } from 'workbox-cacheable-response'
 import { REMINDER_REFRESH_TAG } from './utils/syncTags'
-import { createPrivateCache, isPrivatePath, publicApiRead, noStore } from './swPrivateCache'
+import { OFFLINE_REMINDER_PATHS } from './utils/reminderUrls'
+import { createPrivateCache, isPrivatePath, publicApiRead, noStore, refreshPrivatePaths } from './swPrivateCache'
 import { migratePrivateStorage, purgePrivateStorage, bindPrivateSession, restorePrivateClient } from './utils/privateStorage'
-import { suspendQueueIdentity } from './db/mutationQueue'
+import { discardEntries, suspendQueueIdentity } from './db/mutationQueue'
 import { receiptStore } from './db/receiptDrafts'
-import { createReceiptQueue } from './swReceiptQueue'
+import { commitReceiptExpense, createReceiptProgress, createReceiptQueue } from './swReceiptQueue'
 import { identityHeaders, sameIdentity } from './utils/offlinePolicy'
 import { createAccountQueue, fetchOfflineIdentity } from './swAccountQueue'
 import { createSessionIdentity } from './swSession'
 import { SESSION_RENEWAL_TIMEOUT_MILLISECONDS } from './config/session'
 import { QUEUE_NAME, isOfflineWrite } from './utils/offlinePolicy'
+import { chargingTarget } from './utils/mutationProtocol'
+import { CHARGING_QUEUE_HEADER, CHARGING_QUEUE_PROBE } from './utils/chargingQueue'
 import { mutationDb, getQueueState, quarantineEntry, quarantineLegacyQueue, durableQueue, resumeEntry, withQueueLock } from './db/mutationQueue'
 import { findClientToFocus, parsePushData, notificationTarget } from './swNotifications'
 import { createCsrfTransport } from './utils/csrf'
@@ -57,16 +60,18 @@ const verifiedIdentity = async () => {
   return identity
 }
 const mutationQueue = durableQueue(self.location.origin)
-const receipts = createReceiptQueue({ store: receiptStore, getState: getQueueState, getIdentity: verifiedIdentity, fetchFn: csrfFetch, origin: self.location.origin })
+const notifyReceipt = createReceiptProgress({ clients: self.clients, db: mutationDb })
+const receipts = createReceiptQueue({ store: receiptStore, getState: getQueueState, getIdentity: verifiedIdentity, fetchFn: csrfFetch,
+  origin: self.location.origin, notifyReceipt })
 const accountQueue = createAccountQueue({
   queue: mutationQueue, origin: self.location.origin,
-  getIdentity: verifiedIdentity, fetchFn: csrfFetch, notifyClients,
+  getIdentity: verifiedIdentity, fetchFn: csrfFetch, notifyClients, notifyReceipt,
   store: {
     receiptCount: receiptStore.count, receiptVersion: receiptStore.version, replayReceipts: receipts.replay, receiptReview: receipts.review,
     withLock: withQueueLock, getState: getQueueState, bind: bindPrivateSession, quarantine: quarantineEntry, resume: resumeEntry,
     count: ownerKey => mutationDb.quarantine.where('ownerKey').equals(ownerKey).count(),
     list: ownerKey => mutationDb.quarantine.where('ownerKey').equals(ownerKey).toArray(),
-    remove: ids => mutationDb.quarantine.bulkDelete(ids),
+    remove: discardEntries,
     lastCommit: async ownerKey => (await mutationDb.state.get(`committed:${ownerKey}`))?.at || null,
   },
 })
@@ -177,7 +182,8 @@ registerRoute(
 // qualify. Every other operation follows normal online error handling.
 for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
   registerRoute(
-    ({ url, request }) => isOfflineWrite(url, request.method, self.location.origin),
+    ({ url, request }) => isOfflineWrite(url, request.method, self.location.origin)
+      && (!chargingTarget(url, request.method, self.location.origin) || request.headers.get(CHARGING_QUEUE_HEADER) === '1'),
     async ({ request, event }) => {
       try { return await fetch(request.clone()) } catch (error) {
         await queueReady()
@@ -243,6 +249,10 @@ setCatchHandler(async ({ request }) => {
 // quarantined. No message can provide credentials or relabel an existing entry.
 self.addEventListener('message', event => {
   const type = event.data?.type
+  if (type === CHARGING_QUEUE_PROBE) {
+    event.ports[0]?.postMessage({ charging: 1 })
+    return
+  }
   if (type === 'SKIP_WAITING') { self.skipWaiting(); return }
   const supported = ['CLEAR_API_CACHE', 'PURGE_PRIVATE_STORAGE', 'GET_PENDING_SYNC_COUNT', 'FORCE_SYNC',
     'SUSPEND_OFFLINE_QUEUE', 'BIND_OFFLINE_IDENTITY', 'REVIEW_OFFLINE_QUEUE', 'SAVE_RECEIPT_EXPENSE', 'REVIEW_RECEIPTS', 'RESTORE_PRIVATE_CLIENT', 'TAKE_SHARED_RECEIPT']
@@ -257,9 +267,12 @@ self.addEventListener('message', event => {
         const parent = event.data.parent
         const request = new Request(new URL(parent.path, self.location.origin), { method: parent.method,
           body: JSON.stringify(parent.payload), headers: { 'Content-Type': 'application/json', ...parent.headers, ...identityHeaders(state.identity) } })
-        if (!(await accountQueue.enqueue(request, event.data.receipt))) throw new Error('This expense and receipt could not be saved on this device.')
-        await scheduleSync()
-        result = { success: true }
+        await commitReceiptExpense({
+          accountQueue, request, receipt: event.data.receipt, state, port: event.ports[0],
+          online: event.data.online !== false && self.navigator.onLine,
+          scheduleSync, notifyClients, notifyReceipt,
+        })
+        return
       } else if (type === 'REVIEW_RECEIPTS') {
         result = await accountQueue.receiptReview(event.data.identity, event.data.action)
       } else if (type === 'CLEAR_API_CACHE') {
@@ -401,18 +414,6 @@ self.addEventListener('pushsubscriptionchange', (event) => {
 })
 
 // ============================================================
-// BACKGROUND SYNC — flush the offline write queue on reconnect
-// ============================================================
-
-self.addEventListener('sync', (event) => {
-  // Workbox replays its own background-sync queue automatically via the plugin
-  // (see bgSyncPlugin above); this listener only records that it fired.
-  if (event.tag === 'workbox-background-sync:gearcargo-sync-queue') {
-    log('Background sync triggered for gearcargo-sync-queue')
-  }
-})
-
-// ============================================================
 // PERIODIC BACKGROUND SYNC — keep reminders fresh while closed
 // ============================================================
 
@@ -421,8 +422,7 @@ async function refreshRemindersCache() {
   try {
     await queueReady()
     if (!(await verifiedIdentity())) return
-    const response = await privateCache.handle({ request: new Request(new URL('/api/reminders', self.location.origin), { credentials: 'include' }), background: true })
-    if (response.ok) await notifyClients({ type: 'REMINDERS_REFRESHED' })
+    await refreshPrivatePaths(privateCache, self.location.origin, OFFLINE_REMINDER_PATHS)
   } catch (error) { log('Periodic reminder refresh skipped:', error) }
 }
 

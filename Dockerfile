@@ -91,11 +91,14 @@ RUN set -eux; \
     mkdir -p /app; \
     apt-get -s upgrade 2>/dev/null | awk '/^Inst /{v=$3; gsub(/[()[\]]/,"",v); print $2" "v}' > /app/patched-packages.txt || true; \
     apt-get upgrade -y; \
+    # The -nogui variant omits Calc's inputbar.ui, required by LibreOfficeKit
+    # even when rendering a spreadsheet without a display.
     apt-get install -y --no-install-recommends \
         ca-certificates curl gnupg xz-utils \
         gcc libpq-dev \
         redis-server cron \
-        libheif1 \
+        libheif1 poppler-utils fonts-liberation libseccomp2 \
+        libreoffice-writer libreoffice-calc libreoffice-impress \
         tesseract-ocr tesseract-ocr-eng tesseract-ocr-ron tesseract-ocr-spa; \
     # --- PostgreSQL 16 from the official PGDG apt repository ---
     install -d /usr/share/postgresql-common/pgdg; \

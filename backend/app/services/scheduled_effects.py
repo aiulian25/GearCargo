@@ -16,6 +16,8 @@ from app.services.scheduler_ownership import active_run, database_now, insert_fo
 from app.utils.encryption import encrypt_field, decrypt_field
 
 
+RETRY_NEEDED_MESSAGE = 'Scheduled external delivery requires retry'
+
 def effect_identity(kind, user_id, key):
     return hashlib.sha256(json.dumps([kind, user_id, key], sort_keys=True).encode()).hexdigest()
 
@@ -51,7 +53,7 @@ def enqueue_effect(kind, user_id, key, payload):
 def deliver(effect, payload, user):
     if effect.kind == 'push':
         from app.routes.push import send_push_to_user
-        if not user.notifications_enabled:
+        if user.alerts_paused:
             return None
         vehicle_id = (payload.get('data') or {}).get('vehicle_id')
         if vehicle_id:
@@ -61,7 +63,7 @@ def deliver(effect, payload, user):
         return send_push_to_user(user.id, **payload) > 0
     if effect.kind == 'email':
         from app.services.email_service import EmailService
-        if not user.notifications_enabled or user.get_effective_notification_email() != payload['to']:
+        if not user.receives_email_alerts or user.get_effective_notification_email() != payload['to']:
             return None
         preference = {'send_daily_alerts': 'daily_alerts_enabled', 'send_weekly_reports': 'weekly_report_enabled',
                       'send_monthly_reports': 'monthly_report_enabled'}.get(effect.job_name)
@@ -70,17 +72,22 @@ def deliver(effect, payload, user):
         return EmailService.send_email(**payload)
     if effect.kind == 'backup':
         from app.models import Backup, BackupSchedule
-        from app.routes.backup import send_to_all_external_destinations
+        from app.routes.backup import enabled_external_destinations, send_to_all_external_destinations
         backup = db.session.get(Backup, payload['backup_id'])
         schedule = db.session.get(BackupSchedule, payload['schedule_id'])
         if not backup or not schedule or backup.user_id != user.id or schedule.user_id != user.id:
             return None
-        _, errors = send_to_all_external_destinations(Path(backup.filepath).read_bytes(), schedule, filename=backup.filename)
+        # The last destination may have been removed or switched off since this
+        # was queued. Nothing is left to send, so the archive is not even read.
+        nothing_to_send = not enabled_external_destinations(schedule)
+        errors = [] if nothing_to_send else send_to_all_external_destinations(
+            Path(backup.filepath).read_bytes(), schedule, filename=backup.filename)[1]
         if errors:
-            backup.error_message = 'Scheduled external delivery requires retry'
-        elif backup.error_message == 'Scheduled external delivery requires retry':
+            backup.error_message = RETRY_NEEDED_MESSAGE
+            return False
+        if backup.error_message == RETRY_NEEDED_MESSAGE:
             backup.error_message = None
-        return not errors
+        return None if nothing_to_send else True
     raise ValueError('Unsupported scheduled delivery')
 
 

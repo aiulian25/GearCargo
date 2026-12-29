@@ -36,13 +36,17 @@ if operation == "encrypt":
 '''
 
 
-def run_backup(tmp_path, script=SCRIPT, **settings):
+def run_backup(tmp_path, script=SCRIPT, *, fail_upload_copy=False, **settings):
     """One run of the real script; pg_dump is a stub and every cp call is recorded."""
     binaries = tmp_path / 'bin'
     binaries.mkdir(exist_ok=True)
     copies = tmp_path / 'copies'
     (binaries / 'pg_dump').write_text('#!/bin/sh\nprintf "SELECT 1;\\n"\n')
-    (binaries / 'cp').write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(copies))}\nexec /bin/cp "$@"\n')
+    (binaries / 'cp').write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(copies))}\n'
+        + ('case "$*" in *"/media/uploads/"*) echo "upload copy failed" >&2; exit 1;; esac\n'
+           if fail_upload_copy else '')
+        + 'exec /bin/cp "$@"\n')
     for stub in binaries.iterdir():
         stub.chmod(0o755)
     attachments, vehicles = tmp_path / 'attachments', tmp_path / 'uploads' / 'vehicles'
@@ -56,7 +60,10 @@ def run_backup(tmp_path, script=SCRIPT, **settings):
                        **settings)
     result = subprocess.run(['sh', str(script), 'manual'], env=environment, capture_output=True, text=True,
                             timeout=TIMEOUT_SECONDS)
-    assert result.returncode == 0, result.stderr
+    if fail_upload_copy:
+        assert result.returncode != 0 and 'upload copy failed' in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
     return copies.read_text().splitlines()
 
 
@@ -70,6 +77,37 @@ def test_the_backup_stages_beside_its_archives_and_cleans_up(tmp_path):
     with tarfile.open(archive) as members:
         assert ARCHIVE_MEMBERS <= set(members.getnames())
     assert not list(archives.glob(STAGING_PREFIX + '*'))
+
+
+def test_backup_excludes_only_generated_vehicle_thumbnails(tmp_path):
+    uploads = tmp_path / 'uploads'
+    cache = uploads / 'vehicle-thumbnails'
+    (cache / 'staging').mkdir(parents=True)
+    (cache / 'ready-128.webp').write_bytes(b'generated')
+    (cache / 'staging' / '640.webp').write_bytes(b'partial')
+    nested = uploads / 'other folder' / 'vehicle-thumbnails'
+    nested.mkdir(parents=True)
+    (nested / 'photo.webp').write_bytes(b'original')
+    (uploads / '.hidden').write_bytes(b'hidden')
+    (uploads / 'link').symlink_to('missing')
+
+    copies = run_backup(tmp_path)
+
+    assert not any(str(cache) in copy for copy in copies)
+    (archive,) = (tmp_path / 'archives').glob('manual/gearcargo_manual_*.tar.gz')
+    with tarfile.open(archive) as members:
+        assert ARCHIVE_MEMBERS <= set(members.getnames())
+        assert not any(name.startswith('media/uploads/vehicle-thumbnails') for name in members.getnames())
+        assert members.extractfile('media/uploads/other folder/vehicle-thumbnails/photo.webp').read() == b'original'
+        assert members.extractfile('media/uploads/.hidden').read() == b'hidden'
+        assert members.getmember('media/uploads/link').issym()
+
+
+def test_upload_copy_failure_aborts_archive_and_cleans_up(tmp_path):
+    run_backup(tmp_path, fail_upload_copy=True)
+    archives = tmp_path / 'archives'
+    assert not list(archives.glob(STAGING_PREFIX + '*'))
+    assert not list((archives / 'manual').iterdir())
 
 
 def test_encryption_and_verification_keep_their_temporary_files_in_the_staging_folder(tmp_path):

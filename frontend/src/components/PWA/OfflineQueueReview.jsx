@@ -1,5 +1,4 @@
 import OfflineDraftReview from './OfflineDraftReview'
-import { getBoundIdentity } from '../../utils/offlineIdentity'
 import { useState } from 'react'
 import { useTranslation } from '../../contexts/LanguageContext'
 
@@ -34,7 +33,7 @@ export default function OfflineQueueReview({ pausedCount, legacyCount, pendingSy
       {(pausedCount > 0 || pendingSyncCount > 0) && <>
         {pausedCount > 0 && <p>{t('pwa.sync.pausedNotice')} ({pausedCount})</p>}
         <button type="button" disabled={!pausedCount} onClick={() => setShowDrafts(value => !value)}>{t('pwa.sync.recovery.review')}</button>
-        {showDrafts && <OfflineDraftReview key={getBoundIdentity()?.generation || 'none'} reviewPaused={reviewPaused} />}
+        {showDrafts && <OfflineDraftReview reviewPaused={reviewPaused} />}
         <div className="flex gap-3">
           <button type="button" disabled={busy} onClick={() => act('export')}>{t('pwa.sync.exportPaused')}</button>
           <button type="button" disabled={busy || !pausedCount} onClick={() => setConfirmDiscard('discard')}>{t('pwa.sync.discardPaused')}</button>

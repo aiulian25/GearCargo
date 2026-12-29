@@ -1,11 +1,12 @@
 import { privateNavigationState } from '../../utils/privateNavigation'
 import { mutationOptions } from '../../utils/mutationProtocol'
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect } from 'react'
 import { useParams, useNavigate, Link } from 'react-router-dom'
 import toast from 'react-hot-toast'
 import { vehicleApi, consumableApi } from '../../services/api'
 import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import { useDateFormat } from '../../hooks/useDateFormat'
+import { useReceiptRefresh } from '../../hooks/useReceiptConfirmation'
 import { Skeleton, SkeletonList } from '../../components/ui/Skeleton'
 import EmptyState from '../../components/ui/EmptyState'
 import { useConfirm } from '../../components/ui/ConfirmDialog'
@@ -48,37 +49,48 @@ const STATUS_STYLE = {
 }
 
 export default function VehicleConsumables() {
-  const { formatDate } = useDateFormat()
   const { id } = useParams()
+  return <VehicleConsumablesPage key={id} id={id} />
+}
+
+function VehicleConsumablesPage({ id }) {
+  const { formatDate } = useDateFormat()
   const navigate = useNavigate()
   const { t } = useTranslation()
   const askToConfirm = useConfirm()
   const { formatCurrency } = useCurrency()
 
   const [vehicle, setVehicle] = useState(null)
-  const [entries, setEntries] = useState([])
-  const [loading, setLoading] = useState(true)
+  const [entries, setEntries] = useState(null)
+  const [vehicleError, setVehicleError] = useState(false)
+  const [entriesError, setEntriesError] = useState(false)
+  const [retry, setRetry] = useState(0)
+  // The entry supplies both wear and the document count for deletion.
+  const refresh = useReceiptRefresh(id, event => event.resource === 'consumables')
 
   const distanceUnit = vehicle?.distance_unit === 'miles' ? (t('common.miles') || 'mi') : (t('common.km') || 'km')
 
-  const load = useCallback(async () => {
-    setLoading(true)
-    try {
-      const [vRes, cRes] = await Promise.all([
-        vehicleApi.getById(id),
-        consumableApi.getByVehicle(id),
-      ])
-      setVehicle(vRes.data)
-      setEntries(cRes.data?.entries || [])
-    } catch (err) {
-      console.error('Failed to load consumables:', err)
-      toast.error(t('consumables.loadError') || 'Failed to load consumables')
-    } finally {
-      setLoading(false)
-    }
-  }, [id, t])
+  useEffect(() => {
+    let active = true
+    setVehicle(null)
+    setEntries(null)
+    setVehicleError(false)
+    vehicleApi.getHeader(id).then(({ data }) => {
+      if (!data) throw new Error('Missing vehicle')
+      if (active) setVehicle(data)
+    }).catch(() => { if (active) setVehicleError(true) })
+    return () => { active = false }
+  }, [id, retry])
 
-  useEffect(() => { load() }, [load])
+  useEffect(() => {
+    let active = true
+    setEntriesError(false)
+    consumableApi.getByVehicle(id).then(({ data }) => {
+      if (!Array.isArray(data?.entries)) throw new Error('Missing consumables')
+      if (active) setEntries(data.entries)
+    }).catch(() => { if (active) setEntriesError(true) })
+    return () => { active = false }
+  }, [id, retry, refresh])
 
   const handleDelete = async (entry) => {
     const label = t(`consumableTypes.${entry.consumable_type}`) || entry.consumable_type
@@ -104,7 +116,16 @@ export default function VehicleConsumables() {
     unknown: t('consumables.statusUnknown') || 'No estimate',
   }[status] || status)
 
-  if (loading) {
+  if (vehicleError || entriesError) {
+    return (
+      <div className="max-w-2xl mx-auto px-4 py-6">
+        <p role="alert">{t('consumables.loadError')}</p>
+        <button className="btn btn-secondary mt-2" onClick={() => setRetry(value => value + 1)}>{t('common.retry')}</button>
+      </div>
+    )
+  }
+
+  if (!vehicle || !entries) {
     return (
       <div className="max-w-2xl mx-auto px-4 py-6">
         <div className="flex items-center gap-3 mb-5">
@@ -171,6 +192,7 @@ export default function VehicleConsumables() {
                       {typeLabel}
                       {entry.quantity > 1 && <span className="text-(--color-text-muted)"> ×{entry.quantity}</span>}
                     </p>
+                    {entry.description && <p className="text-sm wrap-anywhere">{entry.description}</p>}
                     <p className="text-2xs text-(--color-text-muted) truncate">
                       {entry.brand ? `${entry.brand} · ` : ''}{formatDate(entry.date)}
                       {entry.install_odometer != null && ` · ${entry.install_odometer.toLocaleString()} ${distanceUnit}`}

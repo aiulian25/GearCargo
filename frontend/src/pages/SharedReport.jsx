@@ -10,13 +10,13 @@ import FinancialTotalsStatus from '../components/ui/FinancialTotalsStatus'
 import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { reportsApi } from '../services/api'
+import { formatReportTotal } from '../utils/currencyFormat'
 import { useTranslation, useCurrency } from '../contexts/LanguageContext'
 import { ReportSharePrivacyNotice } from '../components/settings/ReportSharePreview'
 
-const SHARED_REPORT_FRACTION_DIGITS = 0
-const CATS = ['fuel', 'service', 'repair', 'tax', 'parking', 'consumable', 'insurance']
+const CATS = ['fuel', 'charging', 'service', 'repair', 'tax', 'parking', 'consumable', 'insurance']
 const CAT_COLOR = {
-  fuel: '#f59e0b', service: '#3b82f6', repair: '#ef4444',
+  fuel: '#f59e0b', charging: '#06b6d4', service: '#3b82f6', repair: '#ef4444',
   tax: '#f43f5e', parking: '#a855f7', insurance: '#10b981',
 }
 
@@ -77,7 +77,7 @@ export default function SharedReport() {
 
   const d = state.data
   const cats = CATS.filter((k) => (d.totals?.[k] || 0) > 0 || (d.entry_counts?.[k] || 0) > 0)
-  const grand = d.totals?.grand_total || 0
+  const formatTotal = key => formatReportTotal(d, key, t, formatCurrency, 0)
 
   return (
     <Shell>
@@ -96,7 +96,8 @@ export default function SharedReport() {
       {/* Grand total */}
       <div className="bg-(--color-bg-secondary) rounded-2xl p-6 mb-4">
         <p className="text-sm text-(--color-text-secondary) mb-1">{t('sharedReport.total') || 'Total expenses'}</p>
-        <p className="text-3xl font-bold">{formatCurrency(grand, { currency: d.currency, decimals: SHARED_REPORT_FRACTION_DIGITS })}</p>
+        <p className="text-3xl font-bold">{formatTotal('grand_total')}</p>
+        <FinancialTotalsStatus data={d} />
         <p className="text-xs text-(--color-text-muted) mt-1">
           {(t('sharedReport.entriesVehicles') || '{entries} entries · {vehicles} vehicle(s)')
             .replace('{entries}', String(d.entry_counts?.total || 0))
@@ -113,10 +114,10 @@ export default function SharedReport() {
               <li key={k} className="flex items-center justify-between gap-3">
                 <span className="flex items-center gap-2 min-w-0">
                   <span className="w-3 h-3 rounded-full shrink-0" style={{ backgroundColor: CAT_COLOR[k] }} />
-                  <span className="text-sm truncate">{t(['insurance', 'consumable'].includes(k) ? `financial.${k}` : `charts.${k}`) || k}</span>
+                  <span className="text-sm truncate">{t(['insurance', 'consumable', 'charging'].includes(k) ? `financial.${k}` : `charts.${k}`) || k}</span>
                   <span className="text-2xs text-(--color-text-muted) shrink-0">({d.entry_counts?.[k] || 0})</span>
                 </span>
-                <span className="text-sm font-medium shrink-0">{formatCurrency(d.totals?.[k], { currency: d.currency, decimals: SHARED_REPORT_FRACTION_DIGITS })}</span>
+                <span className="text-sm font-medium shrink-0">{formatTotal(k)}</span>
               </li>
             ))}
           </ul>
@@ -136,7 +137,6 @@ export default function SharedReport() {
       )}
 
       {/* PDF download */}
-      <FinancialTotalsStatus data={d} />
       <div className="mb-4"><ReportSharePrivacyNotice /></div>
       <a
         href={reportsApi.sharedPdfUrl(token)}

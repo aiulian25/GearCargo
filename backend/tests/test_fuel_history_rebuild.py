@@ -9,6 +9,7 @@ from sqlalchemy import event
 from app import db
 from app.models import FuelEntry, Vehicle
 from app.services.fuel_efficiency import recalculate_efficiencies
+from tests.fuel_status_reference import assert_statuses, full_statuses
 
 
 def _history(user, count=2213, unit='km'):
@@ -71,6 +72,50 @@ def _assert_reference(vehicle_id, unit='km'):
             assert row.fuel_efficiency is None, row.id
         else:
             assert row.fuel_efficiency == pytest.approx(efficiency), row.id
+
+
+def _check_status_reads(client, headers, user_id, vehicle_id, ids, affected_id):
+    """Re-read the short 2020 fixture from all three APIs after each write."""
+    db.session.expire_all()
+    expected = full_statuses(user_id, vehicle_id)
+    assert set(expected) == set(ids)
+    listed = client.get(f'/api/fuel?vehicle_id={vehicle_id}', headers=headers)
+    single = client.get(f'/api/fuel/{affected_id}', headers=headers)
+    expenses = client.get(f'/api/vehicles/{vehicle_id}/expense-records?category=fuel&year=2020',
+                          headers=headers)
+    assert listed.status_code == single.status_code == expenses.status_code == 200
+    assert_statuses(listed.json['entries'], expected, ids)
+    assert_statuses([single.json], expected, [affected_id])
+    assert_statuses(expenses.json['records'], expected, ids)
+    return expected
+
+
+def test_status_reads_follow_backdated_anchor_and_deletion(client, user, auth_headers, monkeypatch):
+    monkeypatch.setattr('app.routes.vehicles.get_rates_cached', lambda app: {})
+    vehicle_id, ids = _history(user, count=12)
+    recalculate_efficiencies(vehicle_id, user.id)
+    db.session.commit()
+    headers = auth_headers(user.id)
+    affected, moved = ids[-2:]
+    before = _check_status_reads(client, headers, user.id, vehicle_id, ids, affected)
+    assert before[affected] == before[moved] == 'measured'
+
+    # Move the last full tank (1100) onto the day of the 500 reading. Its
+    # higher ID makes it the new anchor for the untouched 1000 reading.
+    response = client.put(f'/api/fuel/{moved}', headers=headers, json={'date': '2020-01-02'})
+    assert response.status_code == 200, response.json
+    edited = _check_status_reads(client, headers, user.id, vehicle_id, ids, affected)
+    assert db.session.get(FuelEntry, moved).date == date(2020, 1, 2)
+    assert edited[affected] == 'odometer_regression'
+    assert edited[moved] == response.json['entry']['measurement_status'] == 'measured'
+    _assert_reference(vehicle_id)
+
+    response = client.delete(f'/api/fuel/{moved}', headers=headers)
+    assert response.status_code == 200, response.json
+    assert client.get(f'/api/fuel/{moved}', headers=headers).status_code == 404
+    remaining = _check_status_reads(client, headers, user.id, vehicle_id, ids[:-1], affected)
+    assert remaining == {key: value for key, value in before.items() if key != moved}
+    _assert_reference(vehicle_id)
 
 
 @pytest.mark.parametrize('unit', ['km', 'miles', 'mi'])
@@ -198,9 +243,13 @@ def test_partial_window_itself_can_span_many_pages(app, user):
 
 def test_failed_api_recalculation_rolls_back_source_edit(app, client, user, auth_headers, monkeypatch):
     from app.services import fuel_efficiency
+    monkeypatch.setattr('app.routes.vehicles.get_rates_cached', lambda app: {})
     vehicle_id, ids = _history(user, count=12)
     recalculate_efficiencies(vehicle_id, user.id)
     db.session.commit()
+    headers = auth_headers(user.id)
+    before = _check_status_reads(client, headers, user.id, vehicle_id, ids, ids[6])
+    assert before[ids[6]] == 'partial'
     original_liters = db.session.get(FuelEntry, ids[6]).liters
     original = fuel_efficiency._batched_entries
     def interrupted(query):
@@ -210,8 +259,9 @@ def test_failed_api_recalculation_rolls_back_source_edit(app, client, user, auth
             yield row
     monkeypatch.setattr(fuel_efficiency, '_batched_entries', interrupted)
     with pytest.raises(RuntimeError, match='synthetic request interruption'):
-        client.put(f'/api/fuel/{ids[6]}', headers=auth_headers(user.id), json={'liters': 99})
-    db.session.expire_all()
+        client.put(f'/api/fuel/{ids[6]}', headers=headers, json={'liters': 99, 'full_tank': True})
+    monkeypatch.setattr(fuel_efficiency, '_batched_entries', original)
+    assert _check_status_reads(client, headers, user.id, vehicle_id, ids, ids[6]) == before
     assert db.session.get(FuelEntry, ids[6]).liters == original_liters
     _assert_reference(vehicle_id)
 

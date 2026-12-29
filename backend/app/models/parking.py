@@ -6,6 +6,11 @@ from app import db
 from app.models.entry import Entry
 
 
+# The parking types that are a permit: 'monthly' from the app's own form,
+# 'permit' and 'subscription' from earlier releases and imports.
+PERMIT_PARKING_TYPES = ('permit', 'subscription', 'monthly')
+
+
 class ParkingEntry(Entry):
     """Parking entry for parking expenses."""
     

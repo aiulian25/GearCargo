@@ -23,6 +23,8 @@ def _read_docker_secret(name: str) -> str:
 
 class Config:
     """Base configuration."""
+    # Operators can pause online charging writes during a mixed-version rollout.
+    CHARGING_WRITES_ENABLED = os.environ.get('CHARGING_WRITES_ENABLED', 'true').lower() == 'true'
     PROCESS_ROLE = os.environ.get('GEARCARGO_PROCESS_ROLE', 'web')
     SCHEDULER_ENABLED = os.environ.get('SCHEDULER_ENABLED', 'true').lower() == 'true'
     SYSTEM_BACKUP_ENABLED = os.environ.get('BACKUP_ENABLED', 'true').lower() == 'true'
@@ -290,6 +292,7 @@ class ProductionConfig(Config):
 class TestingConfig(Config):
     """Testing configuration."""
     TESTING = True
+    CHARGING_WRITES_ENABLED = True
     SQLALCHEMY_DATABASE_URI = 'sqlite:///:memory:'
     WTF_CSRF_ENABLED = False
     RATELIMIT_ENABLED = False

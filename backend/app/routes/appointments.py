@@ -1,11 +1,14 @@
 """Owner-scoped manual workshop appointments; never contacts or books a shop."""
-from flask import Blueprint, jsonify, request
+import re
+
+from flask import Blueprint, abort, jsonify, request
 from app import db
-from app.models import Vehicle, Entry
+from app.models import Vehicle, Entry, Todo
 from app.models.appointment import Appointment, AppointmentExpense
 from app.routes.auth import token_required
 from app.services.mutations import mutation_endpoint, commit_mutation
 from app.services import appointments as workflow
+from app.utils.entryparse import INT32_MAX
 from app.utils.timeutils import utc_naive_now
 
 appointments_bp = Blueprint('appointments', __name__)
@@ -35,6 +38,27 @@ def saved(record, status=200):
 def list_appointments(user):
     car = vehicle(user, request.args.get('vehicle_id', type=int))
     return jsonify({'appointments': [r.to_dict() for r in Appointment.query.filter_by(user_id=user.id, vehicle_id=car.id).order_by(Appointment.start_at.desc())]})
+
+
+def _query_id(key):
+    values = request.args.getlist(key)
+    if len(values) != 1 or not re.fullmatch(r'[1-9][0-9]{0,9}', values[0]) or int(values[0]) > INT32_MAX:
+        abort(400)
+    return int(values[0])
+
+
+@appointments_bp.get('/by-task')
+@token_required
+def task_visits(user):
+    car_id = _query_id('vehicle_id')
+    todo_id = _query_id('todo_id')
+    before = _query_id('before') if 'before' in request.args else None
+    db.first_or_404(db.select(Todo.id).join(Vehicle, Vehicle.id == Todo.vehicle_id).where(
+        Todo.id == todo_id, Todo.user_id == user.id, Vehicle.id == car_id, Vehicle.user_id == user.id,
+    ))
+    response = jsonify(workflow.task_visits(user.id, car_id, todo_id, before))
+    response.headers['Cache-Control'] = 'private, no-store'
+    return response
 
 
 @appointments_bp.route('/work', methods=['GET'])
@@ -131,7 +155,9 @@ def complete(user, appointment_id):
     entries = data.get('entry_ids', []); tasks = data.get('resolved_task_ids', [])
     for values in (entries, tasks):
         if not isinstance(values, list) or len(values) > 100 or any(type(v) is not int for v in values) or len(set(values)) != len(values): workflow.invalid('completion')
-    if not entries and data.get('no_cost') is not True: workflow.invalid('entry_ids')
+    no_cost = data.get('no_cost', False)
+    if type(no_cost) is not bool or no_cost == bool(entries):
+        workflow.invalid('entry_ids')
     for ident in sorted(entries):
         entry = Entry.query.filter_by(id=ident, user_id=user.id, vehicle_id=record.vehicle_id).with_for_update().first()
         if not entry or entry.type not in ('service', 'repair') or AppointmentExpense.query.filter_by(entry_id=ident).first(): workflow.invalid('entry_ids')

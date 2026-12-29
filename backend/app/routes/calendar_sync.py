@@ -18,6 +18,9 @@ from app.models import (
     TaxEntry, ParkingEntry, InsurancePolicy, Todo, User, ActivityLog, Appointment
 )
 from app.routes.auth import token_required
+DEFAULT_CHARGING_TITLE = 'Charging'
+DEFAULT_CONSUMABLE_TITLE = 'Consumable'
+
 calendar_bp = Blueprint('calendar', __name__)
 
 FEED_ENDPOINT = 'calendar.calendar_feed'
@@ -85,19 +88,23 @@ def get_calendar_entries(current_user):
     ).all()
     
     for entry in fuel_entries:
-        total_cost = float(entry.total_price) if entry.total_price else (float(entry.amount) if entry.amount else 0)
-        liters_val = float(entry.liters) if entry.liters else 0
+        amount = entry.total_price if entry.total_price is not None else entry.amount
+        total_cost = float(amount) if amount is not None else None
+        liters_val = None if entry.pending_electric else float(entry.liters or 0)
+        title = 'Electric' if entry.pending_electric else f'{liters_val:.1f}L'
+        if total_cost is not None:
+            title += f' - {total_cost:.2f}'
         entries.append({
             'id': f'fuel-{entry.id}',
             'type': 'fuel',
             'date': entry.date.isoformat(),
-            'title': f'{liters_val:.1f}L - {total_cost:.2f}',
+            'title': title,
             'vehicle_id': entry.vehicle_id,
             'vehicle_name': vehicles_dict.get(entry.vehicle_id, 'Unknown'),
             'cost': total_cost,
             'details': {
                 'liters': liters_val,
-                'price_per_liter': float(entry.price_per_liter) if entry.price_per_liter else 0,
+                'price_per_liter': None if entry.pending_electric else float(entry.price_per_liter or 0),
                 'mileage': entry.odometer,
                 'fuel_type': entry.fuel_type,
                 'station': entry.station
@@ -330,15 +337,58 @@ def get_calendar_entries(current_user):
                 'details': {'start_at': isoformat_utc(appointment.start_at), 'time_zone': appointment.time_zone,
                             'status': appointment.status}, 'link': f'/vehicles/{appointment.vehicle_id}/appointments'})
 
+    # Charging sessions and consumable purchases are dated expenses like the rest.
+    from app.models import ChargingEntry, ConsumableEntry
+
+    def dated(model):
+        return model.query.filter(vehicle_filter(model), model.date >= start_date, model.date <= end_date).all()
+
+    charging_sessions = dated(ChargingEntry)
+    for entry in charging_sessions:
+        entries.append({
+            'id': f'charging-{entry.id}',
+            'type': 'charging',
+            'date': entry.date.isoformat(),
+            'title': entry.site_name or DEFAULT_CHARGING_TITLE,
+            'vehicle_id': entry.vehicle_id,
+            'vehicle_name': vehicles_dict.get(entry.vehicle_id, 'Unknown'),
+            # A session whose cost is not known has no amount; zero would claim it was free.
+            'cost': float(entry.amount) if entry.amount is not None else None,
+            'details': {
+                'energy_kwh': float(entry.energy_kwh) if entry.energy_kwh is not None else None,
+                'location_type': entry.location_type,
+                'currency': entry.currency,
+            }
+        })
+
+    for entry in dated(ConsumableEntry):
+        entries.append({
+            'id': f'consumable-{entry.id}',
+            'type': 'consumable',
+            'date': entry.date.isoformat(),
+            'title': entry.title or entry.consumable_type or DEFAULT_CONSUMABLE_TITLE,
+            'vehicle_id': entry.vehicle_id,
+            'vehicle_name': vehicles_dict.get(entry.vehicle_id, 'Unknown'),
+            'cost': float(entry.amount) if entry.amount else 0,
+            'details': {
+                'consumable_type': entry.consumable_type,
+                'brand': entry.brand,
+                'quantity': entry.quantity,
+                'currency': entry.currency,
+            }
+        })
+
     # Sort entries by date
     entries.sort(key=lambda x: x['date'])
-    
-    return jsonify({
+
+    # Charging data is never kept for offline use: mark the answer as the vehicle history does.
+    from app.routes.vehicles import _history_response
+    return _history_response({
         'entries': entries,
         'start_date': start_date.isoformat(),
         'end_date': end_date.isoformat(),
         'total_count': len(entries)
-    })
+    }, has_charging=bool(charging_sessions))
 
 
 @calendar_bp.route('/export', methods=['GET'])
@@ -467,13 +517,7 @@ def calendar_feed(token):
     cal.add('x-wr-timezone', user.timezone or 'UTC')
     
     # Get reminders
-    reminders = Reminder.query.filter(
-        active_vehicle_condition(Reminder),
-        Reminder.user_id == user.id,
-        Reminder.calendar_sync == True,
-        Reminder.completed == False,
-        Reminder.due_date.isnot(None)
-    ).all()
+    reminders = _subscribable_reminders(user.id).filter(Reminder.calendar_sync == True).all()
     
     for reminder in reminders:
         event = Event()
@@ -500,6 +544,16 @@ def calendar_feed(token):
         cal.to_ical(),
         mimetype='text/calendar',
         headers={'Content-Disposition': 'inline; filename=gearcargo.ics'}
+    )
+
+
+def _subscribable_reminders(user_id):
+    """The reminders a subscription can show: dated, not completed, on a vehicle that is not archived."""
+    return Reminder.query.filter(
+        active_vehicle_condition(Reminder),
+        Reminder.user_id == user_id,
+        Reminder.completed == False,
+        Reminder.due_date.isnot(None),
     )
 
 
@@ -566,17 +620,25 @@ def get_sync_status(current_user):
     """Get calendar sync status for reminders."""
     synced = Reminder.query.filter(
         Reminder.user_id == current_user.id,
+        Reminder.due_date.isnot(None),
         Reminder.calendar_sync == True
     ).count()
     
     total = Reminder.query.filter(
         Reminder.user_id == current_user.id,
+        Reminder.due_date.isnot(None),
         Reminder.completed == False
     ).count()
+
+    subscribable = _subscribable_reminders(current_user.id)
+    in_subscription = subscribable.filter(Reminder.calendar_sync == True).count()
     
     return jsonify({
         'synced_reminders': synced,
         'total_pending': total,
+        # What the subscription link shows now, and how many more "include all" would add.
+        'in_subscription': in_subscription,
+        'can_be_added': subscribable.count() - in_subscription,
     })
 
 
@@ -584,12 +646,11 @@ def get_sync_status(current_user):
 @token_required
 def sync_all_reminders(current_user):
     """Enable calendar sync for all pending reminders."""
-    updated = Reminder.query.filter(
-        active_vehicle_condition(Reminder),
-        Reminder.user_id == current_user.id,
-        Reminder.completed == False,
-        Reminder.due_date.isnot(None)
-    ).update({'calendar_sync': True, 'revision': Reminder.revision + 1})
+    # Only the ones not chosen yet: a reminder already included is not touched.
+    not_included = db.or_(Reminder.calendar_sync == False, Reminder.calendar_sync.is_(None))
+    ids = [row.id for row in _subscribable_reminders(current_user.id).filter(not_included).with_entities(Reminder.id)]
+    updated = Reminder.query.filter(Reminder.id.in_(ids)).update(
+        {'calendar_sync': True, 'revision': Reminder.revision + 1}, synchronize_session=False)
     
     db.session.commit()
     
@@ -650,6 +711,7 @@ def update_calendar_settings(current_user):
     """Update user's calendar sync settings."""
     from app.services.calendar_service import (
         build_caldav_url,
+        is_new_retired_source,
         build_source_for_storage,
         get_user_calendar_sources,
         set_user_calendar_sources,
@@ -717,6 +779,8 @@ def update_calendar_settings(current_user):
         seen_ids.add(source_to_store['id'])
 
         validation_error = validate_calendar_source(source_to_store)
+        if not validation_error and is_new_retired_source(source_to_store, existing_source):
+            validation_error = 'calendar.source.invalid_provider'
         if validation_error:
             return jsonify({'error': 'Invalid calendar source', 'message_key': validation_error, 'source_id': source_to_store['id']}), 400
 
@@ -915,6 +979,9 @@ def sync_single_entry(current_user):
 
     if not entry:
         return jsonify({'error': 'Entry not found', 'message_key': 'calendar.sync.entry_not_found'}), 404
+    if entry_type == 'reminder' and entry.due_date is None and action != 'delete':
+        return jsonify(success=False, queued=False, message='Calendar reminders require a due date.',
+                       message_key='calendar.sync.entry_failed'), 400
     
     success, message = sync_entry_to_calendar(current_user, entry_type, entry, action)
     db.session.commit()

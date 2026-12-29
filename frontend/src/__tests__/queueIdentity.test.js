@@ -41,12 +41,13 @@ function harness(identity = A) {
   const getIdentity = vi.fn(async () => state.identity)
   const fetchFn = vi.fn(async () => new Response('{}', { status: 201 }))
   const notifyClients = vi.fn(async () => {})
-  const manager = createAccountQueue({ queue, store, origin, getIdentity, fetchFn, notifyClients, now: () => now })
+  const notifyReceipt = vi.fn()
+  const manager = createAccountQueue({ queue, store, origin, getIdentity, fetchFn, notifyClients, notifyReceipt, now: () => now })
   const request = (path = '/api/vehicles', method = 'POST', headers = {}) => new Request(origin + path, {
     method, headers: { 'Content-Type': 'application/json', ...identityHeaders(identity), ...mutationOptions(123).headers, ...headers },
     body: method === 'DELETE' ? null : JSON.stringify({ name: 'A draft' }),
   })
-  return { manager, items, held, request, getIdentity, fetchFn, notifyClients,
+  return { manager, items, held, request, getIdentity, fetchFn, notifyClients, notifyReceipt,
     advance: ms => { now += ms },
     change: (next, revision = 'changed') => { state = { identity: next, revision } } }
 }
@@ -96,8 +97,10 @@ it('A offline → logout → B login never sends A data and only A can export/di
   h.change({ ...A, generation: '3'.repeat(64) })
   const newA = { ...A, generation: '3'.repeat(64) }
   expect((await h.manager.review(newA, 'export')).entries[0].body).toContain('A draft')
+  h.notifyClients.mockClear()
   await h.manager.review(newA, 'discard')
   expect(h.held).toHaveLength(0)
+  expect(h.notifyClients).toHaveBeenCalledWith({ type: 'SYNC_QUEUE_UPDATED' })
 })
 
 it('rejects a stale tab enqueue after another tab switches account', async () => {
@@ -315,4 +318,64 @@ it('empty replay never invents a committed timestamp', async () => {
   const h = harness()
   expect((await h.manager.replay()).committedCount).toBe(0)
   expect((await h.manager.status(A)).lastSyncTime).toBeNull()
+})
+
+it('keeps the task estimate and due date reminder together through an ordinary edit retry', async () => {
+  const h = harness()
+  const draft = { estimate_amount: '0.00', estimate_currency: 'EUR', reminder_enabled: true, due_date: '2027-04-01' }
+  const request = new Request(h.request('/api/todos/7', 'PUT'), { body: JSON.stringify(draft) })
+  expect(await h.manager.enqueue(request)).toBe(true)
+  h.fetchFn.mockRejectedValueOnce(new Error('Lost reply'))
+  await h.manager.replay()
+  expect(h.items).toHaveLength(1)
+  h.advance(31000)
+  await h.manager.replay()
+  expect(h.items).toHaveLength(0)
+  expect(h.fetchFn).toHaveBeenCalledTimes(2)
+  for (const [replay] of h.fetchFn.mock.calls) {
+    expect(await replay.clone().json()).toEqual(draft)
+    expect(protocolHeaders(replay.headers)).toEqual(protocolHeaders(request.headers))
+  }
+  expect(await h.manager.enqueue(h.request('/api/checklists/winter/inspections/1/task'))).toBe(false)
+})
+
+it.each(['POST', 'PUT', 'DELETE'])('routes plain charging %s refresh only through bound clients', async method => {
+  const h = harness()
+  const path = '/api/vehicles/2/charging' + (method === 'POST' ? '' : '/25')
+  expect(await h.manager.enqueue(h.request(path, method))).toBe(true)
+  const { metadata } = h.items[0]
+  const entry = { type: 'charging', vehicle_id: 2, id: 25, revision: 12 }
+  h.fetchFn.mockResolvedValue(Response.json(method === 'DELETE' ? {} : { entry }))
+  await h.manager.replay()
+  expect(h.notifyReceipt).toHaveBeenCalledExactlyOnceWith('charge', {
+    id: metadata.id, resource: 'charging', ownerKey: A.owner_key, vehicleId: 2, parentId: 25,
+  }, metadata)
+  expect(h.notifyClients).toHaveBeenCalledWith({ type: 'SYNC_SUCCESS' })
+})
+
+it('quarantines a conflicting charge until the same vehicle, session and displayed revision are confirmed', async () => {
+  const h = harness()
+  const current = { id: 25, vehicle_id: 2, type: 'charging', revision: 456 }
+  const fields = { vehicle_id: 2, billed_total: '6.50' }
+  const edit = new Request(h.request('/api/vehicles/2/charging/25', 'PUT'), { body: JSON.stringify(fields) })
+  expect(await h.manager.enqueue(edit)).toBe(true)
+  h.fetchFn.mockResolvedValue(Response.json({ code: 'REVISION_CONFLICT', current }, { status: 409 }))
+  await h.manager.replay()
+  const row = h.held[0]
+  expect(row.reason).toBe('mutation_conflict')
+  const action = { type: 'repair', id: row.id, version: row.version, currentRevision: 456, body: fields }
+  for (const mismatch of [{ id: 26 }, { vehicle_id: 1 }, { type: 'fuel' }, { revision: 457 }]) {
+    row.current = { ...current, ...mismatch }
+    await expect(h.manager.review(A, action)).rejects.toThrow('unavailable')
+  }
+  row.current = current
+  for (const change of [{ vehicle_id: 3 }, { receipt_attachment_id: 4, receipt_revision: 6 }]) {
+    await expect(h.manager.review(A, { ...action, body: { ...fields, ...change } })).rejects.toThrow('draft fields')
+  }
+  expect(h.items).toHaveLength(0)
+  expect(h.fetchFn).toHaveBeenCalledOnce()
+  await h.manager.review(A, action)
+  expect(h.items[0].request.url).toBe(edit.url)
+  expect(h.items[0].request.headers.get('If-Match')).toBe('"456"')
+  expect(h.items[0].request.headers.get('Idempotency-Key')).not.toBe(edit.headers.get('Idempotency-Key'))
 })

@@ -2,7 +2,15 @@ import { useState, useEffect } from 'react'
 import { Link } from 'react-router-dom'
 import { vehicleApi } from '../../services/api'
 import { useTranslation } from '../../contexts/LanguageContext'
+import { hasVehiclePhoto } from '../../utils/vehiclePhotos'
+import VehiclePhoto from '../../components/vehicles/VehiclePhoto'
 import EmptyState from '../../components/ui/EmptyState'
+
+const FLEET_LOGS = [
+  { path: '/fuel', icon: 'local_gas_station', label: 'fleetLog.fuelTitle' },
+  { path: '/services', icon: 'build', label: 'fleetLog.serviceTitle' },
+  { path: '/repairs', icon: 'handyman', label: 'fleetLog.repairTitle' },
+]
 
 export default function Vehicles() {
   const { t } = useTranslation()
@@ -34,6 +42,7 @@ export default function Vehicles() {
     )
   }
   
+  const firstPhoto = vehicles.findIndex(hasVehiclePhoto)
   return (
     <div className="p-4">
       {/* Header */}
@@ -45,6 +54,18 @@ export default function Vehicles() {
         </Link>
       </div>
       
+      {/* Fleet-wide histories: every vehicle's fuel, services and repairs in one list each */}
+      {vehicles.length > 0 && (
+        <nav aria-label={t('fleetLog.heading')} className="flex flex-wrap gap-2 mb-4">
+          {FLEET_LOGS.map(log => (
+            <Link key={log.path} to={log.path} className="btn btn-secondary btn-sm min-h-11">
+              <span className="material-icons-outlined icon-sm" aria-hidden="true">{log.icon}</span>
+              {t(log.label)}
+            </Link>
+          ))}
+        </nav>
+      )}
+
       {/* Vehicle List */}
       {vehicles.length === 0 ? (
         <EmptyState
@@ -56,7 +77,7 @@ export default function Vehicles() {
         />
       ) : (
         <div className="space-y-3">
-          {vehicles.map(vehicle => (
+          {vehicles.map((vehicle, index) => (
             <Link 
               key={vehicle.id} 
               to={`/vehicles/${vehicle.id}`}
@@ -64,17 +85,17 @@ export default function Vehicles() {
             >
               {/* Icon/Photo */}
               <div className="w-14 h-14 rounded-xl bg-(--color-bg-tertiary) flex items-center justify-center shrink-0">
-                {vehicle.photo_url ? (
-                  <img 
-                    src={vehicle.photo_url} 
-                    alt={vehicle.name}
-                    className="w-full h-full object-cover rounded-xl"
-                  />
-                ) : (
-                  <span className="material-icons-outlined icon-lg text-(--color-text-muted)">
-                    directions_car
-                  </span>
-                )}
+                <VehiclePhoto
+                  vehicle={vehicle}
+                  size={56}
+                  priority={index === firstPhoto}
+                  className="w-full h-full object-cover rounded-xl"
+                  fallback={(
+                    <span aria-hidden="true" className="material-icons-outlined icon-lg text-(--color-text-muted)">
+                      directions_car
+                    </span>
+                  )}
+                />
               </div>
               
               {/* Info */}

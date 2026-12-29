@@ -1,11 +1,14 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { vehicleApi } from '../../services/api'
 import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import { useAuth } from '../../contexts/AuthContext'
 import { useDateFormat } from '../../hooks/useDateFormat'
+import FinancialTotalsStatus from '../../components/ui/FinancialTotalsStatus'
+import MaintenancePreview from '../../components/vehicles/MaintenancePreview'
+import { componentOrder } from '../../utils/maintenancePreview'
 import { formatFuelEconomy, resolveFuelSystem } from '../../utils/fuelEconomy'
-import { UNIT_PRICE_FRACTION_DIGITS } from '../../utils/currencyFormat'
+import { incompleteCostLabel, UNIT_PRICE_FRACTION_DIGITS } from '../../utils/currencyFormat'
 
 const DETAILED_COST_PER_DISTANCE_FRACTION_DIGITS = 3
 const CARBON_OFFSET_CURRENCY = 'USD'
@@ -193,7 +196,8 @@ const ExpandableCard = ({ title, icon, iconColor, children, defaultExpanded = fa
     <div className="bg-(--color-bg-card) rounded-xl border border-(--color-border) overflow-hidden">
       <button
         onClick={() => setExpanded(!expanded)}
-        className="w-full px-4 py-3 flex items-center justify-between hover:bg-(--color-bg-tertiary) transition-colors"
+        aria-expanded={expanded}
+        className="w-full px-4 py-3 flex items-center justify-between hover:bg-(--color-bg-tertiary) transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-(--color-accent)"
       >
         <div className="flex items-center gap-3">
           <div className={`p-2 rounded-lg ${iconColor}`}>
@@ -214,8 +218,13 @@ const ExpandableCard = ({ title, icon, iconColor, children, defaultExpanded = fa
 
 
 export default function VehicleHealth() {
-  const { formatDate } = useDateFormat()
   const { id } = useParams()
+  // A preview, its pending reads and any local edits belong to one vehicle.
+  return <VehicleHealthView key={id} id={id} />
+}
+
+function VehicleHealthView({ id }) {
+  const { formatDate } = useDateFormat()
   const navigate = useNavigate()
   const { t } = useTranslation()
   const { formatCurrency } = useCurrency()
@@ -233,7 +242,7 @@ export default function VehicleHealth() {
   const [completeError, setCompleteError] = useState(null)
   const [completeSuccess, setCompleteSuccess] = useState(false)
 
-  const fetchHealth = async () => {
+  const fetchHealth = useCallback(async () => {
     try {
       const response = await vehicleApi.getHealth(id)
       setHealth(response.data)
@@ -243,11 +252,11 @@ export default function VehicleHealth() {
     } finally {
       setIsLoading(false)
     }
-  }
+  }, [id])
 
   useEffect(() => {
     fetchHealth()
-  }, [id])
+  }, [fetchHealth])
 
   // Warranty ledger — fetched independently so a failure never blocks health.
   useEffect(() => {
@@ -339,16 +348,17 @@ export default function VehicleHealth() {
     // Component-based actions
     if (action.component) {
       const compName = t(`vehicleHealth.components_${action.component}`) || action.component.replace(/_/g, ' ')
-      if (action.title.includes('Overdue')) {
+      const component = health.components?.[action.component]
+      if (component?.status === 'overdue') {
         return {
-          title: `${compName} - ${t('vehicleHealth.statusOverdue') || 'Overdue'}`,
-          description: t('vehicleHealth.action_overdue_desc') || `Maintenance overdue. Recommended interval: ${action.description?.match(/\d+,?\d*/)?.[0] || ''} km.`,
+          title: `${compName} - ${t('vehicleHealth.statusOverdue')}`,
+          description: t('vehicleHealth.action_overdue_desc'),
         }
       }
-      if (action.title.includes('Due Soon')) {
+      if (component?.status === 'due_soon') {
         return {
-          title: `${compName} - ${t('vehicleHealth.statusDueSoon') || 'Due Soon'}`,
-          description: action.description,
+          title: `${compName} - ${t('vehicleHealth.statusDueSoon')}`,
+          description: `${t('vehicleHealth.action_due_soon_desc')} · ${component.wear_percentage}%`,
         }
       }
     }
@@ -402,8 +412,11 @@ export default function VehicleHealth() {
   
   if (!health) return null
 
-  const fuelEconomyUnit = health.vehicle_info?.distance_unit || user?.distance_unit || 'km'
-  const distanceUnitLabel = health.cost_efficiency?.distance_unit === 'miles' ? (t('common.miles') || 'mi') : (t('common.km') || 'km')
+  const vehicleUnit = health.vehicle_info?.distance_unit
+  const unitLabel = unit => unit === 'km' ? 'km'
+    : unit === 'miles' || unit === 'mi' ? t('common.miles') : t('units.unknown')
+  const distanceUnitLabel = unitLabel(health.cost_efficiency?.distance_unit)
+  const costCurrency = health.cost_efficiency?.display_currency ?? user?.currency
   const costPerDistanceLabel = (t('charts.costPerDistance') || 'Cost per {unit}').replace('{unit}', distanceUnitLabel)
   // F16: correct MPG gallon system for the user's region.
   const fuelSystem = resolveFuelSystem({ country: user?.country_preference, currency: user?.currency, volumeUnit: user?.volume_unit })
@@ -433,12 +446,12 @@ export default function VehicleHealth() {
     .slice(-6)
   const maxEmission = Math.max(...emissionsData.map(([, v]) => v), 1)
   
-  // Priority components to show
-  const componentOrder = ['oil_change', 'brake_pads', 'tires', 'air_filter', 'battery', 'timing_belt']
-  const priorityComponents = componentOrder
+  // Keep the familiar order first, then show the remaining enabled parts.
+  const activeComponents = componentOrder
     .filter(key => health.components?.[key])
     .map(key => ({ key, ...health.components[key] }))
-    .slice(0, 6)
+  const wearScore = health.scores?.components
+  const noWear = vehicleUnit ? t('maintenance.notApplicable') : t('financial.unavailable')
   
   return (
     <div className="pb-20">
@@ -477,13 +490,13 @@ export default function VehicleHealth() {
                 </div>
                 <ProgressBar value={health.scores?.maintenance || 0} color="bg-blue-500" showLabel={false} />
                 
-                <div className="flex items-center justify-between text-sm mt-2">
+                <div className="flex flex-wrap items-center justify-between gap-x-2 text-sm mt-2">
                   <span className="text-(--color-text-secondary)">
                     {t('vehicleHealth.components') || 'Components'}
                   </span>
-                  <span className="font-medium">{health.scores?.components || 0}%</span>
+                  <span className="font-medium">{wearScore == null ? noWear : `${wearScore}%`}</span>
                 </div>
-                <ProgressBar value={health.scores?.components || 0} color="bg-green-500" showLabel={false} />
+                {wearScore != null && <ProgressBar value={wearScore} color="bg-green-500" showLabel={false} />}
                 
                 <div className="flex items-center justify-between text-sm mt-2">
                   <span className="text-(--color-text-secondary)">
@@ -531,7 +544,7 @@ export default function VehicleHealth() {
               <span className="text-xs">{t('vehicleHealth.avgEfficiency') || 'Avg Efficiency'}</span>
             </div>
             <p className="text-xl font-bold">
-              {formatFuelEconomy(health.carbon_footprint?.avg_efficiency, fuelEconomyUnit, 1, { system: fuelSystem, mpgLabel })}
+              {formatFuelEconomy(health.carbon_footprint?.avg_efficiency, vehicleUnit, 1, { system: fuelSystem, mpgLabel })}
             </p>
           </div>
           
@@ -541,14 +554,20 @@ export default function VehicleHealth() {
               <span className="text-xs">{costPerDistanceLabel}</span>
             </div>
             <p className="text-xl font-bold">
-              {health.cost_efficiency?.cost_per_distance
-                ? formatCurrency(health.cost_efficiency.cost_per_distance, { decimals: UNIT_PRICE_FRACTION_DIGITS })
+              {health.cost_efficiency?.cost_per_distance != null
+                ? formatCurrency(health.cost_efficiency.cost_per_distance, { currency: costCurrency, decimals: UNIT_PRICE_FRACTION_DIGITS })
                 : '-'
               }
             </p>
           </div>
         </div>
         
+        {health.cost_efficiency && <FinancialTotalsStatus data={health.cost_efficiency} />}
+        <ExpandableCard title={t('maintenancePreview.title')} icon={Icons.clock}
+          iconColor="bg-blue-500/10 text-blue-500">
+          <MaintenancePreview vehicleId={id} />
+        </ExpandableCard>
+
         {/* Recommended Actions */}
         {health.recommended_actions?.length > 0 && (
           <div className="bg-(--color-bg-card) rounded-xl border border-(--color-border) overflow-hidden">
@@ -729,7 +748,10 @@ export default function VehicleHealth() {
           defaultExpanded={false}
         >
           <div className="pt-4 space-y-3">
-            {priorityComponents.map((comp) => (
+            <p className="text-sm text-(--color-text-secondary)">
+              {activeComponents.length ? t('maintenance.examplesHint') : vehicleUnit ? noWear : t('maintenance.unknownUnit')}
+            </p>
+            {activeComponents.map((comp) => (
               <div key={comp.key} className="flex items-center justify-between py-2 border-b border-(--color-border) last:border-0">
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2">
@@ -739,7 +761,7 @@ export default function VehicleHealth() {
                     <StatusBadge status={comp.status} t={t} />
                   </div>
                   <p className="text-xs text-(--color-text-secondary) mt-1">
-                    {comp.km_since_last?.toLocaleString() || 0} {comp.distance_unit || 'km'} / {(comp.interval ?? comp.interval_km)?.toLocaleString()} {comp.distance_unit || 'km'} {t('vehicleHealth.interval') || 'interval'}
+                    {comp.km_since_last?.toLocaleString() || 0} {unitLabel(comp.distance_unit)} / {(comp.interval ?? comp.interval_km)?.toLocaleString()} {unitLabel(comp.distance_unit)} {t('vehicleHealth.interval') || 'interval'}
                   </p>
                 </div>
                 <div className="w-24 ml-4">
@@ -848,7 +870,7 @@ export default function VehicleHealth() {
                 {t('vehicleHealth.currentMileage') || 'Current Mileage'}
               </span>
               <span className="text-sm font-medium">
-                {health.vehicle_info?.current_mileage?.toLocaleString() || 0} {health.vehicle_info?.distance_unit || 'km'}
+                {health.vehicle_info?.current_mileage?.toLocaleString() || 0} {unitLabel(vehicleUnit)}
               </span>
             </div>
             <div className="flex items-center justify-between py-2 border-b border-(--color-border)">
@@ -880,7 +902,7 @@ export default function VehicleHealth() {
                 <ul className="mt-3 space-y-2" role="list">
                   {warranties.map((w) => {
                     const soon = w.days_left != null && w.days_left <= 30
-                    const unit = health?.vehicle_info?.distance_unit || 'km'
+                    const unit = unitLabel(vehicleUnit)
                     return (
                       <li key={`${w.source_type}-${w.id}`} className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
@@ -929,7 +951,8 @@ export default function VehicleHealth() {
                   {t('vehicleHealth.totalCosts') || 'Total Costs'}
                 </p>
                 <p className="text-xl font-bold mt-1">
-                  {formatCurrency(health.cost_efficiency?.total_costs || 0)}
+                  {incompleteCostLabel(t, health.cost_efficiency?.total_costs, health.cost_efficiency)
+                    ?? formatCurrency(health.cost_efficiency?.total_costs || 0, { currency: costCurrency })}
                 </p>
               </div>
               <div className="bg-(--color-bg-tertiary) rounded-lg p-3">
@@ -942,13 +965,13 @@ export default function VehicleHealth() {
               </div>
             </div>
 
-            {health.cost_efficiency?.cost_per_distance && (
+            {health.cost_efficiency?.cost_per_distance != null && (
               <div className="bg-cyan-500/10 border border-cyan-500/20 rounded-xl p-4 text-center">
                 <p className="text-sm text-(--color-text-secondary)">
                   {costPerDistanceLabel}
                 </p>
                 <p className="text-3xl font-bold text-cyan-600 dark:text-cyan-400 mt-2">
-                  {formatCurrency(health.cost_efficiency.cost_per_distance, { decimals: DETAILED_COST_PER_DISTANCE_FRACTION_DIGITS })}
+                  {formatCurrency(health.cost_efficiency.cost_per_distance, { currency: costCurrency, decimals: DETAILED_COST_PER_DISTANCE_FRACTION_DIGITS })}
                 </p>
               </div>
             )}
@@ -1007,7 +1030,7 @@ export default function VehicleHealth() {
                   aria-label={t('vehicleHealth.markDoneMileage') || 'Mileage at Service'}
                 />
                 <p className="text-xs text-(--color-text-secondary) mt-1">
-                  {t('vehicleHealth.currentMileage') || 'Current Mileage'}: {health.vehicle_info?.current_mileage?.toLocaleString() || '—'} {health.vehicle_info?.distance_unit || 'km'}
+                  {t('vehicleHealth.currentMileage') || 'Current Mileage'}: {health.vehicle_info?.current_mileage?.toLocaleString() || '—'} {unitLabel(vehicleUnit)}
                 </p>
               </div>
 

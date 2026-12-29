@@ -1,15 +1,14 @@
-import { localDate } from '../../utils/dateFormat'
+import { addCalendarYears, localDate, parseCalendarDate } from '../../utils/dateFormat'
 import useExpenseNavigation from '../../hooks/useExpenseNavigation'
-import { readPrivateNavigationState } from '../../utils/privateNavigation'
-import toast from 'react-hot-toast'
+import useInvoiceReview from '../../hooks/useInvoiceReview'
+import { InvoiceSource, InvoiceConfirmation } from '../../components/vehicles/InvoiceReview'
 import { saveExpenseWithReceipt } from '../../utils/receiptExpense'
-import { useMutationIntent } from '../../hooks/useMutationIntent'
-import { useState, useEffect } from 'react'
-import { useParams, useSearchParams, useLocation } from 'react-router-dom'
+import VehicleRecordForm from '../../components/vehicles/VehicleRecordForm'
+import { useState } from 'react'
 import { isOfflineWriteError, announceOfflineSaved } from '../../utils/offlineWrite'
 import { useForm, useWatch } from 'react-hook-form'
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges'
-import { taxApi, vehicleApi, insuranceApi } from '../../services/api'
+import { taxApi, insuranceApi } from '../../services/api'
 import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import ReceiptUpload from '../../components/ReceiptUpload'
 
@@ -47,120 +46,88 @@ const Icons = {
 }
 
 export default function AddVehicleTax() {
-  const mutation = useMutationIntent()
-  const { id: vehicleId } = useParams()
-  const [searchParams] = useSearchParams()
-  const editId = searchParams.get('edit')
+  return <VehicleRecordForm acceptReceipt="tax" form={TaxForm} getRecord={taxApi.get} getPolicies={insuranceApi.getAll} />
+}
+
+function validTaxDate(value) {
+  // Use the server's UTC calendar bounds before committing an offline draft.
+  const latest = addCalendarYears(new Date().toISOString().slice(0, 10), 50)
+  return parseCalendarDate(value) && value >= '1900-01-01' && value <= latest
+}
+
+function TaxForm({ vehicleId, editId, vehicle, entry, mutation, prefill, insurancePolicies, owner }) {
   const isEditMode = !!editId
   const navigate = useExpenseNavigation(vehicleId)
   const { t } = useTranslation()
   const { currency, symbolFor } = useCurrency()
   
-  const [vehicle, setVehicle] = useState(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState('')
-  const [isLoading, setIsLoading] = useState(true)
   const [receiptFile, setReceiptFile] = useState(null)
-  const [existingAttachments, setExistingAttachments] = useState([])
-  const [insurancePolicies, setInsurancePolicies] = useState([])
   
-  const { register, handleSubmit, formState: { errors, isDirty }, control, reset, setValue, watch } = useForm({
+  const receipt = prefill?.receipt
+  const review = useInvoiceReview(receipt, owner, navigate)
+  // Entry.to_dict falls back to the title when description is empty. Leave an
+  // indistinguishable value untouched on edit instead of writing the fallback.
+  const hasDescription = !!entry?.description && entry.description !== entry.title
+  const { register, resetField, clearErrors, handleSubmit, formState: { errors, isDirty }, control, watch } = useForm({
     defaultValues: {
-      date: localDate(),
-      tax_type: '',
-      amount: '',
-      currency: currency.code,
-      status: 'paid',
-      valid_until: '',
-      reference_number: '',
-      notes: '',
-      recurring: false,
-      recurrence_type: 'annual',
-      reminder_days: 30,
-      insurance_policy_id: '',
+      date: entry?.date?.split('T')[0] || prefill?.date || (receipt ? '' : localDate()),
+      ...(receipt && { description: prefill.taxDescription || '' }),
+      ...(hasDescription && { description: entry.description }),
+      tax_type: entry?.tax_type || '',
+      amount: entry?.amount ?? prefill?.amount ?? '',
+      currency: entry?.currency || prefill?.currency || currency.code,
+      status: entry?.status || 'paid',
+      // The API returns the valid-until date as due_date.
+      valid_until: entry?.due_date?.split('T')[0] || '',
+      reference_number: entry?.reference_number || '',
+      notes: entry?.notes || '',
+      recurring: entry?.recurring || false,
+      recurrence_type: entry?.recurrence_type || (receipt ? '' : 'annual'),
+      insurance_policy_id: entry?.insurance_policy_id || '',
     }
   })
   const entryCurrencySymbol = symbolFor(watch('currency'))
   
   // Watch recurring toggle
   const isRecurring = useWatch({ control, name: 'recurring' })
-  
-  useEffect(() => {
-    const fetchData = async () => {
-      try {
-        // Fetch vehicle and insurance policies in parallel
-        const [vehicleRes, insuranceRes] = await Promise.all([
-          vehicleApi.getById(vehicleId),
-          insuranceApi.getAll(vehicleId)
-        ])
-        
-        setVehicle(vehicleRes.data)
-        setInsurancePolicies(insuranceRes.data?.policies || [])
-        
-        // If edit mode, fetch the entry
-        if (isEditMode) {
-          const entryRes = await taxApi.get(editId)
-          const entry = entryRes.data
-          mutation.capture(entry)
-          
-          reset({
-            date: entry.date ? entry.date.split('T')[0] : localDate(),
-            tax_type: entry.tax_type || '',
-            amount: entry.amount || '',
-            currency: entry.currency || currency.code,
-            status: entry.status || 'paid',
-            // F41 — "Valid until" is stored as due_date; the API never returned
-            // valid_until, so edit mode always reopened blank. Read due_date.
-            valid_until: entry.due_date ? entry.due_date.split('T')[0] : '',
-            reference_number: entry.reference_number || '',
-            notes: entry.notes || '',
-            recurring: entry.recurring || false,
-            recurrence_type: entry.recurrence_type || 'annual',
-            reminder_days: entry.reminder_days || 30,
-            insurance_policy_id: entry.insurance_policy_id || '',
-          })
-          
-        }
-      } catch (error) {
-        console.error('Failed to fetch data:', error)
-        navigate('/vehicles')
-      } finally {
-        setIsLoading(false)
-      }
-    }
-    
-    fetchData()
-  }, [vehicleId, editId, isEditMode, navigate, reset, mutation, currency.code])
 
-  // Opened from a bank statement row: start from its date, amount and currency.
-  const location = useLocation()
-  useEffect(() => {
-    const d = readPrivateNavigationState(location.state)?.prefill
-    if (!d || isEditMode) return
-    if (d.date) setValue('date', d.date, { shouldDirty: true })
-    if (d.currency) setValue('currency', d.currency, { shouldDirty: true })
-    if (d.amount != null) setValue('amount', String(d.amount), { shouldDirty: true })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  function validateValidity(value, data) {
+    if (!value) return !data.recurring || t('receiptReview.taxExpiryRequired')
+    return (validTaxDate(value) && value >= data.date) || t('receiptReview.invalidTaxExpiry')
+  }
 
-  const markSaved = useUnsavedChanges(isDirty || receiptFile)
+  function clearRenewal() {
+    resetField('recurrence_type')
+    clearErrors('valid_until')
+  }
+
+  const markSaved = useUnsavedChanges(isDirty || prefill || receiptFile)
 
   const onSubmit = async (data) => {
+    if (!review.beginSave()) return
     setIsSubmitting(true)
     setError('')
 
     try {
       const payload = {
         ...data,
+        ...review.link,
         vehicle_id: parseInt(vehicleId),
         amount: parseFloat(data.amount),
         insurance_policy_id: data.insurance_policy_id ? parseInt(data.insurance_policy_id) : null,
       }
-      
-      if (receiptFile) {
-        const result = await saveExpenseWithReceipt({ resource: 'taxes', editId,
-          payload, config: mutation.options(), file: receiptFile })
-        if (result.receiptPending) toast(t('pwa.sync.receipts.savedPending'), { duration: 8000 })
+      if (receipt) {
+        payload.status = 'paid'
+        payload.valid_until = data.valid_until || null
+        payload.recurring = data.recurring === true
+        if (!payload.recurring) delete payload.recurrence_type
+      }
+
+      if (receiptFile || receipt) {
+        await saveExpenseWithReceipt({ resource: 'taxes', editId,
+          payload, config: mutation.options(), file: receiptFile, attachmentId: receipt?.attachmentId })
       } else if (isEditMode) {
         await taxApi.update(editId, payload, mutation.options())
       } else {
@@ -177,7 +144,9 @@ export default function AddVehicleTax() {
         return
       }
       const body = err.response?.data
-      setError((body?.message_key && t(body.message_key))
+      review.unlock()
+      setError((err.message === 'RECEIPT_ALREADY_QUEUED' && t('receiptReview.pending'))
+        || (body?.message_key && t(body.message_key))
         || body?.error
         || err.message
         || t('addTax.error')
@@ -195,22 +164,12 @@ export default function AddVehicleTax() {
     { value: 'toll', label: t('taxTypes.toll') || 'Toll/Vignette' },
     { value: 'other', label: t('taxTypes.other') || 'Other Tax/Fee' },
   ]
-  
-  if (isLoading) {
-    return (
-      <div className="p-4">
-        <div className="skeleton h-12 rounded-xl mb-4" />
-        <div className="skeleton h-40 rounded-xl mb-4" />
-        <div className="skeleton h-40 rounded-xl" />
-      </div>
-    )
-  }
-  
+
   return (
     <div className="pb-4">
       {/* Header */}
       <div className="bg-(--color-bg-card) border-b border-(--color-border) px-4 py-3 flex items-center gap-3">
-        <button aria-label={t('common.close')} onClick={() => navigate(-1)} className="btn-icon">
+        <button aria-label={t('common.close')} onClick={review.close} disabled={!!receipt && isSubmitting} className="btn-icon">
           {Icons.close}
         </button>
         <div className="flex-1">
@@ -219,18 +178,18 @@ export default function AddVehicleTax() {
           </h1>
           <p className="text-xs text-(--color-text-secondary)">{vehicle?.name}</p>
         </div>
-        <button 
+        {!receipt && <button
           onClick={handleSubmit(onSubmit)}
           disabled={isSubmitting}
           className="btn btn-primary btn-sm"
         >
           {isSubmitting ? Icons.spinner : (t('common.save') || 'Save')}
-        </button>
+        </button>}
       </div>
       
-      <form onSubmit={handleSubmit(onSubmit)} className="p-4 space-y-4">
-        {error && (
-          <div className="bg-red-500/10 border border-red-500/20 text-red-500 px-4 py-3 rounded-xl text-sm">
+      <form onSubmit={handleSubmit(onSubmit)} onChange={review.onChange} className="p-4 space-y-4">
+        {error && !receipt && (
+          <div role="alert" className="bg-red-500/10 border border-red-500/20 text-red-500 px-4 py-3 rounded-xl text-sm">
             {error}
           </div>
         )}
@@ -248,6 +207,8 @@ export default function AddVehicleTax() {
           </div>
         </div>
         
+        {receipt && <InvoiceSource prefill={prefill} />}
+        <fieldset className="min-w-0 space-y-4" disabled={!!receipt && isSubmitting}>
         {/* Tax Details */}
         <div className="card space-y-4">
           <div>
@@ -256,7 +217,16 @@ export default function AddVehicleTax() {
             </label>
             <select 
               id="tax_type"
-              {...register('tax_type', { required: t('addTax.typeRequired') || 'Tax type is required' })}
+              {...register('tax_type', {
+                required: t('addTax.typeRequired') || 'Tax type is required',
+                onChange: () => {
+                  // Opting in can replace an existing schedule for this type.
+                  if (receipt && isRecurring) {
+                    resetField('recurring')
+                    clearRenewal()
+                  }
+                },
+              })}
               className="input"
             >
               <option value="">{t('addTax.selectType') || 'Select tax type'}</option>
@@ -265,21 +235,32 @@ export default function AddVehicleTax() {
               ))}
             </select>
             {errors.tax_type && (
-              <p className="text-xs text-red-500 mt-1">{errors.tax_type.message}</p>
+              <p role="alert" className="text-xs text-red-500 mt-1">{errors.tax_type.message}</p>
             )}
           </div>
           
+          {(receipt || hasDescription) && <div>
+            <label htmlFor="description" className="block text-xs text-(--color-text-muted) mb-1">
+              {t('receiptReview.taxDescription')}
+            </label>
+            <textarea id="description" {...register('description')} rows={2} className="input resize-none" />
+          </div>}
+
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label htmlFor="date" className="block text-xs text-(--color-text-muted) mb-1">
-                {t('addTax.paymentDate') || 'Payment Date'} *
+                {receipt ? t('receiptReview.taxDate') : (t('addTax.paymentDate') || 'Payment Date')} *
               </label>
               <input
                 id="date"
                 type="date"
-                {...register('date', { required: t('addTax.dateRequired') || 'Date is required' })}
+                {...register('date', {
+                  required: t('addTax.dateRequired') || 'Date is required',
+                  validate: receipt ? value => validTaxDate(value) || t('validation.invalidDate') : undefined,
+                })}
                 className="input"
               />
+              {receipt && errors.date && <p role="alert" className="text-xs text-red-500 mt-1">{errors.date.message}</p>}
             </div>
             
             <div>
@@ -291,21 +272,22 @@ export default function AddVehicleTax() {
                 type="number" inputMode="decimal"
                 step="0.01"
                 {...register('amount', {
+                  ...review.rules.total_cost,
                   required: t('addTax.amountRequired') || 'Amount is required',
-                  min: { value: Number(readPrivateNavigationState(location.state)?.prefill?.amount) < 0 ? -99999999.99 : 0.01, message: t('addTax.invalidAmount') || 'Invalid amount' }
+                  min: { value: Number(prefill?.amount) < 0 ? -99999999.99 : 0.01, message: t('addTax.invalidAmount') || 'Invalid amount' }
                 })}
                 className="input"
                 placeholder="0.00"
               />
               {errors.amount && (
-                <p className="text-xs text-red-500 mt-1">{errors.amount.message}</p>
+                <p role="alert" className="text-xs text-red-500 mt-1">{errors.amount.message}</p>
               )}
             </div>
           </div>
 
           {/* F47 — payment status. 'paid' keeps today's behaviour; 'pending'
               creates an unpaid tax that ranks in the Coming-up feed until paid. */}
-          <div>
+          {receipt ? <p className="text-sm">{t('taxes.status')} · {t('taxes.paid')}</p> : <div>
             <label htmlFor="status" className="block text-xs text-(--color-text-muted) mb-1">
               {t('taxes.status') || 'Status'}
             </label>
@@ -313,7 +295,7 @@ export default function AddVehicleTax() {
               <option value="paid">{t('taxes.paid') || 'Paid'}</option>
               <option value="pending">{t('taxes.unpaid') || 'Unpaid'}</option>
             </select>
-          </div>
+          </div>}
         </div>
 
         {/* Validity Period */}
@@ -324,19 +306,23 @@ export default function AddVehicleTax() {
           
           <div>
             <label htmlFor="valid_until" className="block text-xs text-(--color-text-muted) mb-1">
-              {t('addTax.validUntil') || 'Valid Until'}
+              {receipt ? t('receiptReview.taxValidity') : (t('addTax.validUntil') || 'Valid Until')}{receipt && isRecurring && ' *'}
             </label>
             <input
               id="valid_until"
               type="date"
-              {...register('valid_until')}
+              {...register('valid_until', receipt ? { validate: validateValidity } : undefined)}
+              aria-describedby={receipt ? 'tax_validity_help' : undefined}
               className="input"
             />
+            {receipt && <p id="tax_validity_help" className="mt-1 text-xs text-(--color-text-secondary)">{t('receiptReview.taxValidityHelp')}</p>}
+            {errors.valid_until && <p role="alert" className="text-xs text-red-500 mt-1">{errors.valid_until.message}</p>}
           </div>
         </div>
         
         {/* Linked Insurance Policy */}
-        {insurancePolicies.length > 0 && (
+        {insurancePolicies === null && <p role="status" className="card text-sm">{t('receiptReview.taxPoliciesOffline')}</p>}
+        {insurancePolicies?.length > 0 && (
           <div className="card space-y-4">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-xl bg-emerald-500/10 flex items-center justify-center text-emerald-500">
@@ -378,7 +364,14 @@ export default function AddVehicleTax() {
         
         {/* Recurring Option */}
         <div className="card space-y-4">
-          <div className="flex items-center justify-between">
+          {receipt ? (
+            <label htmlFor="recurring" className="flex min-h-11 items-center gap-3 text-sm cursor-pointer">
+              <input id="recurring" type="checkbox" className="w-5 h-5 shrink-0"
+                aria-describedby={isRecurring ? 'tax_renewal_help' : undefined}
+                {...register('recurring', { onChange: event => { if (!event.target.checked) clearRenewal() } })} />
+              {t('receiptReview.repeatTax')}
+            </label>
+          ) : <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-xl bg-blue-500/10 flex items-center justify-center text-blue-500">
                 {Icons.recurring}
@@ -399,41 +392,29 @@ export default function AddVehicleTax() {
               />
               <div className="w-11 h-6 bg-gray-200 dark:bg-gray-700 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:rtl:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:inset-s-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
             </label>
-          </div>
+          </div>}
           
           {isRecurring && (
             <div className="space-y-4 pt-2 border-t border-(--color-border)">
+              {receipt && <p id="tax_renewal_help" role="status" className="text-sm text-amber-800 dark:text-amber-300">
+                {t('receiptReview.taxRenewalHelp')}
+              </p>}
               <div>
                 <label htmlFor="recurrence_type" className="block text-xs text-(--color-text-muted) mb-1">
-                  {t('recurring.frequency') || 'Frequency'}
+                  {t('recurring.frequency') || 'Frequency'}{receipt && ' *'}
                 </label>
                 <select
                   id="recurrence_type"
-                  {...register('recurrence_type')}
+                  {...register('recurrence_type', receipt ? { required: t('receiptReview.frequencyRequired') } : undefined)}
                   className="input"
                 >
+                  {receipt && <option value="">{t('receiptReview.chooseFrequency')}</option>}
                   <option value="monthly">{t('recurring.monthly') || 'Monthly'}</option>
                   <option value="quarterly">{t('recurring.quarterly') || 'Quarterly (every 3 months)'}</option>
                   <option value="semi_annual">{t('recurring.semiAnnual') || 'Semi-Annual (every 6 months)'}</option>
                   <option value="annual">{t('recurring.annual') || 'Annual (yearly)'}</option>
                 </select>
-              </div>
-              
-              <div>
-                <label htmlFor="reminder_days" className="block text-xs text-(--color-text-muted) mb-1">
-                  {t('recurring.reminderDays') || 'Remind me (days before)'}
-                </label>
-                <select
-                  id="reminder_days"
-                  {...register('reminder_days')}
-                  className="input"
-                >
-                  <option value="7">{t('recurring.days7') || '7 days before'}</option>
-                  <option value="14">{t('recurring.days14') || '14 days before'}</option>
-                  <option value="30">{t('recurring.days30') || '30 days before'}</option>
-                  <option value="60">{t('recurring.days60') || '60 days before'}</option>
-                  <option value="90">{t('recurring.days90') || '90 days before'}</option>
-                </select>
+                {errors.recurrence_type && <p role="alert" className="text-xs text-red-500 mt-1">{errors.recurrence_type.message}</p>}
               </div>
               
               <div className="bg-blue-500/5 border border-blue-500/20 rounded-xl p-3">
@@ -457,6 +438,7 @@ export default function AddVehicleTax() {
             </label>
             <input
               id="reference_number"
+              maxLength={receipt ? 50 : undefined}
               type="text"
               {...register('reference_number')}
               className="input"
@@ -478,8 +460,12 @@ export default function AddVehicleTax() {
           </div>
         </div>
         
+        {receipt && <InvoiceConfirmation kind={receipt.kind} review={review} error={error}
+          busy={isSubmitting} spinner={Icons.spinner} />}
+        </fieldset>
+
         {/* Receipt Upload */}
-        <div className="card">
+        {!receipt && <div className="card">
           <ReceiptUpload
             durableDraft
             selectedFile={receiptFile}
@@ -488,7 +474,7 @@ export default function AddVehicleTax() {
             label={t('receipt.taxDocument') || 'Tax Document'}
             disabled={isSubmitting}
           />
-        </div>
+        </div>}
       </form>
     </div>
   )

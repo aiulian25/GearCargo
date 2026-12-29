@@ -1,9 +1,14 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
+import { useReceiptRefresh } from '../../hooks/useReceiptConfirmation'
 import { useParams, useNavigate, useSearchParams, Link } from 'react-router-dom'
 import { vehicleApi } from '../../services/api'
 import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import { useDateFormat } from '../../hooks/useDateFormat'
+import ChargingSummary, { ChargingIcon } from '../../components/vehicles/ChargingSummary'
+import { electricReviewPath, pendingElectric } from '../../utils/fuelMeasurement'
 import EmptyState from '../../components/ui/EmptyState'
+
+const DEFAULT_DISTANCE_UNIT = 'km'
 
 // SVG Icons
 const Icons = {
@@ -80,6 +85,13 @@ const Icons = {
 
 // Entry type configurations
 const entryTypes = {
+  charging: {
+    icon: <ChargingIcon />,
+    color: 'text-teal-500',
+    bgColor: 'bg-teal-500/10',
+    borderColor: 'border-teal-500',
+    editPath: null
+  },
   fuel: { 
     icon: Icons.fuel, 
     color: 'text-amber-500', 
@@ -145,9 +157,25 @@ const entryTypes = {
   },
 }
 
+const TASK_TYPES = ['reminder', 'todo']
+// Sorts after every "YYYY-MM" key when the groups are ordered newest first.
+const UNDATED_GROUP = ''
+const isTask = entry => TASK_TYPES.includes(entry.type)
+// Expenses, policies, reminders and to-dos number their rows independently.
+const rowIdentity = entry => `${entry.type}:${entry.id}`
+// Expense rows keep the id that existing ?focus= links scroll to.
+const rowDomId = entry => (isTask(entry) ? `tx-${entry.type}-${entry.id}` : `tx-${entry.id}`)
+
 export default function VehicleTimeline() {
-  const { formatDateShort, formatMonthYear } = useDateFormat()
   const { id } = useParams()
+  const [searchParams] = useSearchParams()
+  // A link to another record of the same vehicle is a new visit: start it afresh.
+  const visit = `${id}:${searchParams.get('type') || ''}:${searchParams.get('focus') || ''}`
+  return <VehicleTimelinePage key={visit} id={id} />
+}
+
+function VehicleTimelinePage({ id }) {
+  const { formatDateShort, formatMonthYear } = useDateFormat()
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const { t } = useTranslation()
@@ -156,7 +184,7 @@ export default function VehicleTimeline() {
   // Deep-link support (from the dashboard Recent Transactions feed):
   //   ?type=<entryType>  → pre-select that filter chip
   //   ?focus=<entryId>   → scroll to + briefly highlight that row
-  const _VALID_FILTERS = ['all', 'fuel', 'service', 'repair', 'tax', 'parking', 'consumable', 'reminder', 'todo', 'insurance']
+  const _VALID_FILTERS = ['all', 'fuel', 'charging', 'service', 'repair', 'tax', 'parking', 'consumable', 'reminder', 'todo', 'insurance']
   const initialType = (searchParams.get('type') || 'all').toLowerCase()
   const focusId = searchParams.get('focus')
 
@@ -167,15 +195,25 @@ export default function VehicleTimeline() {
   // `entries` so re-fetching a page can never double-count them, then merged
   // into the rendered list below.
   const [insurancePolicies, setInsurancePolicies] = useState([])
+  // What the server says about the linked record: { found, entry }, or null without a link.
+  const [focusAnswer, setFocusAnswer] = useState(null)
   const [isLoading, setIsLoading] = useState(true)
+  const [failedPage, setFailedPage] = useState(null)
   const [isLoadingMore, setIsLoadingMore] = useState(false)
-  const [filter, setFilter] = useState(_VALID_FILTERS.includes(initialType) ? initialType : 'all')
+  const [hasCharging, setHasCharging] = useState(initialType === 'charging')
+  const initialFilter = _VALID_FILTERS.includes(initialType) ? initialType : 'all'
+  const [filter, setFilter] = useState(initialFilter)
+  const chargeRefresh = useReceiptRefresh(id, ({ resource }) =>
+    resource === 'charging' && (filter === 'all' || filter === 'charging'))
   const [highlightId, setHighlightId] = useState(null)
   const didFocusRef = useRef(false)
   const [showFilters, setShowFilters] = useState(false)
   const [currentPage, setCurrentPage] = useState(1)
   const [hasMore, setHasMore] = useState(false)
   const [total, setTotal] = useState(0)
+  const canCharge = vehicle && !vehicle.archived && vehicle.charging_writes_enabled !== false
+  const showCharging = hasCharging || ['electric', 'hybrid', 'plugin_hybrid'].includes(vehicle?.fuel_type)
+  const timelineReturn = `/vehicles/${id}/timeline?type=${filter}`
 
   // Rendered feed = paginated entries + the page-1 insurance set, re-sorted
   // newest-first so policies interleave by their start date (M2). When there
@@ -190,6 +228,7 @@ export default function VehicleTimeline() {
 
   const filterOptions = [
     { id: 'all', label: t('timeline.all') || 'All' },
+    ...(showCharging ? [{ id: 'charging', label: t('timeline.charging') }] : []),
     { id: 'fuel', label: t('timeline.fuel') || 'Fuel' },
     { id: 'service', label: t('timeline.service') || 'Service' },
     { id: 'repair', label: t('timeline.repair') || 'Repair' },
@@ -201,59 +240,77 @@ export default function VehicleTimeline() {
     { id: 'insurance', label: t('timeline.insurance') || 'Insurance' },
   ]
 
-  // Fetch a page; reset=true clears existing entries (used on first load and filter change)
-  const fetchPage = useCallback(async (page, type, reset) => {
+  // The initial header and first page load together. Filters and pagination
+  // change the feed only. Ignore superseded reads, including failed ones.
+  const latestRequest = useRef(null)
+  const fetchPage = useCallback(async (page, type, loadHeader = false) => {
+    const request = Symbol()
+    latestRequest.current = request
+    setFailedPage(null)
     if (page === 1) setIsLoading(true)
     else setIsLoadingMore(true)
 
     try {
-      const requests = [vehicleApi.getTimeline(id, page, type)]
-      if (page === 1) requests.unshift(vehicleApi.getById(id))
-
-      const results = await Promise.all(requests)
-      if (page === 1) {
-        setVehicle(results[0].data)
-      }
-      const timelineRes = results[page === 1 ? 1 : 0]
-      const pageEntries = timelineRes.data?.entries || []
+      const [timelineRes, header] = await Promise.all([
+        // Only the first page of the linked filter asks the server about the linked record.
+        page === 1 && type === initialFilter && focusId
+          ? vehicleApi.getTimeline(id, page, type, undefined, focusId)
+          : vehicleApi.getTimeline(id, page, type),
+        loadHeader ? vehicleApi.getHeader(id) : null,
+      ])
+      if (request !== latestRequest.current) return
+      if (loadHeader) setVehicle(header.data)
+      const pageEntries = timelineRes.data?.entries
+      if (!Array.isArray(pageEntries)) throw new Error('Missing timeline entries')
+      if (page === 1 && type === 'all') setHasCharging(timelineRes.data?.charging_count > 0)
       const pageHasNext = timelineRes.data?.has_next || false
       const pageTotal   = timelineRes.data?.total   || 0
 
-      setEntries(prev => reset || page === 1 ? pageEntries : [...prev, ...pageEntries])
+      setEntries(prev => page === 1 ? pageEntries : [...prev, ...pageEntries])
       // Page 1 carries the full insurance set under `insurance`; later pages and
       // filtered views omit it. Setting on every page-1 fetch also clears it
       // when the user switches to a filter that returns no policies.
       if (page === 1) {
         const pageInsurance = timelineRes.data?.insurance
         setInsurancePolicies(Array.isArray(pageInsurance) ? pageInsurance : [])
+        setFocusAnswer(timelineRes.data?.focus || null)
       }
       setHasMore(pageHasNext)
       setTotal(pageTotal)
       setCurrentPage(page)
     } catch (error) {
+      if (request !== latestRequest.current) return
       console.error('Failed to fetch timeline:', error)
-      if (page === 1) navigate('/vehicles')
+      if (error.response?.status === 404 && loadHeader) navigate('/vehicles')
+      else setFailedPage(page)
     } finally {
-      setIsLoading(false)
-      setIsLoadingMore(false)
+      if (request === latestRequest.current) {
+        setIsLoading(false)
+        setIsLoadingMore(false)
+      }
     }
-  }, [id, navigate])
+  }, [id, navigate, focusId, initialFilter])
 
   // Initial load
   useEffect(() => {
     fetchPage(1, filter, true)
-  }, [id]) // eslint-disable-line react-hooks/exhaustive-deps
+    return () => { latestRequest.current = null }
+  }, [id, chargeRefresh]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // After the first page loads, scroll to + briefly highlight the deep-linked
   // entry (?focus=). Runs once; honours reduced-motion preferences.
   useEffect(() => {
-    if (didFocusRef.current || !focusId || isLoading || timelineItems.length === 0) return
-    const target = timelineItems.find(e => String(e.id) === String(focusId))
+    if (didFocusRef.current || !focusId || isLoading) return
+    // The typed link names one row. Without a type it means an expense: a task or
+    // policy with the same number must not take the highlight in the combined feed.
+    const linked = e => String(e.id) === String(focusId)
+      && (initialFilter === 'all' ? !isTask(e) && e.type !== 'insurance' : e.type === initialFilter)
+    const target = timelineItems.find(linked) || (focusAnswer?.found ? focusAnswer.entry : null)
     if (!target) { didFocusRef.current = true; return }
     didFocusRef.current = true
-    setHighlightId(target.id)
+    setHighlightId(rowIdentity(target))
     requestAnimationFrame(() => {
-      const el = document.getElementById(`tx-${focusId}`)
+      const el = document.getElementById(rowDomId(target))
       if (el) {
         const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
         el.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'center' })
@@ -261,7 +318,7 @@ export default function VehicleTimeline() {
     })
     const timer = setTimeout(() => setHighlightId(null), 2600)
     return () => clearTimeout(timer)
-  }, [focusId, isLoading, timelineItems])
+  }, [focusId, isLoading, timelineItems, focusAnswer, initialFilter])
 
   // Filter change: reset and re-fetch from server
   const handleFilterChange = (newFilter) => {
@@ -269,14 +326,16 @@ export default function VehicleTimeline() {
     setEntries([])
     setInsurancePolicies([])
     setCurrentPage(1)
-    fetchPage(1, newFilter, true)
+    setHasMore(false)
+    setTotal(0)
+    fetchPage(1, newFilter)
   }
 
   const handleLoadMore = () => {
-    fetchPage(currentPage + 1, filter, false)
+    fetchPage(currentPage + 1, filter)
   }
   
-  const formatDate = (dateStr) => formatDateShort(dateStr)
+  const formatDate = (dateStr) => (dateStr ? formatDateShort(dateStr) : t('timeline.noDate'))
   
   const getEntryStyle = (type) => {
     return entryTypes[type] || { 
@@ -289,6 +348,9 @@ export default function VehicleTimeline() {
   }
   
   const getEditUrl = (entry) => {
+    if (entry.type === 'charging') {
+      return canCharge && entry.id ? `/vehicles/${id}/charging/${entry.id}/edit` : null
+    }
     const style = getEntryStyle(entry.type)
     if (!style.editPath || !entry.id) return null
     return `/vehicles/${id}/${style.editPath}/add?edit=${entry.id}`
@@ -301,9 +363,10 @@ export default function VehicleTimeline() {
   const groupByMonth = (entries) => {
     const groups = {}
     entries.forEach(entry => {
-      const key = entry.date.slice(0, 7) // "YYYY-MM" — no Date, no TZ shift
+      // A reminder due by mileage or a to-do with no due date has no month: it gets its own group.
+      const key = entry.date ? entry.date.slice(0, 7) : UNDATED_GROUP // "YYYY-MM" — no Date, no TZ shift
       if (!groups[key]) {
-        groups[key] = { label: formatMonthYear(entry.date), entries: [] }
+        groups[key] = { label: entry.date ? formatMonthYear(entry.date) : t('timeline.noDate'), entries: [] }
       }
       groups[key].entries.push(entry)
     })
@@ -313,11 +376,20 @@ export default function VehicleTimeline() {
       .map(([, value]) => value)
   }
   
-  const groupedTimeline = groupByMonth(timelineItems)
+  // The linked record when it is not among the loaded rows (an older page): shown
+  // first, on its own, until loading more brings it into its place.
+  const linkedElsewhere = filter === initialFilter && focusAnswer?.found
+    && !timelineItems.some(e => rowIdentity(e) === rowIdentity(focusAnswer.entry))
+  const linkedUnavailable = filter === initialFilter && focusAnswer?.found === false
+  const groupedTimeline = [
+    ...(linkedElsewhere ? [{ label: t('timeline.linkedRecord'), entries: [focusAnswer.entry] }] : []),
+    ...groupByMonth(timelineItems),
+  ]
   
   if (isLoading) {
     return (
-      <div className="p-4">
+      <div className="p-4" role="status">
+        <span className="sr-only">{t('common.loading')}</span>
         <div className="skeleton h-14 rounded-xl mb-4" />
         <div className="skeleton h-12 rounded-xl mb-4" />
         <div className="space-y-4">
@@ -345,13 +417,14 @@ export default function VehicleTimeline() {
             <div>
               <h1 className="text-lg font-semibold">{t('timeline.title') || 'Timeline'}</h1>
               <p className="text-xs text-(--color-text-secondary)">
-                {vehicle?.make} {vehicle?.model} • {total} {t('timeline.entries') || 'entries'}
+                {vehicle?.make} {vehicle?.model} {failedPage !== 1 && `• ${total} ${t('timeline.entries') || 'entries'}`}
                 {hasMore && '+'}
               </p>
             </div>
           </div>
           <button
             aria-label={t('common.filter')}
+            aria-expanded={showFilters}
             onClick={() => setShowFilters(!showFilters)}
             className={`p-2 rounded-lg transition-colors ${
               showFilters || filter !== 'all' 
@@ -370,8 +443,9 @@ export default function VehicleTimeline() {
               {filterOptions.map(option => (
                 <button
                   key={option.id}
+                  aria-pressed={filter === option.id}
                   onClick={() => handleFilterChange(option.id)}
-                  className={`px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-colors ${
+                  className={`focus-visible:outline-2 focus-visible:outline-offset-2 px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-colors ${
                     filter === option.id
                       ? 'bg-(--color-accent) text-white'
                       : 'bg-(--color-bg-tertiary) text-(--color-text-secondary) hover:bg-(--color-bg-secondary)'
@@ -387,7 +461,20 @@ export default function VehicleTimeline() {
       
       {/* Timeline content */}
       <div className="p-4">
-        {groupedTimeline.length === 0 ? (
+        {filter === 'charging' && failedPage !== 1 && (canCharge ? (
+          <Link to={`/vehicles/${id}/fuel/add?energy=charging`} state={{ expenseReturnTo: timelineReturn }}
+            className="btn btn-primary min-h-11 mb-4 gap-2">
+            <ChargingIcon />{t('chargingForm.add')}
+          </Link>
+        ) : <p role="status" className="mb-4 text-sm">{t(vehicle?.archived ? 'archive.viewingArchived' : 'chargingForm.disabled')}</p>)}
+        {failedPage === 1 ? (
+          <p role="alert">
+            {t('expensePages.loadFailed')}{' '}
+            <button className="btn btn-secondary" onClick={() => fetchPage(1, filter, true)}>{t('expensePages.retry')}</button>
+          </p>
+        ) : linkedUnavailable && groupedTimeline.length === 0 ? (
+          <p role="alert" className="card text-sm">{t('timeline.linkedUnavailable')}</p>
+        ) : groupedTimeline.length === 0 ? (
           <EmptyState
             icon="timeline"
             title={t('timeline.noEntries') || 'No entries found'}
@@ -397,10 +484,11 @@ export default function VehicleTimeline() {
                 : t('timeline.noEntriesYet') || 'Start adding expenses to see them here'
             }
             actionLabel={filter === 'all' ? (t('timeline.addEntryCta') || 'Add your first entry') : undefined}
-            actionTo={filter === 'all' ? `/vehicles/${id}/fuel/add` : undefined}
+            actionTo={filter === 'all' && !vehicle?.archived ? `/vehicles/${id}/fuel/add` : undefined}
           />
         ) : (
           <div className="space-y-6">
+            {linkedUnavailable && <p role="alert" className="card text-sm">{t('timeline.linkedUnavailable')}</p>}
             {groupedTimeline.map((group, groupIdx) => (
               <div key={groupIdx}>
                 {/* Month header */}
@@ -416,13 +504,14 @@ export default function VehicleTimeline() {
                   <div className="absolute left-[15px] top-0 bottom-0 w-0.5 bg-(--color-border)" />
                   
                   <div className="space-y-4">
-                    {group.entries.map((entry, idx) => {
+                    {group.entries.map((entry) => {
                       const style = getEntryStyle(entry.type)
-                      const editUrl = getEditUrl(entry)
+                      const pending = entry.type === 'fuel' && pendingElectric(entry)
+                      const editUrl = pending ? electricReviewPath(id, entry.id) : getEditUrl(entry)
                       
-                      const isHighlighted = highlightId != null && entry.id === highlightId
+                      const isHighlighted = highlightId != null && rowIdentity(entry) === highlightId
                       return (
-                        <div key={idx} id={`tx-${entry.id}`} className="relative pl-10 scroll-mt-24">
+                        <div key={rowIdentity(entry)} id={rowDomId(entry)} className="relative pl-10 scroll-mt-24">
                           {/* Timeline dot */}
                           <div className={`absolute left-0 top-3 w-8 h-8 rounded-full ${style.bgColor} flex items-center justify-center ${style.color} z-1`}>
                             {style.icon}
@@ -430,17 +519,19 @@ export default function VehicleTimeline() {
 
                           {/* Entry card */}
                           <div className={`bg-(--color-bg-secondary) rounded-xl p-4 border transition-shadow duration-500 ${isHighlighted ? 'border-(--color-accent) ring-2 ring-(--color-accent)' : 'border-(--color-border)'}`}>
-                            <div className="flex items-start justify-between gap-2 mb-2">
-                              <div className="flex-1 min-w-0">
+                            <div className="flex flex-wrap items-start justify-between gap-2 mb-2">
+                              <div className="flex-1 min-w-0 basis-32">
                                 <span className={`inline-block px-2 py-0.5 rounded-full text-2xs font-medium ${style.bgColor} ${style.color} mb-1`}>
                                   {t(`timeline.${entry.type}`) || entry.type.charAt(0).toUpperCase() + entry.type.slice(1)}
                                 </span>
-                                <h3 className="font-medium truncate">
-                                  {entry.description || entry.title || '-'}
-                                </h3>
+                                {entry.type === 'charging' ? <ChargingSummary entry={entry} distanceUnit={vehicle?.distance_unit} /> : (
+                                  <h3 className="font-medium truncate">{entry.description || entry.title || '-'}</h3>
+                                )}
                               </div>
-                              {entry.cost !== undefined && entry.cost !== null && (
-                                <span className="font-semibold text-(--color-text-primary) whitespace-nowrap">
+                              {['fuel', 'charging'].includes(entry.type) && entry.cost == null ? (
+                                <span className="text-sm text-right text-(--color-text-secondary)">{t('financial.costUnknown')}</span>
+                              ) : entry.cost != null && (
+                                <span className="font-semibold text-(--color-text-primary) max-w-full wrap-anywhere">
                                   {formatCurrency(entry.cost, { currency: entry.currency })}
                                 </span>
                               )}
@@ -451,18 +542,23 @@ export default function VehicleTimeline() {
                               {editUrl && (
                                 <Link
                                   to={editUrl}
-                                  className={`flex items-center gap-1 ${style.color} hover:underline`}
+                                  state={entry.type === 'charging' ? {
+                                    // IDs can overlap between categories in the combined feed.
+                                    expenseReturnTo: filter === 'charging' ? `${timelineReturn}&focus=${entry.id}` : timelineReturn,
+                                  } : undefined}
+                                  className={`flex items-center gap-1 hover:underline ${entry.type === 'charging'
+                                    ? 'btn btn-secondary min-h-11' : style.color}`}
                                 >
                                   {Icons.edit}
-                                  <span>{t('common.edit') || 'Edit'}</span>
+                                  <span>{pending ? t('electricReview.review') : t('common.edit') || 'Edit'}</span>
                                 </Link>
                               )}
                             </div>
                             
                             {/* Additional details */}
-                            {entry.mileage && (
+                            {entry.type !== 'charging' && entry.odometer != null && (
                               <div className="mt-2 pt-2 border-t border-(--color-border) text-xs text-(--color-text-secondary)">
-                                {t('timeline.mileage') || 'Mileage'}: {entry.mileage.toLocaleString()} km
+                                {t('timeline.mileage') || 'Mileage'}: {entry.odometer.toLocaleString()} {vehicle?.distance_unit || DEFAULT_DISTANCE_UNIT}
                               </div>
                             )}
                             
@@ -483,7 +579,8 @@ export default function VehicleTimeline() {
         )}
 
         {/* Load more */}
-        {hasMore && (
+        {failedPage > 1 && <p role="alert">{t('expensePages.loadFailed')}</p>}
+        {hasMore && failedPage !== 1 && (
           <div className="mt-6 flex justify-center">
             <button
               onClick={handleLoadMore}

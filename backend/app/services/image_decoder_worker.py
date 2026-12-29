@@ -22,6 +22,7 @@ resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 1024 * 1024,) * 2)
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 MAX_FILE_BYTES = 10 * 1024 * 1024
+MAX_EXPORT_BYTES = 32 * 1024 * 1024
 MAX_PIXELS = 20_000_000
 MAX_METADATA_BYTES = 256 * 1024
 MAX_OCR_PIXELS = 4_000_000
@@ -35,6 +36,55 @@ class RejectedImage(Exception):
 
 def reject(code):
     raise RejectedImage(code)
+
+
+def export_clean(opened, destination, count):
+    from PIL import ImageOps
+
+    # Pillow retains all composited animation frames during encoding. Bound
+    # their combined size and never export only the first frame of a sequence.
+    if count > 1 and (opened.format == 'HEIF' or count * opened.width * opened.height > MAX_PIXELS):
+        reject('too_many_frames')
+    poster = opened.info.get('default_image') is True
+    loops = opened.info.get('loop', 1)
+    if opened.format == 'GIF' and opened.info.get('loop'):
+        loops += 1  # GIF counts repeats, APNG counts plays. Zero means forever in both.
+    frames = []
+    durations = []
+    original_size = opened.size
+    for index in range(count):
+        opened.seek(index)
+        if opened.size != original_size:
+            reject('invalid_image')
+        with ImageOps.exif_transpose(opened) as image:
+            if count > 1 or image.has_transparency_data:
+                # Resolve indexed transparency before discarding the palette.
+                pixels = image.convert('RGBA')
+                # Discard RGB data hidden behind completely transparent pixels.
+                invisible = pixels.getchannel('A').point(lambda alpha: 255 if alpha == 0 else 0)
+                pixels.paste((0, 0, 0, 0), mask=invisible)
+            elif image.mode in ('1', 'L', 'I;16', 'RGB'):
+                pixels = image.copy()
+            else:
+                pixels = image.convert('RGB')
+            pixels.info.clear()
+            frames.append(pixels)
+            durations.append(opened.info.get('duration', 0))
+
+    first = frames[0]
+    with Path(destination).open('xb') as output:
+        if opened.format in ('JPEG', 'HEIF') and first.mode in ('L', 'RGB'):
+            first.save(output, format='JPEG', quality=95)
+            return 'JPEG', first.size
+        # Encode GIF, WebP and APNG as lossless PNG. Only the timing and
+        # playback controls of an animation are carried over from the input.
+        if count > 1:
+            first.save(output, format='PNG', save_all=True, append_images=frames[1:],
+                       default_image=poster, duration=durations[1:] if poster else durations,
+                       loop=loops)
+        else:
+            first.save(output, format='PNG')
+        return 'PNG', first.size
 
 
 def main(source, destination, mode):
@@ -55,7 +105,12 @@ def main(source, destination, mode):
         frames = getattr(opened, 'n_frames', 1)
         if frames > 100 or frames * width * height > 100_000_000:
             reject('too_many_frames')
-        # Only the first frame is used for OCR. Original non-HEIF uploads stay intact.
+        if mode == 'clean':
+            resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_EXPORT_BYTES,) * 2)
+            output_format, size = export_clean(opened, destination, frames)
+            print(json.dumps({'size': size, 'format': output_format}))
+            return
+        # OCR and thumbnails both use just the first frame.
         opened.seek(0)
         opened.load()
         image = ImageOps.exif_transpose(opened)
@@ -76,6 +131,17 @@ def main(source, destination, mode):
                            exif=b'', icc_profile=None, comment=b'', xmp=b'')
                 if Path(destination).stat().st_size > MAX_FILE_BYTES:
                     reject('file_too_large')
+            elif mode == 'vehicle_thumbnails':
+                # Resolve palette transparency before stripping metadata. Shrink
+                # in place, largest first, without decoding or upscaling again.
+                color = 'RGBA' if image.has_transparency_data else 'RGB'
+                if image.mode != color:
+                    image = image.convert(color)
+                image.info.clear()
+                for edge in (640, 128):
+                    image.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+                    with (Path(destination) / f'{edge}.webp').open('xb') as output:
+                        image.save(output, format='WEBP', quality=82)
             elif mode != 'check':
                 reject('invalid_image')
             print(json.dumps({'size': image.size, 'format': opened.format}))

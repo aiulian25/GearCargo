@@ -1,6 +1,6 @@
 import Dexie from 'dexie'
 import { prepareReceipt, parentResult, RECEIPT_STORAGE_LIMIT } from '../utils/receiptProtocol'
-import { validMutation, protocolHeaders } from '../utils/mutationProtocol'
+import { validMutation, protocolHeaders, chargingTarget, matchesChargingEntry } from '../utils/mutationProtocol'
 import { sameIdentity, LEGACY_QUEUE_NAME, QUEUE_NAME, isOfflineWrite } from '../utils/offlinePolicy'
 
 // Separate from cached profiles: a profile is never proof of queue ownership.
@@ -100,18 +100,32 @@ export function durableQueue(origin) {
       const child = receipt ? await prepareReceipt(entry, receipt) : null
       await mutationDb.transaction('rw', mutationDb.pending, mutationDb.quarantine, mutationDb.state, mutationDb.receipts, async () => {
         const state = await mutationDb.state.get('active')
-        if (state?.revision !== entry.metadata.revision) throw new Error('Sign-in changed before the draft could be saved.')
+        if (state?.revision !== entry.metadata.revision || !sameIdentity(state?.identity, entry.metadata.identity)) {
+          throw new Error('Sign-in changed before the draft could be saved.')
+        }
         if (await mutationDb.quarantine.get(row.id)) throw new Error('This draft needs review in Unsent changes.')
         const existing = await mutationDb.pending.get(row.id)
         if (existing && (existing.body !== row.body || existing.path !== row.path || existing.method !== row.method || existing.headers['If-Match'] !== row.headers['If-Match'])) throw new Error('This draft already exists with different fields. Review unsent changes.')
         if (child) {
           const saved = await mutationDb.receipts.get(child.id)
-          if (saved && (saved.digest !== child.digest || saved.name !== child.name)) throw new Error('This saved draft already has a different receipt. Review it before replacing it.')
-          if (!saved) {
-            const all = await mutationDb.receipts.toArray()
-            if (all.length >= 100 || all.reduce((sum, item) => sum + item.size, child.size) > RECEIPT_STORAGE_LIMIT) throw new Error('Local receipt storage is full. Export or remove saved receipt drafts first.')
-            await mutationDb.receipts.add(child)
+          if (existing || saved) {
+            // A second save may race with replay. Acknowledge only an intact
+            // matching pair. Never recreate a completed parent, replace a
+            // reviewed operation, or reset backoff on an in-flight retry.
+            if (!existing || !saved || saved.parentId || saved.bindingRevision !== state.revision
+                || existing.metadata.operationId !== entry.metadata.operationId) {
+              throw new Error('This draft has changed. Review it in Sync status.')
+            }
+            if (saved.digest !== child.digest || saved.name !== child.name || saved.attachmentId !== child.attachmentId) {
+              throw new Error('This saved draft already has a different receipt. Review it before replacing it.')
+            }
+            return
           }
+          const all = await mutationDb.receipts.toArray()
+          if (child.attachmentId && all.some(item => item.ownerKey === child.ownerKey
+              && item.attachmentId === child.attachmentId)) throw new Error('RECEIPT_ALREADY_QUEUED')
+          if (all.length >= 100 || all.reduce((sum, item) => sum + item.size, child.size) > RECEIPT_STORAGE_LIMIT) throw new Error('Local receipt storage is full. Export or remove saved receipt drafts first.')
+          await mutationDb.receipts.add(child)
         }
         await mutationDb.pending.put({ ...row, timestamp: existing?.timestamp || row.timestamp })
       })
@@ -120,15 +134,59 @@ export function durableQueue(origin) {
       const current = await mutationDb.pending.get(entry.metadata.id)
       if (current?.metadata.operationId !== entry.metadata.operationId) return
       const receipt = await mutationDb.receipts.get(entry.metadata.id)
+      // Verify the entire nested target before dropping a pending charge or
+      // promoting its file for upload. A 2xx alone cannot prove the parent.
+      const charge = chargingTarget(new URL(current.path, origin), current.method, origin)
+      if (charge && current.method !== 'DELETE' && !matchesChargingEntry(charge, result?.data?.entry)) {
+        throw new Error('The charging session could not be verified. The original operation will be retried.')
+      }
+      let linked
       if (receipt) {
         const parent = parentResult(receipt.resource, result?.data)
-        if (!Number.isSafeInteger(parent?.id) || parent.vehicle_id !== receipt.vehicleId) throw new Error('The receipt parent could not be verified. The original operation will be retried.')
-        await mutationDb.receipts.update(receipt.id, { parentId: parent.id, status: 'pending', identity: entry.metadata.identity, bindingRevision: entry.metadata.revision, version: crypto.randomUUID() })
+        if (!Number.isSafeInteger(parent?.id) || parent.id < 1 || parent.vehicle_id !== receipt.vehicleId
+            || (receipt.resource === 'charging') !== !!charge
+            || (!charge && current.method === 'PUT' && current.path !== `/api/${receipt.resource}/${parent.id}`)) {
+          throw new Error('The receipt parent could not be verified. The original operation will be retried.')
+        }
+        if (receipt.reviewed) {
+          // The reviewed mutation claims the saved file itself. Never issue a
+          // second link request, even if the original response was lost.
+          const linkedFile = parent.attachments?.find(file => file.id === receipt.attachmentId
+            && file.vehicle_id === receipt.vehicleId)
+          // Policy and expense IDs overlap. Only the policy's document FK
+          // proves ownership, and that document must have no expense parent.
+          const correctParent = receipt.resource === 'insurance'
+            ? parent.document_attachment_id === receipt.attachmentId && linkedFile?.entry_id === null
+            : linkedFile?.entry_id === parent.id
+          if (!correctParent) {
+            throw new Error('The receipt link could not be verified. The original operation will be retried.')
+          }
+          linked = { ...receipt, parentId: parent.id }
+          await mutationDb.receipts.delete(receipt.id)
+        } else {
+          // Link a charging upload against exactly the acknowledged session
+          // revision, even after a worker restart or a delayed upload.
+          await mutationDb.receipts.update(receipt.id, {
+            parentId: parent.id, ...(charge && { parentRevision: parent.revision }),
+            status: 'pending', identity: entry.metadata.identity,
+            bindingRevision: entry.metadata.revision, version: crypto.randomUUID(),
+          })
+        }
       }
       await mutationDb.pending.delete(entry.metadata.id)
       await mutationDb.state.put({ key: `committed:${entry.metadata.identity.owner_key}`, at: Date.now() })
+      return linked
     }),
   }
+}
+export async function discardEntries(ids) {
+  await mutationDb.transaction('rw', mutationDb.quarantine, mutationDb.receipts, async () => {
+    const drafts = await mutationDb.receipts.bulkGet(ids)
+    // Only reviewed references share the fate of the expense. Original
+    // upload Blobs remain recoverable even if their expense is discarded.
+    await mutationDb.receipts.bulkDelete(drafts.filter(row => row?.reviewed).map(row => row.id))
+    await mutationDb.quarantine.bulkDelete(ids)
+  })
 }
 export async function quarantineEntry(entry, reason, details = {}) {
   const row = await serializeEntry(entry)
@@ -144,7 +202,14 @@ export async function resumeEntry(row, entry, revision) {
   const pending = await serializeEntry(entry)
   await mutationDb.transaction('rw', mutationDb.pending, mutationDb.quarantine, mutationDb.state, mutationDb.receipts, async () => {
     const receipt = await mutationDb.receipts.get(row.id)
-    if (receipt && JSON.parse(pending.body).vehicle_id !== receipt.vehicleId) throw new Error('Remove the local receipt draft before moving this expense to another vehicle.')
+    if (receipt) {
+      const next = JSON.parse(pending.body)
+      const saved = JSON.parse(row.body)
+      if (next.receipt_attachment_id !== saved.receipt_attachment_id || next.receipt_revision !== saved.receipt_revision) {
+        throw new Error('Reopen the saved document to review a different receipt.')
+      }
+      if (next.vehicle_id !== receipt.vehicleId) throw new Error('Remove the local receipt draft before moving this expense to another vehicle.')
+    }
     const current = await mutationDb.quarantine.get(row.id)
     if (current?.version !== row.version || (await mutationDb.state.get('active'))?.revision !== revision) {
       throw new Error('This draft or sign-in changed. Refresh the recovery list.')

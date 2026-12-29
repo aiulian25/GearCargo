@@ -7,10 +7,13 @@ from app.services.mutations import mutation_endpoint, commit_mutation
 
 from datetime import datetime, timedelta
 from flask import Blueprint, request, jsonify, current_app
+from sqlalchemy import func, or_
+from sqlalchemy.orm.attributes import flag_modified
 
 from app import db
 from app.models import Vehicle, InsurancePolicy
 from app.routes.auth import token_required
+from app.routes.reviewed_receipt import expense_source
 from app.utils.entryparse import (
     INVALID_DATE_KEY, InvalidFieldError, invalid_field_response, parse_amount,
     parse_currency_code, parse_iso_date, parse_optional_amount,
@@ -55,14 +58,9 @@ def get_policies(current_user):
 def create_policy(current_user):
     """Create a new insurance policy."""
     data = request.get_json()
-    
-    vehicle = Vehicle.query.filter_by(
-        id=data.get('vehicle_id'),
-        user_id=current_user.id
-    ).first()
-    
-    if not vehicle:
-        return jsonify({'error': 'Vehicle not found'}), 404
+    vehicle, receipt, error = expense_source(current_user.id, data, insurance=True)
+    if error:
+        return error
     
     if not data.get('provider'):
         return jsonify({'error': 'Provider is required'}), 400
@@ -83,6 +81,13 @@ def create_policy(current_user):
     except InvalidFieldError as invalid:
         payload, status = invalid_field_response(invalid)
         return jsonify(payload), status
+
+    if receipt is not None:
+        if (not data['provider'].strip() or not data.get('policy_type') or premium <= 0
+                or data.get('payment_frequency') not in ('monthly', 'quarterly', 'semi_annual', 'annual', 'one_time')):
+            return jsonify({'error': 'Check the provider, policy type, premium and payment frequency.'}), 400
+        if end_date < start_date:
+            return jsonify({'error': 'Coverage ends before its start date.'}), 400
 
     policy = InsurancePolicy(
         user_id=current_user.id,
@@ -107,6 +112,12 @@ def create_policy(current_user):
         notes=data.get('notes'),
     )
     
+    if receipt is not None:
+        policy.document = receipt
+        receipt.category = 'insurance_document'
+        # The policy owns the foreign key. Mark the document as changed even
+        # when already labelled so its optimistic revision also advances.
+        flag_modified(receipt, 'category')
     db.session.add(policy)
     commit_mutation()
     
@@ -272,6 +283,41 @@ def delete_policy(current_user, policy_id):
     return jsonify({'message': 'Policy deleted', 'documents_kept': documents_kept})
 
 
+@insurance_bp.route('/badges', methods=['GET'])
+@token_required
+def get_insurance_badges(current_user):
+    """Return one badge per active-garage vehicle matching either policy list."""
+    today = utc_today()
+    started = InsurancePolicy.start_date <= today
+    expires_soon = InsurancePolicy.end_date <= today + timedelta(days=30)
+
+    # Both lists exclude past end dates. Only /active requires a policy to
+    # have started, so a future policy can supply the earliest warning date.
+    badges = (
+        db.select(
+            InsurancePolicy.vehicle_id,
+            (func.count().filter(started) > 0).label('active'),
+            func.min(InsurancePolicy.end_date).filter(expires_soon).label('expires_on'),
+        )
+        .join(Vehicle, Vehicle.id == InsurancePolicy.vehicle_id)
+        .where(
+            Vehicle.user_id == current_user.id,
+            Vehicle.archived.is_(False),
+            InsurancePolicy.user_id == current_user.id,
+            InsurancePolicy.status == 'active',
+            InsurancePolicy.end_date >= today,
+            or_(started, expires_soon),
+        )
+        .group_by(InsurancePolicy.vehicle_id)
+        .order_by(InsurancePolicy.vehicle_id)
+    )
+    return jsonify(badges=[{
+        'vehicle_id': row.vehicle_id,
+        'active': row.active,
+        'expires_on': row.expires_on.isoformat() if row.expires_on else None,
+    } for row in db.session.execute(badges)])
+
+
 @insurance_bp.route('/active', methods=['GET'])
 @token_required
 def get_active_policies(current_user):
@@ -348,6 +394,8 @@ def get_insurance_stats(current_user):
         'period_start': ytd['start_date'], 'period_end': ytd['end_date'],
         'display_currency': currency, 'currency': currency,
         'converted': annual['converted'], 'fx_applied': annual['fx_applied'],
+        'rate_status': annual['rate_status'], 'rates_as_of': annual['rates_as_of'],
+        'ytd_rate_status': ytd['rate_status'], 'ytd_rates_as_of': ytd['rates_as_of'],
         'unconverted': annual['unconverted'], 'ytd_converted': ytd['converted'],
         'ytd_unconverted': ytd['unconverted'],
         'expiring_soon': sum(0 < (p.end_date - today).days <= 30 for p in active),

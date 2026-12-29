@@ -10,7 +10,7 @@ import { vehicleApi } from '../services/api'
 const state = vi.hoisted(() => ({ language: 'en' }))
 vi.mock('../services/api', () => {
   const list = { delete: vi.fn(), getAll: vi.fn(), getByVehicle: vi.fn() }
-  return { default: { get: vi.fn() }, vehicleApi: { getById: vi.fn(), getExpenseSummary: vi.fn(), getExpenseRecords: vi.fn() },
+  return { default: { get: vi.fn() }, vehicleApi: { getHeader: vi.fn(), getById: vi.fn(), getExpenseSummary: vi.fn(), getExpenseRecords: vi.fn() },
     fuelApi: list, serviceApi: list, repairApi: list, taxApi: list, reminderApi: list, insuranceApi: list, consumableApi: list, parkingApi: list }
 })
 vi.mock('../contexts/LanguageContext', async () => {
@@ -30,7 +30,7 @@ const summary = { display_currency: 'GBP', converted: true, as_of: '2026-12-31',
 const vehicle = { id: 1, name: 'Accessible car', revision: 1, distance_unit: 'km', photo_url: '/photo.png' }
 beforeEach(() => {
   vi.clearAllMocks(); state.language = 'en'
-  vehicleApi.getById.mockResolvedValue({ data: vehicle })
+  vehicleApi.getHeader.mockResolvedValue({ data: vehicle })
   vehicleApi.getExpenseSummary.mockResolvedValue({ data: summary })
   vehicleApi.getExpenseRecords.mockResolvedValue({ data: { category: 'fuel', records: [], current_page: 1, pages: 1, total: 0, page_total: 0, display_currency: 'GBP' } })
 })

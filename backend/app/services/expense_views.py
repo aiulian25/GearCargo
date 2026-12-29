@@ -6,14 +6,13 @@ from sqlalchemy import extract, false, or_
 from sqlalchemy.orm import selectinload
 
 from app import db
-from app.models import (Entry, FuelEntry, ServiceEntry, RepairEntry, TaxEntry, ParkingEntry,
-                        ConsumableEntry, InsurancePolicy, Reminder, Todo)
-from app.services.expense_ledger import CATEGORIES, Expense, aggregate, money, scheduled_dates
+from app.models import Entry, Vehicle, ParkingEntry, InsurancePolicy, Reminder, Todo
+from app.services.expense_ledger import (CATEGORIES, ENTRY_MODELS, ENTRY_OWNER, Expense, aggregate,
+                                         money, recorded_amount, scheduled_dates)
 from app.services.fuel_efficiency import measurement_statuses
 from app.utils.timeutils import utc_today
 
-MODELS = dict(zip(CATEGORIES, (FuelEntry, ServiceEntry, RepairEntry, TaxEntry,
-                              ParkingEntry, ConsumableEntry, InsurancePolicy)))
+MODELS = dict(zip(CATEGORIES, (*ENTRY_MODELS, InsurancePolicy), strict=True))
 MODELS.update(reminder=Reminder, todo=Todo)
 
 
@@ -32,6 +31,7 @@ def available_years(vehicle_id):
     today = utc_today()
     years = {today.year}
     years.update(int(year) for (year,) in db.session.query(extract('year', Entry.date))
+                 .join(Vehicle, ENTRY_OWNER)
                  .filter(Entry.vehicle_id == vehicle_id, Entry.date <= today,
                          Entry.type.in_(CATEGORIES[:-1])).distinct())
     periods = db.session.query(InsurancePolicy.start_date, InsurancePolicy.end_date,
@@ -83,8 +83,10 @@ def detail_page(vehicle, user, category, start, end, page=1, per_page=20, scope=
         query = query.options(selectinload(model.attachments))
     result = query.paginate(page=page, per_page=per_page, error_out=False)
     is_fuel = category == 'fuel'
-    fuel_statuses = measurement_statuses(user.id, [vehicle.id]) if is_fuel and result.items else {}
+    fuel_statuses = measurement_statuses(user.id, result.items) if is_fuel else {}
     currency = (user.currency or 'GBP').upper()
+    if rates is None:
+        rates = {}
     records, page_rows = [], []
     calculation_start, calculation_end = (None, utc_today()) if scope == 'outstanding' else (start, end)
     for record in result.items:
@@ -96,22 +98,28 @@ def detail_page(vehicle, user, category, start, end, page=1, per_page=20, scope=
             rows = [Expense(d, category, money(record.premium), record.currency, record)
                     for d in scheduled_dates(record, start, end)]
         elif not task:
-            amount = (record.total_price if is_fuel and record.total_price is not None else record.amount)
-            rows = [Expense(utc_today() if scope == 'outstanding' else record.date, category, money(amount), record.currency, record)]
+            rows = [Expense(utc_today() if scope == 'outstanding' else record.date, category,
+                            recorded_amount(record), record.currency, record)]
         if not task:
-            row_total = aggregate(rows, currency, rates or {}, calculation_start, calculation_end)
-            data['period_amount'] = row_total['totals']['grand_total'] if row_total['converted'] else None
+            row_total = aggregate(rows, currency, rates, calculation_start, calculation_end)
+            complete = row_total.get('cost_complete', row_total['converted'])
+            data['period_amount'] = row_total['totals']['grand_total'] if complete else None
             data['period_occurrences'] = len(rows)
             page_rows.extend(rows)
         records.append(data)
-    page_money = aggregate(page_rows, currency, rates or {}, calculation_start, calculation_end)
+    page_money = aggregate(page_rows, currency, rates, calculation_start, calculation_end)
     return {
         'category': category, 'scope': 'all_dates' if task else scope,
         'records': records, 'total': result.total, 'pages': result.pages,
         'current_page': page, 'per_page': per_page,
         'display_currency': currency,
         'page_total': None if task else page_money['totals']['grand_total'],
+        **({'unpriced_count': page_money.get('unpriced_count', 0),
+            'unpriced_fuel_count': page_money.get('unpriced_fuel_count', 0),
+            'cost_complete': page_money.get('cost_complete', True)}
+           if category == 'charging' or page_money.get('unpriced_fuel_count') else {}),
         'converted': page_money['converted'], 'fx_applied': page_money['fx_applied'],
+        'rate_status': page_money['rate_status'], 'rates_as_of': page_money['rates_as_of'],
         'unconverted': page_money['unconverted'],
         'start_date': None if task or scope == 'outstanding' else start.isoformat(),
         'end_date': None if task or scope == 'outstanding' else end.isoformat(),

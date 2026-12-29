@@ -64,11 +64,42 @@ PDF pages or add optical recognition to scanned PDFs.
 
 ## User and operator status
 
-`GET /api/attachments/<id>/ocr` and attachment responses include `ocr_state`,
-`ocr_attempts`, `ocr_error` and `ocr_next_attempt_at`, alongside the existing
-`ocr_processed`, text and `has_text` fields. Existing upload `ocr_status: pending`
-remains for accepted work. The UI distinguishes waiting, scanning, retrying,
-failed and unavailable states and offers re-scan for images and PDFs.
+The attachment response includes `ocr_state`, `ocr_attempts`, `ocr_error`,
+`ocr_next_attempt_at`, `ocr_processed` and `has_text`. An upload can return
+`ocr_status: pending` as soon as the file is saved. Only the owner’s
+`GET /api/attachments/<id>/ocr` response supplies the full `ocr_text`.
+
+### Receipt scans and saved documents
+
+[ScanReceiptBanner](../frontend/src/components/ui/ScanReceiptBanner.jsx) calls
+`onUploadComplete(id)` once the upload succeeds, so an expense can link the
+attachment immediately. The separate `onScanChange` callback provides
+`attachmentId`, `status`, `text`, `canRetry` and the queue state. It clears the
+draft with `null` when the selection clears. For an existing receipt pass
+`attachmentId` in place of a file. This reads the existing result.
+
+| Status | What happens |
+| --- | --- |
+| `processing` | The server queued the job, started it or scheduled another attempt. The client waits three seconds between reads and stops after 12 polls. |
+| `paused`, `error` | The poll limit was reached or the read failed. **Check status** reads the existing job again and shows `checking` while waiting. |
+| `ready` | The draft receives the completed text. All other states carry empty text. |
+| `empty`, `failed`, `unavailable` | Recognition finished without text, failed or could not start. **Re-scan** explicitly requests another attempt on the same attachment and shows `retrying` while waiting. |
+
+From the share page, **View documents** opens that receipt. **Create expense**
+opens [receipt review](RECEIPT_SUGGESTIONS.md#reviewing-a-saved-receipt) even
+while the scan is pending. Later, open the receipt in
+the vehicle’s Documents and select **Scanned Text**. The viewer and banner
+use the [same status reader](../frontend/src/hooks/useReceiptScan.js).
+Closing the panel or leaving the page stops local checks. The server keeps
+the job. Changing files or sessions discards late results.
+
+The share page keeps draft text in memory. The link passes only the vehicle
+and attachment IDs. A previously viewed file and its last known scan can
+reopen offline while the [private cache](PRIVATE_BROWSER_DATA.md) is available
+to that session. A new share upload, a fresh status and a re-scan need a
+connection. This flow adds no offline writes or automatic re-scans.
+
+### Queue admission and operations
 
 Queue overflow or disabled/unavailable admission preserves an accepted upload
 and ordinary expense data. Its scan status explains failure. Explicit re-scan

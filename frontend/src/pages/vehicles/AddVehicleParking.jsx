@@ -1,15 +1,13 @@
-import { localDate } from '../../utils/dateFormat'
+import { addCalendarYears, localDate, parseCalendarDate } from '../../utils/dateFormat'
 import useExpenseNavigation from '../../hooks/useExpenseNavigation'
-import { readPrivateNavigationState } from '../../utils/privateNavigation'
-import toast from 'react-hot-toast'
 import { saveExpenseWithReceipt } from '../../utils/receiptExpense'
-import { useMutationIntent } from '../../hooks/useMutationIntent'
-import { useState, useEffect } from 'react'
-import { useParams, useSearchParams, useLocation } from 'react-router-dom'
+import VehicleRecordForm from '../../components/vehicles/VehicleRecordForm'
+import useInvoiceReview from '../../hooks/useInvoiceReview'
+import { InvoiceSource, InvoiceConfirmation } from '../../components/vehicles/InvoiceReview'
+import { useState } from 'react'
 import { isOfflineWriteError, announceOfflineSaved } from '../../utils/offlineWrite'
 import { useForm, useWatch } from 'react-hook-form'
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges'
-import { vehicleApi } from '../../services/api'
 import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import api from '../../services/api'
 import ReceiptUpload from '../../components/ReceiptUpload'
@@ -41,7 +39,19 @@ const Icons = {
   ),
 }
 
-// Parking API (may need to be added to the backend)
+// Hidden form values must never turn a reviewed payment into a renewal.
+function reviewedParkingFields(data) {
+  const permit = data.parking_type === 'monthly'
+  const recurring = permit && data.recurring === true
+  return {
+    date: data.date, location: data.location, parking_type: data.parking_type,
+    currency: data.currency, notes: data.notes, recurring,
+    ...(data.parking_type !== 'fine' && { start_time: data.start_time, end_time: data.end_time }),
+    ...(permit && { permit_number: data.permit_number || null, permit_expires: data.permit_expires || null }),
+    ...(recurring && { recurrence_type: data.recurrence_type }),
+  }
+}
+
 const parkingApi = {
   create: (data, config) => api.post('/parking', data, config),
   get: (id) => api.get(`/parking/${id}`),
@@ -49,39 +59,38 @@ const parkingApi = {
 }
 
 export default function AddVehicleParking() {
-  const mutation = useMutationIntent()
-  const { id: vehicleId } = useParams()
-  const [searchParams] = useSearchParams()
-  const editId = searchParams.get('edit')
+  return <VehicleRecordForm acceptReceipt="parking" form={ParkingForm} getRecord={parkingApi.get} />
+}
+
+function ParkingForm({ vehicleId, editId, vehicle, entry, mutation, prefill, owner }) {
   const isEditMode = !!editId
   const navigate = useExpenseNavigation(vehicleId)
   const { t } = useTranslation()
   const { currency, symbolFor } = useCurrency()
   
-  const [vehicle, setVehicle] = useState(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState('')
-  const [isLoading, setIsLoading] = useState(true)
   const [receiptFile, setReceiptFile] = useState(null)
-  const [existingAttachments, setExistingAttachments] = useState([])
   
-  const { register, handleSubmit, formState: { errors, isDirty }, control, reset, setValue, watch } = useForm({
+  const receipt = prefill?.receipt
+  const review = useInvoiceReview(receipt, owner, navigate)
+  const { register, resetField, clearErrors, handleSubmit, formState: { errors, isDirty }, control, watch } = useForm({
     defaultValues: {
-      date: localDate(),
-      parking_type: '',
-      location: '',
-      amount: '',
-      currency: currency.code,
-      start_time: '',
-      end_time: '',
-      notes: '',
-      recurring: false,
-      recurrence_type: 'monthly',
-      reminder_days: 7,
-      permit_number: '',
-      permit_expires: '',
-      fine_reason: '',
-      fine_status: 'pending',
+      date: entry?.date?.split('T')[0] || prefill?.date || (receipt ? '' : localDate()),
+      parking_type: entry?.parking_type || '',
+      location: entry?.location || prefill?.vendor || '',
+      amount: entry?.amount ?? prefill?.amount ?? '',
+      currency: entry?.currency || prefill?.currency || currency.code,
+      // The time inputs use HH:MM from the stored datetimes.
+      start_time: entry?.start_datetime?.slice(11, 16) || '',
+      end_time: entry?.end_datetime?.slice(11, 16) || '',
+      notes: entry?.notes || '',
+      recurring: entry?.recurring || false,
+      recurrence_type: entry?.recurrence_type || (receipt ? '' : 'monthly'),
+      permit_number: entry?.permit_number || '',
+      permit_expires: entry?.permit_expires?.split('T')[0] || '',
+      fine_reason: entry?.fine_reason || '',
+      fine_status: entry?.fine_status || 'pending',
     }
   })
   const entryCurrencySymbol = symbolFor(watch('currency'))
@@ -90,86 +99,49 @@ export default function AddVehicleParking() {
   const isRecurring = useWatch({ control, name: 'recurring' })
   const parkingType = useWatch({ control, name: 'parking_type' })
   const isFine = parkingType === 'fine'
-  
-  useEffect(() => {
-    const fetchData = async () => {
-      try {
-        const response = await vehicleApi.getById(vehicleId)
-        setVehicle(response.data)
-        
-        // If edit mode, fetch the entry
-        if (isEditMode) {
-          const entryRes = await parkingApi.get(editId)
-          const entry = entryRes.data
-          mutation.capture(entry)
-          
-          reset({
-            date: entry.date ? entry.date.split('T')[0] : localDate(),
-            parking_type: entry.parking_type || '',
-            location: entry.location || '',
-            amount: entry.amount || '',
-            currency: entry.currency || currency.code,
-            // F41 — the form's time inputs are HH:MM; the API stores/returns
-            // start_datetime / end_datetime. Derive HH:MM from those (the old
-            // entry.start_time/end_time keys were never returned → always blank).
-            start_time: entry.start_datetime ? entry.start_datetime.slice(11, 16) : '',
-            end_time: entry.end_datetime ? entry.end_datetime.slice(11, 16) : '',
-            notes: entry.notes || '',
-            recurring: entry.recurring || false,
-            recurrence_type: entry.recurrence_type || 'monthly',
-            reminder_days: entry.reminder_days || 7,
-            permit_number: entry.permit_number || '',
-            permit_expires: entry.permit_expires ? entry.permit_expires.split('T')[0] : '',
-            fine_reason: entry.fine_reason || '',
-            fine_status: entry.fine_status || 'pending',
-          })
-          
-        }
-      } catch (error) {
-        console.error('Failed to fetch data:', error)
-        navigate('/vehicles')
-      } finally {
-        setIsLoading(false)
-      }
+
+  const showPermit = receipt ? parkingType === 'monthly' : !isFine
+
+  function resetPermit() {
+    if (!receipt) return
+    for (const name of ['permit_number', 'permit_expires', 'recurring', 'recurrence_type']) {
+      resetField(name)
     }
-    
-    fetchData()
-  }, [vehicleId, editId, isEditMode, navigate, reset, mutation, currency.code])
+  }
 
-  // Opened from a bank statement row: start from its date, amount and currency.
-  const location = useLocation()
-  useEffect(() => {
-    const d = readPrivateNavigationState(location.state)?.prefill
-    if (!d || isEditMode) return
-    if (d.date) setValue('date', d.date, { shouldDirty: true })
-    if (d.currency) setValue('currency', d.currency, { shouldDirty: true })
-    if (d.amount != null) setValue('amount', String(d.amount), { shouldDirty: true })
-    if (d.vendor) setValue('location', d.vendor, { shouldDirty: true })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  function validParkingDate(value) {
+    // Match check_plausible_date on the server, independent of the browser time zone.
+    const latest = addCalendarYears(new Date().toISOString().slice(0, 10), 50)
+    return parseCalendarDate(value) && value >= '1900-01-01' && value <= latest
+  }
 
-  const markSaved = useUnsavedChanges(isDirty || receiptFile)
+  function validateExpiry(value, data) {
+    if (!value) return !data.recurring || t('receiptReview.expiryRequired')
+    return (validParkingDate(value) && value >= data.date) || t('receiptReview.invalidExpiry')
+  }
+
+  const markSaved = useUnsavedChanges(isDirty || prefill || receiptFile)
 
   const onSubmit = async (data) => {
+    if (!review.beginSave()) return
     setIsSubmitting(true)
     setError('')
     
     try {
       const isFineEntry = data.parking_type === 'fine'
       const payload = {
-        ...data,
+        ...(receipt ? reviewedParkingFields(data) : { ...data, recurring: isFineEntry ? false : data.recurring }),
+        ...review.link,
         vehicle_id: parseInt(vehicleId),
         amount: parseFloat(data.amount),
         // Fine fields only apply to fines; a fine is never a recurring permit.
         fine_reason: isFineEntry ? (data.fine_reason || null) : null,
         fine_status: isFineEntry ? (data.fine_status || 'pending') : null,
-        recurring: isFineEntry ? false : data.recurring,
       }
       
-      if (receiptFile) {
-        const result = await saveExpenseWithReceipt({ resource: 'parking', editId,
-          payload, config: mutation.options(), file: receiptFile })
-        if (result.receiptPending) toast(t('pwa.sync.receipts.savedPending'), { duration: 8000 })
+      if (receiptFile || receipt) {
+        await saveExpenseWithReceipt({ resource: 'parking', editId,
+          payload, config: mutation.options(), file: receiptFile, attachmentId: receipt?.attachmentId })
       } else if (isEditMode) {
         await parkingApi.update(editId, payload, mutation.options())
       } else {
@@ -186,7 +158,9 @@ export default function AddVehicleParking() {
         return
       }
       const body = err.response?.data
-      setError((body?.message_key && t(body.message_key))
+      review.unlock()
+      setError((err.message === 'RECEIPT_ALREADY_QUEUED' && t('receiptReview.pending'))
+        || (body?.message_key && t(body.message_key))
         || body?.error
         || err.message
         || t('addParking.error')
@@ -206,22 +180,12 @@ export default function AddVehicleParking() {
     { value: 'fine', label: t('parkingTypes.fine') || 'Parking Fine' },
     { value: 'other', label: t('parkingTypes.other') || 'Other' },
   ]
-  
-  if (isLoading) {
-    return (
-      <div className="p-4">
-        <div className="skeleton h-12 rounded-xl mb-4" />
-        <div className="skeleton h-40 rounded-xl mb-4" />
-        <div className="skeleton h-40 rounded-xl" />
-      </div>
-    )
-  }
-  
+
   return (
     <div className="pb-4">
       {/* Header */}
       <div className="bg-(--color-bg-card) border-b border-(--color-border) px-4 py-3 flex items-center gap-3">
-        <button aria-label={t('common.close')} onClick={() => navigate(-1)} className="btn-icon">
+        <button aria-label={t('common.close')} onClick={review.close} disabled={!!receipt && isSubmitting} className="btn-icon">
           {Icons.close}
         </button>
         <div className="flex-1">
@@ -230,18 +194,18 @@ export default function AddVehicleParking() {
           </h1>
           <p className="text-xs text-(--color-text-secondary)">{vehicle?.name}</p>
         </div>
-        <button 
+        {!receipt && <button
           onClick={handleSubmit(onSubmit)}
           disabled={isSubmitting}
           className="btn btn-primary btn-sm"
         >
           {isSubmitting ? Icons.spinner : (t('common.save') || 'Save')}
-        </button>
+        </button>}
       </div>
       
-      <form onSubmit={handleSubmit(onSubmit)} className="p-4 space-y-4">
-        {error && (
-          <div className="bg-red-500/10 border border-red-500/20 text-red-500 px-4 py-3 rounded-xl text-sm">
+      <form onSubmit={handleSubmit(onSubmit)} onChange={review.onChange} className="p-4 space-y-4">
+        {error && !receipt && (
+          <div role="alert" className="bg-red-500/10 border border-red-500/20 text-red-500 px-4 py-3 rounded-xl text-sm">
             {error}
           </div>
         )}
@@ -259,6 +223,8 @@ export default function AddVehicleParking() {
           </div>
         </div>
         
+        {receipt && <InvoiceSource prefill={prefill} />}
+        <fieldset className="min-w-0 space-y-4" disabled={!!receipt && isSubmitting}>
         {/* Parking Details */}
         <div className="card space-y-4">
           <div>
@@ -267,7 +233,7 @@ export default function AddVehicleParking() {
             </label>
             <select 
               id="parking_type"
-              {...register('parking_type', { required: t('addParking.typeRequired') || 'Parking type is required' })}
+              {...register('parking_type', { onChange: resetPermit, required: t('addParking.typeRequired') || 'Parking type is required' })}
               className="input"
             >
               <option value="">{t('addParking.selectType') || 'Select parking type'}</option>
@@ -276,7 +242,7 @@ export default function AddVehicleParking() {
               ))}
             </select>
             {errors.parking_type && (
-              <p className="text-xs text-red-500 mt-1">{errors.parking_type.message}</p>
+              <p role="alert" className="text-xs text-red-500 mt-1">{errors.parking_type.message}</p>
             )}
           </div>
           
@@ -288,9 +254,13 @@ export default function AddVehicleParking() {
               <input
                 id="date"
                 type="date"
-                {...register('date', { required: t('addParking.dateRequired') || 'Date is required' })}
+                {...register('date', {
+                  required: t('addParking.dateRequired') || 'Date is required',
+                  validate: receipt ? value => validParkingDate(value) || t('validation.invalidDate') : undefined,
+                })}
                 className="input"
               />
+              {receipt && errors.date && <p role="alert" className="text-xs text-red-500 mt-1">{errors.date.message}</p>}
             </div>
             
             <div>
@@ -302,14 +272,15 @@ export default function AddVehicleParking() {
                 type="number" inputMode="decimal"
                 step="0.01"
                 {...register('amount', {
+                  ...review.rules.total_cost,
                   required: t('addParking.amountRequired') || 'Amount is required',
-                  min: { value: Number(readPrivateNavigationState(location.state)?.prefill?.amount) < 0 ? -99999999.99 : 0.01, message: t('addParking.invalidAmount') || 'Invalid amount' }
+                  min: { value: Number(prefill?.amount) < 0 ? -99999999.99 : 0.01, message: t('addParking.invalidAmount') || 'Invalid amount' }
                 })}
                 className="input"
                 placeholder="0.00"
               />
               {errors.amount && (
-                <p className="text-xs text-red-500 mt-1">{errors.amount.message}</p>
+                <p role="alert" className="text-xs text-red-500 mt-1">{errors.amount.message}</p>
               )}
             </div>
           </div>
@@ -320,6 +291,7 @@ export default function AddVehicleParking() {
             </label>
             <input
               id="location"
+              maxLength={receipt ? 255 : undefined}
               type="text"
               {...register('location')}
               className="input"
@@ -341,6 +313,7 @@ export default function AddVehicleParking() {
               </label>
               <input
                 id="fine_reason"
+                maxLength={receipt ? 255 : undefined}
                 type="text"
                 {...register('fine_reason')}
                 className="input"
@@ -402,10 +375,10 @@ export default function AddVehicleParking() {
         </div>
         )}
 
-        {/* Recurring Option - for permits/subscriptions (not applicable to fines) */}
-        {!isFine && (
+        {/* A reviewed permit can have an expiry without a repeating payment. */}
+        {showPermit && (
         <div className="card space-y-4">
-          <div className="flex items-center justify-between">
+          {!receipt && <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-xl bg-purple-500/10 flex items-center justify-center text-purple-500">
                 {Icons.recurring}
@@ -426,10 +399,9 @@ export default function AddVehicleParking() {
               />
               <div className="w-11 h-6 bg-gray-200 dark:bg-gray-700 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:rtl:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:inset-s-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-purple-500"></div>
             </label>
-          </div>
-          
-          {isRecurring && (
-            <div className="space-y-4 pt-2 border-t border-(--color-border)">
+          </div>}
+
+          {(receipt || isRecurring) && (
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="permit_number" className="block text-xs text-(--color-text-muted) mb-1">
@@ -437,6 +409,7 @@ export default function AddVehicleParking() {
                   </label>
                   <input
                     id="permit_number"
+                    maxLength={receipt ? 50 : undefined}
                     type="text"
                     {...register('permit_number')}
                     className="input"
@@ -446,47 +419,50 @@ export default function AddVehicleParking() {
                 
                 <div>
                   <label htmlFor="permit_expires" className="block text-xs text-(--color-text-muted) mb-1">
-                    {t('recurring.expiresOn') || 'Expires On'}
+                    {t('recurring.expiresOn') || 'Expires On'}{receipt && isRecurring && ' *'}
                   </label>
                   <input
                     id="permit_expires"
                     type="date"
-                    {...register('permit_expires')}
+                    {...register('permit_expires', receipt ? { validate: validateExpiry } : undefined)}
                     className="input"
                   />
+                  {errors.permit_expires && <p role="alert" className="text-xs text-red-500 mt-1">{errors.permit_expires.message}</p>}
                 </div>
               </div>
-              
+          )}
+
+          {receipt && (
+            <label htmlFor="recurring" className="flex min-h-11 items-center gap-3 text-sm cursor-pointer">
+              <input type="checkbox" id="recurring" className="w-5 h-5 shrink-0"
+                {...register('recurring', { onChange: event => {
+                  if (!event.target.checked) {
+                    resetField('recurrence_type')
+                    clearErrors('permit_expires')
+                  }
+                } })} />
+              {t('receiptReview.repeatParking')}
+            </label>
+          )}
+
+          {isRecurring && (
+            <div className="space-y-4 pt-2 border-t border-(--color-border)">
               <div>
                 <label htmlFor="recurrence_type" className="block text-xs text-(--color-text-muted) mb-1">
-                  {t('recurring.frequency') || 'Renewal Frequency'}
+                  {t('recurring.frequency') || 'Renewal Frequency'}{receipt && ' *'}
                 </label>
                 <select
                   id="recurrence_type"
-                  {...register('recurrence_type')}
+                  {...register('recurrence_type', receipt ? { required: t('receiptReview.frequencyRequired') } : undefined)}
                   className="input"
                 >
+                  {receipt && <option value="">{t('receiptReview.chooseFrequency')}</option>}
                   <option value="weekly">{t('recurring.weekly') || 'Weekly'}</option>
                   <option value="monthly">{t('recurring.monthly') || 'Monthly'}</option>
                   <option value="quarterly">{t('recurring.quarterly') || 'Quarterly (every 3 months)'}</option>
                   <option value="annual">{t('recurring.annual') || 'Annual (yearly)'}</option>
                 </select>
-              </div>
-              
-              <div>
-                <label htmlFor="reminder_days" className="block text-xs text-(--color-text-muted) mb-1">
-                  {t('recurring.reminderDays') || 'Remind me (days before expiry)'}
-                </label>
-                <select
-                  id="reminder_days"
-                  {...register('reminder_days')}
-                  className="input"
-                >
-                  <option value="3">{t('recurring.days3') || '3 days before'}</option>
-                  <option value="7">{t('recurring.days7') || '7 days before'}</option>
-                  <option value="14">{t('recurring.days14') || '14 days before'}</option>
-                  <option value="30">{t('recurring.days30') || '30 days before'}</option>
-                </select>
+                {errors.recurrence_type && <p role="alert" className="text-xs text-red-500 mt-1">{errors.recurrence_type.message}</p>}
               </div>
               
               <div className="bg-purple-500/5 border border-purple-500/20 rounded-xl p-3">
@@ -515,8 +491,12 @@ export default function AddVehicleParking() {
           </div>
         </div>
         
+        {receipt && <InvoiceConfirmation kind={receipt.kind} review={review} error={error}
+          busy={isSubmitting} spinner={Icons.spinner} />}
+        </fieldset>
+
         {/* Receipt Upload */}
-        <div className="card">
+        {!receipt && <div className="card">
           <ReceiptUpload
             durableDraft
             selectedFile={receiptFile}
@@ -525,7 +505,7 @@ export default function AddVehicleParking() {
             label={t('receipt.parkingReceipt') || 'Parking Receipt'}
             disabled={isSubmitting}
           />
-        </div>
+        </div>}
       </form>
     </div>
   )

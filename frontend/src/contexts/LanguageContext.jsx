@@ -1,5 +1,7 @@
-import { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react'
-import { translations, defaultLanguage, supportedLanguages } from '../i18n/translations'
+import { createContext, useContext, useState, useLayoutEffect, useRef, useCallback, useMemo } from 'react'
+import { defaultLanguage, supportedLanguages } from '../i18n/languages'
+import english from '../i18n/locale-en'
+import { loadLocale } from '../i18n/loadLocale'
 import { db } from '../services/db'
 import api from '../services/api'
 import { createCurrencyFormatter, currencySymbol } from '../utils/currencyFormat'
@@ -37,82 +39,111 @@ function useCurrencyValues(currencyCode, language, unknownCurrencyLabel) {
   )
 }
 
+async function storedLanguage() {
+  try {
+    const saved = await db.settings.get('language')
+    if (supportedLanguages.includes(saved?.value)) return saved.value
+  } catch (error) {
+    console.warn('Failed to read language from DB:', error)
+  }
+  const browser = navigator.language?.split('-')[0]
+  return supportedLanguages.includes(browser) ? browser : defaultLanguage
+}
+
+function readPreference(key) {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+async function saveChoice(lang) {
+  try {
+    await db.settings.put({ key: 'language', value: lang })
+  } catch (error) {
+    console.warn('Failed to save language to DB:', error)
+  }
+}
+
 export function LanguageProvider({ children }) {
-  const [language, setLanguageState] = useState(defaultLanguage)
+  // Never render a language code with another language's messages or currency.
+  const [{ language, messages }, setLocale] = useState({ language: defaultLanguage, messages: english })
   const [isLoaded, setIsLoaded] = useState(false)
-  // Load saved language preference
-  useEffect(() => {
-    const loadLanguage = async () => {
-      try {
-        // Check localStorage first
-        const savedLang = localStorage.getItem('language')
-        if (savedLang && supportedLanguages.includes(savedLang)) {
-          setLanguageState(savedLang)
-        } else {
-          // Try to get from IndexedDB
-          const dbLang = await db.settings.get('language')
-          if (dbLang && supportedLanguages.includes(dbLang.value)) {
-            setLanguageState(dbLang.value)
-          } else {
-            // Try to detect from browser
-            const browserLang = navigator.language?.split('-')[0]
-            if (supportedLanguages.includes(browserLang)) {
-              setLanguageState(browserLang)
-            }
-          }
-        }
-      } catch (error) {
-        console.warn('Failed to load language preference:', error)
-      } finally {
-        setIsLoaded(true)
-      }
-    }
-    
-    loadLanguage()
-  }, [])
-  
-  // Set language and persist
-  const setLanguage = useCallback(async (lang) => {
-    if (!supportedLanguages.includes(lang)) {
-      console.warn(`Language ${lang} not supported`)
+  const [pendingLanguage, setPendingLanguage] = useState(null)
+  const [failedLanguage, setFailedLanguage] = useState(null)
+  const latest = useRef(0)
+  const profileWrites = useRef(Promise.resolve())
+
+  useLayoutEffect(() => {
+    document.documentElement.lang = language
+  }, [language])
+
+  const applyLanguage = useCallback(async (lang, source) => {
+    if (!supportedLanguages.includes(lang)) return
+    const request = ++latest.current
+    const signedIn = readPreference('auth_session')
+    const boundary = readPreference('gearcargo_identity_boundary')
+    const sameSession = () => boundary === readPreference('gearcargo_identity_boundary')
+      && signedIn === readPreference('auth_session')
+    setFailedLanguage(null)
+    setPendingLanguage(lang === defaultLanguage ? null : lang)
+    const dictionary = lang === defaultLanguage ? english : await loadLocale(lang).catch(() => null)
+    if (request !== latest.current) return
+    setPendingLanguage(null)
+    setIsLoaded(true)
+    if (source !== 'startup' && !sameSession()) return
+    if (!dictionary) {
+      setFailedLanguage(lang)
       return
     }
-    
-    setLanguageState(lang)
-    localStorage.setItem('language', lang)
-    
+    setLocale({ language: lang, messages: dictionary })
+    if (source === 'startup') return
+
     try {
-      await db.settings.put({ key: 'language', value: lang })
+      localStorage.setItem('language', lang)
     } catch (error) {
-      console.warn('Failed to save language to DB:', error)
+      console.warn('Failed to save local language preference:', error)
     }
-    
-    // Sync to backend if authenticated (S05 — check non-secret flag, not token)
-    if (localStorage.getItem('auth_session')) {
+    // Applying the account's language must never write it back to the server.
+    if (source !== 'choice') return
+    const saved = saveChoice(lang)
+    if (!signedIn) return saved
+    // Serialize successful choices so a slow PUT cannot overwrite a newer one.
+    profileWrites.current = profileWrites.current.then(async () => {
+      await saved
+      if (!sameSession()) return
       try {
         await api.put('/auth/me', { language: lang })
       } catch (error) {
         console.warn('Failed to sync language to server:', error)
       }
-    }
-    
-    // Update HTML lang attribute
-    document.documentElement.lang = lang
+    })
+    return profileWrites.current
   }, [])
-  
-  // Load language from user data (called by AuthContext on login)
-  const loadLanguageFromUser = useCallback((userData) => {
-    if (userData?.language && supportedLanguages.includes(userData.language)) {
-      setLanguageState(userData.language)
-      localStorage.setItem('language', userData.language)
-      document.documentElement.lang = userData.language
+
+  // Start before UserPreferencesSync's effect. A profile or manual choice
+  // invalidates both a late IndexedDB result and any outstanding import.
+  useLayoutEffect(() => {
+    const saved = readPreference('language')
+    if (supportedLanguages.includes(saved)) {
+      applyLanguage(saved, 'startup')
+    } else {
+      const request = ++latest.current
+      storedLanguage().then(lang => {
+        if (request === latest.current) applyLanguage(lang, 'startup')
+      })
     }
-  }, [])
+    return () => { latest.current += 1 }
+  }, [applyLanguage])
+
+  const setLanguage = useCallback(lang => applyLanguage(lang, 'choice'), [applyLanguage])
+  const loadLanguageFromUser = useCallback(user => applyLanguage(user?.language, 'profile'), [applyLanguage])
 
   // Translation function
   const t = useCallback((key, params = {}) => {
-    const inCurrentLang = getNestedValue(translations[language], key)
-    const inDefaultLang = getNestedValue(translations[defaultLanguage], key)
+    const inCurrentLang = getNestedValue(messages, key)
+    const inDefaultLang = getNestedValue(english, key)
     const translation = inCurrentLang || inDefaultLang || key
 
     // I12: Warn in dev mode when a key is missing from ALL locales so missing
@@ -131,7 +162,7 @@ export function LanguageProvider({ children }) {
     }
     
     return translation
-  }, [language])
+  }, [messages])
   
   const languageCurrencyCode = LANGUAGE_CURRENCY_CODES[language] || LANGUAGE_CURRENCY_CODES[defaultLanguage]
   const currencyValues = useCurrencyValues(languageCurrencyCode, language, t('financial.unknownCurrency'))
@@ -142,6 +173,8 @@ export function LanguageProvider({ children }) {
     loadLanguageFromUser,
     t,
     isLoaded,
+    pendingLanguage,
+    failedLanguage,
     supportedLanguages,
     ...currencyValues,
     languageNames,

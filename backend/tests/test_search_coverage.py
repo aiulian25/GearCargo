@@ -1,10 +1,12 @@
-"""Tests for F8 / F49 — global search coverage across all searchable record fields."""
+"""Global search coverage across record fields, scopes and document contents."""
 
 from datetime import timedelta
 
+from sqlalchemy import event
+
 from app import db
 from app.models import (
-    User, Vehicle, Reminder, ServiceEntry, ParkingEntry, InsurancePolicy,
+    Attachment, User, Vehicle, Reminder, ServiceEntry, ParkingEntry, InsurancePolicy,
     FuelEntry, ConsumableEntry, TaxEntry, RepairEntry, Todo,
 )
 from app.utils.timeutils import utc_today
@@ -193,9 +195,82 @@ def test_cross_user_isolation(app, client, user, auth_headers):
         assert body['results']['todos'] == []
 
 
-def test_short_query_returns_new_groups(app, client, user, auth_headers):
-    body = client.get('/api/search?q=a', headers=auth_headers(user.id)).get_json()
-    assert 'reminders' in body['results']
-    assert 'insurance' in body['results']
-    assert 'todos' in body['results']
-    assert body['total'] == 0
+def test_search_scopes_preserve_records_and_only_full_reads_documents(client, user, auth_headers):
+    car = _mk_vehicle(user.id, 'Zqx car')
+    _seed(user.id, car.id, 'Zqx')
+    other = _mk_user('other@example.invalid', 'other')
+    theirs = _mk_vehicle(other.id, 'Zqx other')
+    _seed(other.id, theirs.id, 'Zqx')
+    entry = FuelEntry.query.filter_by(vehicle_id=car.id).one()
+    own = dict(user_id=user.id, vehicle_id=car.id)
+    receipt = Attachment(**own, entry_id=entry.id, category='receipt', filename='stored.png',
+                         original_filename='receipt.png', filepath='stored.png', ocr_text='Oil Zqx 12.50')
+    db.session.add_all([
+        receipt,
+        Attachment(**own, filename='a.pdf', original_filename='Zqx.pdf', filepath='a.pdf'),
+        Attachment(**own, filename='b.pdf', description='Zqx', filepath='b.pdf'),
+        Attachment(user_id=other.id, vehicle_id=theirs.id, filename='other.pdf',
+                   filepath='other.pdf', ocr_text='Zqx'),
+        Vehicle(user_id=user.id, name='Zqx archived', archived=True),
+    ])
+    db.session.commit()
+    headers = auth_headers(user.id)
+    expected_receipt = {
+        'id': receipt.id, 'filename': 'receipt.png', 'category': 'receipt',
+        'has_ocr': True, 'ocr_snippet': 'Oil Zqx 12.50', 'entry_id': entry.id,
+        'vehicle_id': car.id, 'vehicle_name': car.name,
+    }
+
+    # Capture the SQL itself so loading and then discarding OCR cannot pass.
+    statements = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement.lower())
+
+    def read(suffix):
+        db.session.remove()
+        statements.clear()
+        response = client.get('/api/search?q=zqx' + suffix, headers=headers)
+        assert response.status_code == 200
+        return response.json
+
+    event.listen(db.engine, 'before_cursor_execute', capture)
+    try:
+        legacy = read('')
+        assert any('ocr_text' in sql for sql in statements)
+        assert read('&scope=full') == legacy
+        quick = read('&scope=quick')
+        assert any('entries' in sql for sql in statements)
+        assert not any('attachments' in sql or 'ocr_text' in sql for sql in statements)
+    finally:
+        event.remove(db.engine, 'before_cursor_execute', capture)
+
+    groups = legacy['results']
+    assert {key: len(rows) for key, rows in groups.items()} == {
+        'vehicles': 1, 'entries': 6, 'reminders': 1, 'insurance': 1, 'todos': 1, 'attachments': 3,
+    }
+    assert groups['vehicles'][0]['name'] == 'Zqx car'
+    assert expected_receipt in groups['attachments']
+    assert {a['filename'] for a in groups['attachments']} == {'receipt.png', 'Zqx.pdf', 'b.pdf'}
+    assert legacy == {'query': 'zqx', 'results': groups, 'total': 13}
+    assert quick == {'query': 'zqx', 'scope': 'quick', 'results': {**groups, 'attachments': []}, 'total': 10}
+
+
+def test_short_query_returns_all_groups_in_each_scope(client, user, auth_headers):
+    headers = auth_headers(user.id)
+    empty = {'query': 'a', 'total': 0, 'results': {
+        'vehicles': [], 'entries': [], 'attachments': [], 'reminders': [], 'insurance': [], 'todos': [],
+    }}
+    url = '/api/search?q=%20a%20'
+    assert client.get(url, headers=headers).json == empty
+    assert client.get(url + '&scope=full', headers=headers).json == empty
+    assert client.get(url + '&scope=quick', headers=headers).json == {**empty, 'scope': 'quick'}
+
+
+def test_search_scope_and_query_validation(client, user, auth_headers):
+    headers = auth_headers(user.id)
+    assert client.get('/api/search?q=car&scope=unknown', headers=headers).status_code == 400
+    for scope in ('quick', 'full'):
+        url = f'/api/search?scope={scope}&q='
+        assert client.get(url + 'car').status_code == 401
+        assert client.get(url + 'x' * 101, headers=headers).status_code == 400

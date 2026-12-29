@@ -349,19 +349,19 @@ export default function Profile() {
         payload.totp_code = totpCode
       }
       
-      const response = await authApi.updateProfile(payload)
+      // updateUser saves once and caches the confirmed profile for this account.
+      const savedUser = await updateUser(payload)
       // ponytail: a field changed back to its old saved value during the request shows the new saved value; disable the inputs while saving if that matters.
       profileForm.reset(data, { keepDirtyValues: true })
-      updateUser(response.data.user)
       setSuccess(t('profile.profileUpdated') || 'Profile updated successfully')
       setShowVerification(false)
       setPendingProfileData(null)
       
       // Update original values
       setOriginalValues({
-        name: response.data.user.name || response.data.user.display_name || '',
-        username: response.data.user.username || '',
-        email: response.data.user.email || '',
+        name: savedUser.name || savedUser.display_name || '',
+        username: savedUser.username || '',
+        email: savedUser.email || '',
       })
     } catch (err) {
       const errorData = err.response?.data

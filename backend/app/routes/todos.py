@@ -4,12 +4,14 @@ GearCargo - Todo Routes
 
 from app.services.vehicle_archive import active_vehicle_condition
 from app.services.mutations import mutation_endpoint, commit_mutation
+from app.services.task_options import apply_task_options, successor_options
 
 from datetime import datetime
 from flask import Blueprint, request, jsonify
 
 from app import db
-from app.models import Vehicle
+from app.models import DueDismissal, InspectionResult, Vehicle
+from app.models.appointment import WORKSHOP_VERSION
 from app.models.todo import Todo
 from app.routes.auth import token_required
 
@@ -100,6 +102,7 @@ def create_todo(current_user):
         completed=False,
     )
     
+    apply_task_options(todo, data, current_user)
     db.session.add(todo)
     commit_mutation()
     
@@ -121,7 +124,11 @@ def get_todo(current_user, todo_id):
     if not todo:
         return jsonify({'error': 'Todo not found'}), 404
     
-    return jsonify(todo.to_dict())
+    data = todo.to_dict()
+    data['attachments'] = [document.to_dict() for document in todo.documents]
+    if todo.vehicle_id is not None:
+        data['workshop_version'] = WORKSHOP_VERSION
+    return jsonify(data)
 
 
 @todos_bp.route('/<int:todo_id>', methods=['PUT'])
@@ -144,6 +151,7 @@ def update_todo(current_user, todo_id):
     if 'description' in data:
         todo.description = data['description']
     if 'due_date' in data:
+        previous_date = todo.due_date
         if data['due_date']:
             try:
                 todo.due_date = datetime.fromisoformat(data['due_date'].replace('Z', '+00:00')).date()
@@ -151,6 +159,9 @@ def update_todo(current_user, todo_id):
                 pass
         else:
             todo.due_date = None
+        if previous_date != todo.due_date:
+            todo.notification_state = None
+    apply_task_options(todo, data, current_user)
     if 'priority' in data:
         todo.priority = data['priority']
     if 'recurring' in data:
@@ -191,6 +202,17 @@ def delete_todo(current_user, todo_id):
     if not todo:
         return jsonify({'error': 'Todo not found'}), 404
     
+    # Keep the original finding and link timestamp, even on SQLite where
+    # foreign key actions can be disabled. Never link a later reused ID.
+    InspectionResult.query.filter_by(user_id=current_user.id, todo_id=todo.id).update({
+        InspectionResult.todo_id: None, InspectionResult.revision: InspectionResult.revision + 1,
+        InspectionResult.updated_at: InspectionResult.updated_at,
+    }, synchronize_session='fetch')
+    DueDismissal.query.filter_by(user_id=current_user.id, kind='todo', ref_id=todo.id).delete(
+        synchronize_session=False)
+    from app.routes.attachments import documents_deletion_requested, remove_attachments
+    if documents_deletion_requested():
+        remove_attachments(todo.documents)
     db.session.delete(todo)
     commit_mutation()
     
@@ -248,6 +270,7 @@ def complete_todo(current_user, todo_id):
                 frequency=todo.frequency,
                 frequency_value=todo.frequency_value,
                 completed=False,
+                **successor_options(todo),
             )
             db.session.add(next_todo)
 

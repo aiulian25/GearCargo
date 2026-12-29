@@ -5,6 +5,8 @@ GearCargo - Routes Package
 from app.routes.auth import auth_bp
 from app.routes.vehicles import vehicles_bp
 from app.routes.fuel import fuel_bp
+from app.routes.charging import charging_bp
+from app.routes.electric_review import electric_review_bp
 from app.routes.services import services_bp
 from app.routes.repairs import repairs_bp
 from app.routes.taxes import taxes_bp
@@ -32,6 +34,8 @@ __all__ = [
     'auth_bp',
     'vehicles_bp',
     'fuel_bp',
+    'charging_bp',
+    'electric_review_bp',
     'services_bp',
     'repairs_bp',
     'taxes_bp',
@@ -59,6 +63,8 @@ def register_blueprints(app):
     blueprints = [
         (auth_bp, '/api/auth'),
         (vehicles_bp, '/api/vehicles'),
+        (charging_bp, '/api/vehicles'),
+        (electric_review_bp, '/api/vehicles'),
         (fuel_bp, '/api/fuel'),
         (services_bp, '/api/services'),
         (repairs_bp, '/api/repairs'),

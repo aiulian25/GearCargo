@@ -13,5 +13,6 @@ export default function ReminderDeliveryFields({ register, errors }) {
     <label className="flex items-center gap-2 text-sm"><input type="checkbox" {...register('notify_push')} />{t('reminderDelivery.push')}</label>
     <label className="flex items-center gap-2 text-sm"><input type="checkbox" {...register('notify_email')} />{t('reminderDelivery.email')}</label>
     <p className="text-xs text-(--color-text-muted)">{t('reminderDelivery.timing')}</p>
+    <label className="flex items-center gap-2 text-sm"><input type="checkbox" {...register('calendar_sync')} />{t('reminderDelivery.calendar')}</label>
   </fieldset>
 }

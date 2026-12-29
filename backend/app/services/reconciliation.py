@@ -8,7 +8,7 @@ from app.models import Entry, StatementBatch, StatementTransaction, StatementMat
 from app.services.import_identity import digest
 from app.utils.entryparse import InvalidFieldError, CURRENCY_CODES
 
-TYPES = ('fuel', 'service', 'repair', 'tax', 'parking', 'consumable')
+TYPES = ('fuel', 'charging', 'service', 'repair', 'tax', 'parking', 'consumable')
 ZERO = Decimal('0.00')
 
 

@@ -13,11 +13,13 @@ from app import db
 from app.models import Vehicle, ConsumableEntry
 from app.models.consumable import CONSUMABLE_TYPES
 from app.routes.auth import token_required
+from app.routes.reviewed_receipt import expense_source
 from app.utils.entryparse import (
     InvalidFieldError,
     invalid_field_response,
     parse_amount,
     parse_currency_code,
+    parse_iso_date,
     parse_optional_date,
     parse_optional_int,
 )
@@ -116,9 +118,12 @@ def create_consumable_entry(current_user):
     """Create a consumable entry."""
     data = request.get_json() or {}
 
-    vehicle = Vehicle.query.filter_by(id=data.get('vehicle_id'), user_id=current_user.id).first()
-    if not vehicle:
-        return jsonify({'error': 'Vehicle not found'}), 404
+    vehicle, receipt, error = expense_source(current_user.id, data)
+    if error:
+        return error
+
+    if receipt is not None and (not data.get('consumable_type') or not (data.get('description') or '').strip()):
+        return jsonify({'error': 'Select the consumable type and describe the purchased item.'}), 400
 
     consumable_type = (data.get('consumable_type') or 'other').strip()
     if consumable_type not in CONSUMABLE_TYPES:
@@ -128,7 +133,10 @@ def create_consumable_entry(current_user):
     # used to escape as a 500 (R4-10) or reach a Numeric/Integer column raw
     # (R4-11).
     try:
-        entry_date = parse_optional_date(data.get('date')) or datetime.now(timezone.utc).date()
+        if receipt is not None:
+            entry_date = parse_iso_date(data.get('date') or data.get('entry_date'))
+        else:
+            entry_date = parse_optional_date(data.get('date')) or datetime.now(timezone.utc).date()
         install_date = parse_optional_date(data.get('install_date')) or entry_date
         install_odometer = parse_optional_int(data.get('install_odometer'),
                                               'Odometer must be a number')
@@ -140,7 +148,10 @@ def create_consumable_entry(current_user):
                                                       'Expected lifespan must be a number')
         warranty_months = parse_optional_int(data.get('warranty_months'),
                                              'Warranty months must be a number')
+        # The reviewed amount is the selected items' total, independent of quantity.
         amount = parse_amount(data.get('amount') or 0)
+        if receipt is not None and amount <= 0:
+            return jsonify({'error': 'Check the reviewed purchase total.'}), 400
         currency = parse_currency_code(data.get('currency') or current_user.chosen_currency)
     except InvalidFieldError as invalid:
         payload, status = invalid_field_response(invalid)
@@ -170,6 +181,8 @@ def create_consumable_entry(current_user):
         warranty_months=warranty_months,
     )
 
+    if receipt is not None:
+        entry.attachments.append(receipt)
     db.session.add(entry)
     commit_mutation()
 

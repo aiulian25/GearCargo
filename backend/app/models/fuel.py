@@ -2,8 +2,20 @@
 GearCargo - Fuel Entry Model
 """
 
+from sqlalchemy import event, func, null
+from sqlalchemy.ext.hybrid import hybrid_property
+
 from app import db
 from app.models.entry import Entry
+
+
+def is_pending_electric(fuel_type):
+    return isinstance(fuel_type, str) and fuel_type.strip(' ').lower() == 'electric'
+
+
+def pending_electric_label(column):
+    # Unlabelled legacy fills remain liquid, including in negated predicates.
+    return func.lower(func.trim(func.coalesce(column, ''))) == 'electric'
 
 
 class FuelEntry(Entry):
@@ -32,6 +44,14 @@ class FuelEntry(Entry):
         'polymorphic_identity': 'fuel'
     }
     
+    @hybrid_property
+    def pending_electric(self):
+        return is_pending_electric(self.fuel_type)
+
+    @pending_electric.expression
+    def pending_electric(cls):
+        return pending_electric_label(cls.fuel_type)
+
     def calculate_efficiency(self, previous_odometer):
         """SUPERSEDED (F29) — naive previous-fill calculation, blind to partial
         fills. Kept for backwards compatibility only; the app now computes
@@ -39,6 +59,8 @@ class FuelEntry(Entry):
         """
         from app.utils.units import distance_to_km
         self.trip_distance = self.fuel_efficiency = None
+        if self.pending_electric:
+            return
         if previous_odometer is not None and self.odometer is not None and self.liters is not None:
             distance = self.odometer - previous_odometer
             if distance > 0:
@@ -63,4 +85,18 @@ class FuelEntry(Entry):
             'volume_unit': 'liters',
             'efficiency_unit': 'L/100km',
         })
+        if self.amount is None and self.total_price is None:
+            data.update(cost=None, amount=None)
+        if self.pending_electric:
+            cost = self.total_price if self.total_price is not None else self.amount
+            data.update(pending_electric=True, fuel_efficiency=None, trip_distance=None,
+                        amount=float(self.amount) if self.amount is not None else None,
+                        cost=float(cost) if cost is not None else None)
         return data
+
+
+@event.listens_for(FuelEntry, 'before_insert')
+def _preserve_unknown_electric_price(mapper, connection, entry):
+    if entry.pending_electric and entry.amount is None:
+        # Do not let Entry's zero default turn missing historic evidence into a free charge.
+        entry.amount = null()

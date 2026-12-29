@@ -73,7 +73,7 @@ A comprehensive vehicle management Progressive Web App (PWA) for tracking fuel c
 - Log fuel entries with automatic consumption calculation
 - Track fuel costs and efficiency (L/100km or MPG)
 - **Unit-aware fuel economy** — economy displayed in L/100km or MPG automatically based on per-vehicle distance/volume unit settings
-- **Fuel price auto-refresh** — price field pre-fills with the latest recorded price per unit on new entries
+- **Fuel price entry** — a new fill starts with an empty price that you type in; the price is filled in for you when you edit an entry or review a scanned receipt
 - Price comparison by station
 - Full tank vs partial fill tracking
 - Station location and address storage
@@ -109,19 +109,19 @@ A comprehensive vehicle management Progressive Web App (PWA) for tracking fuel c
 - Mileage-based reminders (service intervals)
 - Push notifications (browser & mobile)
 - Email notifications
-- Calendar integration (CalDAV - Google, Nextcloud, Baikal, Radicale)
-- Multi-language reminder translations
+- Calendar integration (CalDAV - Nextcloud, Baikal, Radicale and other CalDAV servers; Google Calendar through the subscription link)
+- Reminder screens in English, Spanish and Romanian; a reminder's own title and notes are shown and sent as you typed them
 
 ### Calendar & Navigation
-- Interactive calendar with all vehicle events
-- **Clickable calendar entries** — click any day entry to navigate directly to expense details
-- Color-coded entries by type (fuel, service, repair, insurance, tax, parking)
-- CalDAV sync support (Google, Nextcloud, Baikal, Radicale)
+- Interactive calendar with every dated vehicle record: fuel, charging, services, repairs, taxes, parking, consumables, insurance start and expiry, reminders, to-dos and workshop visits
+- **Clickable calendar entries** — click any day entry to open that record
+- Color-coded entries by type, each with its own filter
+- CalDAV sync support (Nextcloud, Baikal, Radicale, generic CalDAV)
 
 ### Analytics & Reports
 - Cost breakdown by category (fuel, service, repairs, insurance, tax)
 - Monthly/yearly expense reports
-- PDF report generation with charts
+- PDF report generation: summary and per-category tables with totals, in English
 - Interactive expense chart with drill-down
 - Fuel efficiency trends
 - Cost per kilometer/mile analysis
@@ -135,6 +135,7 @@ A comprehensive vehicle management Progressive Web App (PWA) for tracking fuel c
 - Attach receipts, invoices, documents to any entry
 - Image preview and gallery view
 - PDF document support
+- **[Download and share clean copies](docs/ATTACHMENT_EXPORTS.md)** — open a receipt or document and use the buttons below it. GearCargo removes embedded metadata and gives the copy a generic filename. On supported devices, **Share file** sends only the attachment, without a link to GearCargo.
 - Organized by vehicle and entry type
 - **OCR text extraction** — receipt photos and PDFs are scanned in the background with Tesseract (illumination normalisation, adaptive binarisation, confidence-filtered words); click the scan icon in the viewer to review the text, and find documents by it in search
 - **OCR badge on thumbnails** — attachment cards display a badge when text has been successfully extracted
@@ -201,7 +202,7 @@ for each area, including the [upgrade boundary](docs/SECURITY_AND_PRIVACY.md#upg
 - **Second copy on your own disk or NAS** — every finished backup, personal and system, is copied to a folder you mount, checked, and kept in step with local retention; administrators are notified when it has failed for a day ([setup](docs/BACKUP_MIRROR.md))
 - JSON and ZIP backup formats
 - Import from backup files
-- **LubeLogger import** — bring your data across from LubeLogger with full conversion
+- **LubeLogger import** — bring your vehicles, fuel, services, repairs, taxes, insurance and reminders across from LubeLogger. A repeating reminder is imported as a single reminder, and the import preview says how many
 - Distance unit conversion on import (km ↔ miles)
 - Attachment import linked to corresponding entries
 - **Import deduplication** — prevents duplicate entries on re-import
@@ -213,7 +214,7 @@ for each area, including the [upgrade boundary](docs/SECURITY_AND_PRIVACY.md#upg
 - **Gethomepage widget** — customapi widget with vehicle stats, service records, reminders
 - API key authentication for external services
 - Widget API endpoints for third-party dashboards
-- CalDAV calendar sync (Google, Nextcloud, Baikal, Radicale)
+- CalDAV calendar sync (Nextcloud, Baikal, Radicale, generic CalDAV). Google Calendar accepts only its own sign-in for CalDAV, so use the subscription link (ICS) with it
 
 ### Mobile-First PWA
 - Installable on any device (iOS, Android, Desktop), with iOS install guidance and opaque touch icons + splash screens
@@ -316,7 +317,7 @@ For almost everyone, **the single container is the answer** — see
 | **Standard install** (recommended) | `docker-compose.yml` — pulls the single image. Run `./setup.sh` and you're done. |
 | **Custom port / Synology NAS** | The *same* `docker-compose.yml`; just set `APP_PORT` in `.env` (e.g. `5050`). No separate file. |
 | **Build from source / develop** | `docker-compose.dev.yml` — builds the single image locally (`up -d --build`). |
-| **External DB/Redis (dual-mode)** | The standard compose; point `DATABASE_URL` / `REDIS_URL` at your host and the embedded servers stay dormant. |
+| **External DB/Redis (dual-mode)** | The standard compose plus a small override file that passes your `DATABASE_URL` / `REDIS_URL` to the container; the embedded servers then stay dormant. A line in `.env` alone is not enough: see [DEPLOY.md §15.2](DEPLOY.md#152-dual-mode-external-database--redis). |
 
 **Image:** `ghcr.io/aiulian25/gearcargo:latest` — the single all-in-one image.
 That's the whole app.
@@ -543,8 +544,10 @@ Visit https://vapidkeys.com/ (use only for testing)
 # Application
 APP_URL=https://gearcargo.yourdomain.com
 APP_PORT=5000
-ADMIN_DOMAIN=garaj.yourdomain.com
-USER_DOMAIN=car.yourdomain.com
+# One address for everyone. Separate addresses for administrators and users
+# need more than these two lines: see DEPLOY.md, "Domain-Based Access Control".
+ADMIN_DOMAIN=
+USER_DOMAIN=
 
 # Database (CHANGE THIS!)
 DB_PASSWORD=your-super-secure-database-password-here
@@ -560,6 +563,8 @@ ENCRYPTION_KEY=d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5
 
 # CORS (your domain)
 CORS_ORIGINS=https://gearcargo.yourdomain.com
+# Sign-in is accepted from APP_URL only while this is empty.
+CSRF_TRUSTED_ORIGINS=
 
 # Admin User (Optional - see Admin User Setup section)
 ADMIN_EMAIL=admin@yourdomain.com
@@ -594,7 +599,7 @@ WIDGET_CORS_ORIGINS=*
 # Automated Backups
 BACKUP_KEEP_LAST=7
 
-# Theme
+# Theme a new account starts with (dark or light); existing accounts keep theirs
 DEFAULT_THEME=dark
 ```
 
@@ -612,25 +617,30 @@ Configure your `.env` file:
 ```bash
 ADMIN_EMAIL=admin@yourdomain.com
 ADMIN_USERNAME=admin
-ADMIN_PASSWORD=YourSecurePassword123!
+ADMIN_PASSWORD=a-temporary-password-of-12-or-more-characters
 ```
+
+Both Compose files pass these three values to the container. They are optional and are read only at start.
 
 **What happens automatically on first startup:**
 1. Database tables are created automatically
-2. Admin user is created if no users exist
+2. Admin user is created if no users exist. With an account already present, the values are ignored
 3. Application starts ready to use
+
+After the first sign-in, remove `ADMIN_PASSWORD` from `.env`. The account stays; the value is not needed again.
 
 **Security Notes:**
 - **Change default password immediately after first login!**
 - Until it is changed, the account can only read its profile, change the password and sign out; the API answers
   every other request with 403 `PASSWORD_CHANGE_REQUIRED`. The same applies to accounts an administrator creates.
-- Password must be at least 8 characters
+- `ADMIN_PASSWORD` must be at least 12 characters; with a shorter one no account is created and the log says so
+- `ADMIN_USERNAME` defaults to `admin`
 - The admin user has full admin privileges (`is_admin=true`)
 - After login, update credentials in Settings → Account
 
 **Important:**
 - Generate strong, unique credentials before deployment
-- The admin user will have `calendar_enabled=true`, `push_enabled=true`, and `email_notifications_enabled=true` by default
+- The account starts with calendar sync allowed. That is an account setting only: push notifications still need each device to be subscribed in Settings, and e-mail needs a working mail server
 - Never use default or example passwords in production
 
 ---
@@ -690,7 +700,8 @@ The admin user can:
 | `CSRF_TRUSTED_ORIGINS` | Optional | Exact browser origins allowed to make cookie-authenticated changes; see [CSRF deployment and client contract](docs/COOKIE_CSRF.md) | `APP_URL` |
 | `ENCRYPTION_KEY` | Yes in production | Stable high-entropy seed for selected field encryption | - |
 | `ADMIN_EMAIL` | Optional | Auto-create admin email | - |
-| `ADMIN_PASSWORD` | Optional | Auto-create admin password | - |
+| `ADMIN_USERNAME` | Optional | Auto-create admin username | `admin` |
+| `ADMIN_PASSWORD` | Optional | Auto-create admin password, 12 characters or more; remove after first sign-in | - |
 | `MAIL_ENABLED` | Optional | Enable email features | `false` |
 | `VAPID_PUBLIC_KEY` | Optional | Push notification public key | - |
 | `VAPID_PRIVATE_KEY` | Optional | Push notification private key (prefer the file `secrets/vapid_private_key`) | - |
@@ -787,10 +798,11 @@ never silently merged into your records. See
 ### Automatic Backups
 
 Configure automatic backups in Settings > Backup:
-- Schedule daily/weekly backups
-- Set retention period
+- Schedule a personal backup weekly, monthly or quarterly, at an hour in UTC. A day past the end of a shorter month (29–31) runs on that month's last day
+- Set how many backups to keep and for how many days; the newest is always kept ([details](docs/USER_BACKUPS.md#retention-of-stored-backups))
 - Configure one or more external backup destinations (HTTPS)
 - With "Notify on failure" on, a scheduled backup that cannot reach its external destination after all retries sends you one push notification
+- With no enabled destination a scheduled backup is only saved locally: no transfer is attempted, retried or reported as failed. Removing or switching off the last destination also cancels a transfer still waiting to be retried
 - Each destination can be independently enabled/disabled per user
 - Reorder destinations to control primary destination precedence
 - Toggle credential visibility per destination (credentials stay masked by default)
@@ -934,6 +946,7 @@ Base URL: `/api/`
 |----------|--------|-------------|
 | `/api/reminders` | GET/POST | Reminders |
 | `/api/attachments` | GET/POST | File attachments |
+| `/api/attachments/<id>/clean-download` | GET | Owner-only image or flattened PDF copy for forwarding |
 | `/api/attachments/<id>/ocr` | GET | Get OCR-extracted text for an attachment |
 | `/api/attachments/<id>/ocr/retry` | POST | Re-trigger OCR scan for an attachment |
 | `/api/reports/generate` | POST | Generate PDF report |

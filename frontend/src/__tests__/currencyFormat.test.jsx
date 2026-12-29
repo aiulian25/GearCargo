@@ -1,20 +1,20 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { createCurrencyFormatter, currencySymbol, UNIT_PRICE_FRACTION_DIGITS } from '../utils/currencyFormat'
-import { AccountCurrencyScope, LanguageProvider, useCurrency } from '../contexts/LanguageContext'
+import { AccountCurrencyScope, LanguageProvider, useCurrency, useLanguage } from '../contexts/LanguageContext'
 import VehicleTimeline from '../pages/vehicles/VehicleTimeline'
 import VehicleConsumables from '../pages/vehicles/VehicleConsumables'
 import { translations } from '../i18n/translations'
 import { consumableApi, vehicleApi } from '../services/api'
 
 vi.mock('../services/db', () => ({ db: { settings: { get: vi.fn().mockResolvedValue(undefined), put: vi.fn() } } }))
-vi.mock('../services/api', () => ({ default: { get: vi.fn(), put: vi.fn() }, vehicleApi: { getById: vi.fn(), getTimeline: vi.fn() },
+vi.mock('../services/api', () => ({ default: { get: vi.fn(), put: vi.fn() }, vehicleApi: { getHeader: vi.fn(), getTimeline: vi.fn() },
   consumableApi: { getByVehicle: vi.fn() } }))
 
 const NO_BREAK_SPACE = ' '
 const UNKNOWN_LABEL = 'Unknown currency'
-afterEach(() => { cleanup(); localStorage.clear() })
+afterEach(() => { cleanup(); localStorage.clear(); document.documentElement.lang = 'en' })
 
 it.each([
   ['en', 'RON', `RON${NO_BREAK_SPACE}1,234.50`], ['en', 'EUR', '€1,234.50'],
@@ -86,6 +86,27 @@ it('falls back to the language currency only while nobody is signed in', async (
   expect(await screen.findByText('EUR € | 5,00 € | L €')).toBeTruthy()
 })
 
+it('switches labels and separators together while retaining the account currency', async () => {
+  localStorage.setItem('language', 'en')
+  const { result } = renderHook(useLanguage, {
+    wrapper: ({ children }) => (
+      <LanguageProvider><AccountCurrencyScope currencyCode="GBP">{children}</AccountCurrencyScope></LanguageProvider>
+    ),
+  })
+  for (const [lang, amount, unknown] of [
+    ['ro', '1.234,50 GBP', '5,00 Necunoscută — necesită verificare'],
+    ['es', '1234,50 GBP', '5,00 Desconocida — requiere revisión'],
+    ['en', '£1,234.50', '5.00 Unknown — review required'],
+  ]) {
+    await act(() => result.current.setLanguage(lang))
+    expect(result.current.currency.code).toBe('GBP')
+    expect(result.current.formatCurrency(1234.5).replaceAll(NO_BREAK_SPACE, ' ')).toBe(amount)
+    expect(result.current.formatCurrency(5, { currency: null })).toBe(unknown)
+    expect(result.current.t('reconciliation.title')).toBe(translations[lang].reconciliation.title)
+    expect(document.documentElement.lang).toBe(lang)
+  }
+})
+
 it('gives the short sign of a currency, or its code when it has none', () => {
   expect(currencySymbol('GBP', 'en')).toBe('£')
   expect(currencySymbol('CHF', 'en')).toBe('CHF')
@@ -93,7 +114,7 @@ it('gives the short sign of a currency, or its code when it has none', () => {
 })
 
 it('shows each timeline row in its stored currency, not the active one', async () => {
-  vehicleApi.getById.mockResolvedValue({ data: { id: 1, name: 'Timeline car' } })
+  vehicleApi.getHeader.mockResolvedValue({ data: { id: 1, name: 'Timeline car' } })
   vehicleApi.getTimeline.mockResolvedValue({ data: {
     entries: [{ id: 1, type: 'fuel', title: 'Fill', cost: 50, currency: 'EUR', date: '2026-01-02' }],
     insurance: [{ id: 2, type: 'insurance', title: 'Policy', cost: 100, currency: 'USD', date: '2026-01-01' }],
@@ -109,7 +130,7 @@ it('shows each timeline row in its stored currency, not the active one', async (
 })
 
 it('shows a consumable in its stored currency, not the active one', async () => {
-  vehicleApi.getById.mockResolvedValue({ data: { id: 1, name: 'Consumables car', distance_unit: 'km' } })
+  vehicleApi.getHeader.mockResolvedValue({ data: { id: 1, name: 'Consumables car', distance_unit: 'km' } })
   consumableApi.getByVehicle.mockResolvedValue({ data: { entries: [
     { id: 3, consumable_type: 'wipers', amount: 30, currency: 'EUR', date: '2026-01-03', quantity: 1 },
   ] } })
@@ -122,4 +143,32 @@ it('shows a consumable in its stored currency, not the active one', async () => 
 
 it.each(['en', 'ro', 'es'])('explains the refused currency precision in %s', language => {
   expect(translations[language].validation.unsupportedCurrencyPrecision).toMatch(/\S/)
+})
+
+it.each(['en', 'ro', 'es'])('recovers charging history from a failed read in %s', async language => {
+  localStorage.setItem('language', language)
+  const labels = translations[language]
+  vehicleApi.getHeader.mockResolvedValue({ data: { id: 1, distance_unit: 'miles' } })
+  const error = new Error('offline')
+  const logger = vi.spyOn(console, 'error').mockImplementation(() => {})
+  vehicleApi.getTimeline.mockRejectedValueOnce(error).mockResolvedValue({ data: {
+    entries: [{ id: 1, type: 'charging', cost_basis: 'unknown', cost: null, date: '2026-01-02',
+      energy_basis: 'estimated', energy_kwh: '1.125', odometer: 123, location_type: 'home' }], total: 1,
+  } })
+  try {
+    render(<LanguageProvider><MemoryRouter initialEntries={['/vehicles/1/timeline?type=charging']}><Routes>
+      <Route path="/vehicles/:id/timeline" element={<VehicleTimeline />} />
+    </Routes></MemoryRouter></LanguageProvider>)
+    expect((await screen.findByRole('alert')).textContent).toContain(labels.expensePages.loadFailed)
+    expect(screen.queryByText(labels.timeline.noEntries)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: labels.expensePages.retry }))
+    expect(await screen.findByText(labels.financial.costUnknown)).toBeTruthy()
+    expect(screen.getByText(labels.timeline.charging)).toBeTruthy()
+    expect(screen.getByText(/123 miles/).textContent).toContain(language === 'en' ? '1.125 kWh' : '1,125 kWh')
+    expect(vehicleApi.getTimeline).toHaveBeenLastCalledWith('1', 1, 'charging')
+    expect(screen.getByRole('link', { name: labels.common.edit }).getAttribute('href')).toBe('/vehicles/1/charging/1/edit')
+    expect(screen.getByRole('link', { name: labels.chargingForm.add }).getAttribute('href')).toBe('/vehicles/1/fuel/add?energy=charging')
+  } finally {
+    logger.mockRestore()
+  }
 })

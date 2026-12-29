@@ -29,6 +29,7 @@ without depending on them.
 """
 
 from app.services.vehicle_archive import active_vehicle_condition
+from app.services.maintenance_reminders import unclaimed_followup
 from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import func
@@ -39,6 +40,7 @@ from app.models import (
     Attachment, ParkingEntry, ConsumableEntry, DueDismissal,
 )
 from app.models.todo import Todo
+from app.models.parking import PERMIT_PARKING_TYPES
 from app.utils.timeutils import utc_today
 
 # Items due within this many days count as "warning" (amber); further out is
@@ -65,6 +67,46 @@ def _severity(days_left):
 
 def _days_left(due, today):
     return (due - today).days if due else None
+
+
+def _tax_due_by(cutoff):
+    # A recurring template's next occurrence is unpaid even if the original
+    # bill was paid. Only fall back to due_date for unsettled one-off bills.
+    return db.or_(
+        TaxEntry.next_due_date <= cutoff,
+        db.and_(
+            TaxEntry.next_due_date.is_(None),
+            TaxEntry.due_date <= cutoff,
+            db.or_(TaxEntry.status.is_(None), TaxEntry.status.notin_(('paid', 'cancelled'))),
+        ),
+    )
+
+
+def _policy_due_by(cutoff):
+    return db.and_(InsurancePolicy.status == 'active', InsurancePolicy.end_date <= cutoff)
+
+
+def upcoming_expiries(user_id, vehicle_ids, today, days):
+    """Nearest tax and insurance dates per car in (today, cutoff], without the feed cap."""
+    cutoff = today + timedelta(days=days)
+
+    def nearest(model, kind, due, eligible):
+        # Exclude the dismissed occurrence BEFORE taking the minimum so a
+        # second bill or policy can still surface for the same vehicle.
+        dismissed = db.select(DueDismissal.id).where(
+            DueDismissal.user_id == user_id, DueDismissal.kind == kind,
+            DueDismissal.ref_id == model.id, DueDismissal.due_date == due,
+        ).exists()
+        query = db.select(model.vehicle_id, func.min(due)).select_from(model).where(
+            model.user_id == user_id, model.vehicle_id.in_(vehicle_ids),
+            eligible, due > today, ~dismissed,
+        ).group_by(model.vehicle_id)
+        return {vid: day.isoformat() for vid, day in db.session.execute(query)}
+
+    tax_date = func.coalesce(TaxEntry.next_due_date, TaxEntry.due_date)
+    taxes = nearest(TaxEntry, 'tax', tax_date, _tax_due_by(cutoff))
+    policies = nearest(InsurancePolicy, 'insurance', InsurancePolicy.end_date, _policy_due_by(cutoff))
+    return taxes, policies
 
 
 def build_due_items(user_id, days=None, today=None):
@@ -170,6 +212,7 @@ def build_due_items(user_id, days=None, today=None):
     # --- 2. Service next-due --------------------------------------------------
     services = ServiceEntry.query.filter(
         ServiceEntry.vehicle_id.in_(active_ids),
+        unclaimed_followup(),
         ServiceEntry.next_due_date.isnot(None),
         ServiceEntry.next_due_date <= cutoff,
     ).all()
@@ -193,21 +236,9 @@ def build_due_items(user_id, days=None, today=None):
             f'/vehicles/{s.vehicle_id}/timeline?type=service&focus={s.id}')
 
     # --- 3. Tax due (next_due_date, else due_date) ----------------------------
-    # The due_date branch (one-time taxes) excludes settled rows: a paid or
-    # cancelled tax is done — its past due date is not actionable. The
-    # next_due_date branch (recurring templates) is about the NEXT, unpaid
-    # occurrence, so the row's own paid status is irrelevant there.
     taxes = TaxEntry.query.filter(
         TaxEntry.vehicle_id.in_(active_ids),
-        db.or_(
-            TaxEntry.next_due_date <= cutoff,
-            db.and_(
-                TaxEntry.next_due_date.is_(None),
-                TaxEntry.due_date <= cutoff,
-                db.or_(TaxEntry.status.is_(None),
-                       TaxEntry.status.notin_(('paid', 'cancelled'))),
-            ),
-        ),
+        _tax_due_by(cutoff),
     ).all()
     for tx in taxes:
         eff = tx.next_due_date or tx.due_date
@@ -221,9 +252,7 @@ def build_due_items(user_id, days=None, today=None):
     policies = InsurancePolicy.query.filter(
         active_vehicle_condition(InsurancePolicy),
         InsurancePolicy.user_id == user_id,
-        InsurancePolicy.status == 'active',
-        InsurancePolicy.end_date.isnot(None),
-        InsurancePolicy.end_date <= cutoff,
+        _policy_due_by(cutoff),
     ).all()
     for p in policies:
         add('insurance', p.id, p.provider or 'Insurance', p.vehicle_id, p.end_date,
@@ -244,12 +273,13 @@ def build_due_items(user_id, days=None, today=None):
     # --- 6. Parking permit expiry ---------------------------------------------
     permits = ParkingEntry.query.filter(
         ParkingEntry.vehicle_id.in_(active_ids),
-        ParkingEntry.parking_type == 'permit',
+        ParkingEntry.parking_type.in_(PERMIT_PARKING_TYPES),
         ParkingEntry.permit_expires.isnot(None),
         ParkingEntry.permit_expires <= cutoff,
     ).all()
-    # A permit occurrence is SUPERSEDED once a renewal with a later expiry
-    # exists for the same series (same vehicle + title/location) — an already
+    # A permit occurrence is SUPERSEDED once a renewal with a later expiry,
+    # under any permit type, exists for the same series (same vehicle +
+    # title/location) — an already
     # renewed permit's past expiry is not actionable.
     latest_permit = {
         (vid, ttl, loc): mx
@@ -260,7 +290,7 @@ def build_due_items(user_id, days=None, today=None):
             func.max(ParkingEntry.permit_expires),
         ).filter(
             ParkingEntry.vehicle_id.in_(active_ids),
-            ParkingEntry.parking_type == 'permit',
+            ParkingEntry.parking_type.in_(PERMIT_PARKING_TYPES),
             ParkingEntry.permit_expires.isnot(None),
         ).group_by(
             ParkingEntry.vehicle_id,

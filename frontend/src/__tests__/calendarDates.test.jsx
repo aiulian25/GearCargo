@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import VehicleAlerts from '../pages/vehicles/VehicleAlerts'
 import Calendar from '../pages/calendar/Calendar'
 import { DateFormatProvider } from '../contexts/DateFormatContext'
@@ -69,4 +69,80 @@ it('keeps loaded alert dates as calendar days and applies changed preferences wi
   expect(screen.getByText('2026-03-30')).toBeTruthy()
   expect(screen.getByText('2026-03-29')).toBeTruthy()
   expect(vehicleApi.getById).toHaveBeenCalledTimes(1)
+})
+
+// FIX-021: a calendar entry opens that record, not a list that may be on another year or page.
+function Where() {
+  const location = useLocation()
+  return <output data-testid="where">{location.pathname + location.search}</output>
+}
+
+it.each([
+  ['fuel-31', 'fuel', '/vehicles/7/timeline?type=fuel&focus=31'],
+  ['insurance-start-4', 'insurance', '/vehicles/7/timeline?type=insurance&focus=4'],
+  ['insurance-end-4', 'insurance', '/vehicles/7/timeline?type=insurance&focus=4'],
+  ['todo-9', 'todo', '/vehicles/7/timeline?type=todo&focus=9'],
+  ['reminder-12', 'reminder', '/reminders/12'],
+])('opens the record behind calendar entry %s', async (id, type, destination) => {
+  vi.setSystemTime(new Date(2026, 6, 1, 0, 5))
+  calendarApi.getEntries.mockResolvedValue({ data: { entries: [
+    { id, date: '2026-07-01', type, title: 'Chosen entry', vehicle_id: 7, vehicle_name: 'Test vehicle', amount: 5 }] } })
+  render(<DateFormatProvider language="en"><MemoryRouter initialEntries={['/calendar']}><Routes>
+    <Route path="/calendar" element={<Calendar />} />
+    <Route path="*" element={<Where />} />
+  </Routes></MemoryRouter></DateFormatProvider>)
+  const cells = await screen.findAllByRole('button', { name: '1', exact: true })
+  fireEvent.click(cells.find(button => button.classList.contains('bg-transparent')))
+  fireEvent.click(screen.getByText('Chosen entry'))
+  expect((await screen.findByTestId('where')).textContent).toBe(destination)
+})
+
+// FIX-019: charging sessions and consumable purchases are calendar entries of their own kind.
+it('shows charging and consumable entries with their own label, filter and destination', async () => {
+  vi.setSystemTime(new Date(2026, 6, 1, 0, 5))
+  const base = { date: '2026-07-01', vehicle_id: 7, vehicle_name: 'Test vehicle' }
+  calendarApi.getEntries.mockResolvedValue({ data: { entries: [
+    { ...base, id: 'charging-5', type: 'charging', title: 'Ionity A1', cost: 6.2 },
+    { ...base, id: 'charging-6', type: 'charging', title: 'Home charge', cost: null },
+    { ...base, id: 'consumable-8', type: 'consumable', title: 'Winter tyres', cost: 320 },
+    { ...base, id: 'fuel-31', type: 'fuel', title: 'Fuel stop', cost: 50 },
+  ] } })
+  const en = translations.en.calendar
+  render(<DateFormatProvider language="en"><MemoryRouter initialEntries={['/calendar']}><Routes>
+    <Route path="/calendar" element={<Calendar />} />
+    <Route path="*" element={<Where />} />
+  </Routes></MemoryRouter></DateFormatProvider>)
+  const cells = await screen.findAllByRole('button', { name: '1', exact: true })
+  const cell = cells.find(button => button.classList.contains('bg-transparent'))
+  // One dot per kind on the day, each in its own colour.
+  expect(cell.querySelector('.bg-lime-500')).toBeTruthy()
+  expect(cell.querySelector('.bg-cyan-500')).toBeTruthy()
+  fireEvent.click(cell)
+
+  const card = title => screen.getByText(title).closest('.rounded-xl')
+  expect(card('Ionity A1').textContent).toContain(`${en.types.charging} • Test vehicle`)
+  expect(card('Ionity A1').textContent).toContain('6.20')
+  // A charge whose cost is not known shows no amount.
+  expect(card('Home charge').textContent).not.toMatch(/\d\.\d\d/)
+  expect(card('Winter tyres').textContent).toContain(`${en.types.consumable} • Test vehicle`)
+  expect(card('Ionity A1').className).toContain('lime')
+  expect(card('Winter tyres').className).toContain('cyan')
+
+  fireEvent.click(screen.getAllByRole('button', { name: en.filter.charging }).at(-1))
+  expect(screen.queryByText('Winter tyres')).toBeNull()
+  expect(screen.queryByText('Fuel stop')).toBeNull()
+  expect(screen.getByText('Home charge')).toBeTruthy()
+  fireEvent.click(screen.getAllByRole('button', { name: en.filter.consumable }).at(-1))
+  expect(screen.queryByText('Ionity A1')).toBeNull()
+  fireEvent.click(screen.getByText('Winter tyres'))
+  expect((await screen.findByTestId('where')).textContent).toBe('/vehicles/7/timeline?type=consumable&focus=8')
+})
+
+it('names both kinds in every language', () => {
+  for (const language of ['en', 'ro', 'es']) {
+    for (const group of ['filter', 'types']) {
+      expect(translations[language].calendar[group].charging).toBeTruthy()
+      expect(translations[language].calendar[group].consumable).toBeTruthy()
+    }
+  }
 })

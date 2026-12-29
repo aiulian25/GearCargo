@@ -7,6 +7,8 @@ import { useForm } from 'react-hook-form'
 import { vehicleApi } from '../../services/api'
 import { useAuth } from '../../contexts/AuthContext'
 import { useLanguage, useCurrency } from '../../contexts/LanguageContext'
+import MaintenanceIntervals from '../../components/vehicles/MaintenanceIntervals'
+import { hasDistances, intervalFields, intervalOverrides } from '../../utils/maintenanceIntervals'
 
 export default function AddVehicle() {
   const { user } = useAuth()
@@ -20,13 +22,16 @@ export default function AddVehicle() {
   const [photoPreview, setPhotoPreview] = useState(null)
   const [photoFile, setPhotoFile] = useState(null)
   const [showDimensions, setShowDimensions] = useState(false)
+  const [showIntervals, setShowIntervals] = useState(false)
+  const [templateApplied, setTemplateApplied] = useState(false)
   const [distanceUnit, setDistanceUnit] = useState('km')
   const fileInputRef = useRef(null)
   const cameraInputRef = useRef(null)
   const moreDetailsRef = useRef(null)
 
-  const { register, handleSubmit, formState: { errors, isDirty } } = useForm({
+  const { register, handleSubmit, setValue, watch, formState: { errors, isDirty, dirtyFields } } = useForm({
     defaultValues: {
+      intervals: intervalFields(),
       purchase_price: '', purchase_date: '', purchase_currency: user?.currency || 'GBP',
       name: '',
       make: '',
@@ -45,6 +50,11 @@ export default function AddVehicle() {
     }
   })
   
+  const intervals = watch('intervals')
+  const unitLocked = hasDistances(intervals) || Boolean(createdVehicle.current &&
+    (createdVehicle.current.current_mileage || Object.values(createdVehicle.current.maintenance_intervals ?? {})
+      .some(value => typeof value === 'number')))
+
   const handlePhotoSelect = (e) => {
     const file = e.target.files[0]
     if (file) {
@@ -59,7 +69,7 @@ export default function AddVehicle() {
   
   const markSaved = useUnsavedChanges(isDirty || photoFile || distanceUnit !== 'km')
 
-  const onSubmit = async (data) => {
+  const onSubmit = async ({ intervals, ...data }) => {
     if (isSubmitting) return   // guard against rapid double-click before React re-render
     setIsSubmitting(true)
     setError('')
@@ -79,6 +89,12 @@ export default function AddVehicle() {
         vehicle_weight_kg: data.vehicle_weight_kg ? parseInt(data.vehicle_weight_kg) : null,
         distance_unit: distanceUnit,
       }
+      // A retry after a failed photo is an update of the created vehicle.
+      // Explicitly clear any intervals saved by the first request on reset.
+      const overrides = intervalOverrides(intervals)
+      if (overrides || createdVehicle.current?.maintenance_intervals) {
+        payload.maintenance_intervals = overrides
+      }
       const response = createdVehicle.current
         ? await vehicleApi.update(createdVehicle.current.id, payload, mutation.options())
         : await vehicleApi.create(payload, mutation.options())
@@ -92,7 +108,7 @@ export default function AddVehicle() {
       }
       
       if (!markSaved()) return
-      navigate(`/vehicles/${savedVehicle.id}`)
+      navigate(`/vehicles/${savedVehicle.id}${overrides ? '/health' : ''}`)
     } catch (err) {
       if (isOfflineWriteError(err)) {
         announceOfflineSaved(t)
@@ -107,7 +123,8 @@ export default function AddVehicle() {
       // Prefer the server's message_key so the reason is shown in the user's
       // language (e.g. a duplicate VIN); fall back to its English text.
       const data = err.response?.data
-      setError((data?.message_key && t(data.message_key)) || data?.error || t('vehicles.addFailed'))
+      setError(data?.code === 'REVISION_CONFLICT' ? t('maintenance.conflict')
+        : (data?.message_key && t(data.message_key)) || data?.error || t('vehicles.addFailed'))
       focusRefusedHiddenField(data?.field)
     } finally {
       setIsSubmitting(false)
@@ -117,7 +134,9 @@ export default function AddVehicle() {
   // react-hook-form focuses the first invalid field right after this callback,
   // so a collapsed section holding that field must open here.
   const openMoreDetailsOnHiddenError = (fieldErrors) => {
-    const hasHiddenError = Object.values(fieldErrors).some(fieldError => moreDetailsRef.current.contains(fieldError.ref))
+    if (fieldErrors.intervals) setShowIntervals(true)
+    const hasHiddenError = fieldErrors.intervals ||
+      Object.values(fieldErrors).some(fieldError => moreDetailsRef.current.contains(fieldError.ref))
     if (!hasHiddenError) return
     moreDetailsRef.current.open = true
   }
@@ -149,6 +168,7 @@ export default function AddVehicle() {
         <button 
           onClick={submitVehicle}
           disabled={isSubmitting}
+          aria-label={t(isSubmitting ? 'common.saving' : 'common.save')}
           className="btn btn-primary btn-sm"
         >
           {isSubmitting ? (
@@ -161,7 +181,7 @@ export default function AddVehicle() {
       
       <form onSubmit={submitVehicle} className="p-4 space-y-4">
         {error && (
-          <div className="bg-red-500/10 border border-red-500/20 text-red-500 px-4 py-3 rounded-xl text-sm">
+          <div role="alert" className="bg-red-500/10 border border-red-500/20 text-red-500 px-4 py-3 rounded-xl text-sm">
             {error}
           </div>
         )}
@@ -261,6 +281,7 @@ export default function AddVehicle() {
                   key={unit}
                   type="button"
                   onClick={() => setDistanceUnit(unit)}
+                  disabled={unitLocked}
                   className={`flex-1 py-2 text-sm font-medium transition-colors ${
                     distanceUnit === unit
                       ? 'bg-(--color-accent) text-white'
@@ -271,6 +292,7 @@ export default function AddVehicle() {
                 </button>
               ))}
             </div>
+            {unitLocked && <p className="text-xs text-(--color-text-muted) mt-2">{t('vehicles.distanceUnitLocked')}</p>}
           </div>
 
           <div>
@@ -430,6 +452,10 @@ export default function AddVehicle() {
               <div><label htmlFor="purchase_date" className="block text-xs mb-1">{t('vehicles.purchaseDate')}</label>
                 <input id="purchase_date" type="date" {...register('purchase_date')} className="input" /></div>
             </div>
+            <MaintenanceIntervals creating distanceUnit={distanceUnit} intervals={intervals}
+              showIntervals={showIntervals} setShowIntervals={setShowIntervals}
+              register={register} setValue={setValue} errors={errors} dirty={dirtyFields.intervals}
+              templateApplied={templateApplied} setTemplateApplied={setTemplateApplied} />
             {/* Dimensions (Collapsible) */}
             <div className="card">
               <button

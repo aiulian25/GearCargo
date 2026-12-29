@@ -23,6 +23,8 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { vehicleApi, attachmentApi } from '../../services/api'
 import { useTranslation } from '../../contexts/LanguageContext'
 import { useDateFormat } from '../../hooks/useDateFormat'
+import { useReceiptRefresh } from '../../hooks/useReceiptConfirmation'
+import { documentAction, documentActionLabel } from '../../utils/receiptReview'
 import AttachmentViewer from '../../components/ui/AttachmentViewer'
 
 // ── Icons ─────────────────────────────────────────────────────────────────────
@@ -148,8 +150,12 @@ function OcrBadge({ attachment, onClick, t }) {
 
 // ── Main page ─────────────────────────────────────────────────────────────────
 export default function VehicleDocuments() {
+  const { id } = useParams()
+  return <VehicleDocumentsPage key={id} vehicleId={id} />
+}
+
+function VehicleDocumentsPage({ vehicleId }) {
   const { formatDate } = useDateFormat()
-  const { id: vehicleId } = useParams()
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const { t } = useTranslation()
@@ -172,7 +178,10 @@ export default function VehicleDocuments() {
   const [viewerShowOcr, setViewerShowOcr] = useState(false)
 
   const timerRef = useRef(null)
-  const ocrPollRef = useRef(null)
+  const latestRequest = useRef(0)
+  const linksRefresh = useReceiptRefresh(vehicleId, event => event.stage === 'linked')
+  const [uploadedScanId, setUploadedScanId] = useState(null)
+  const [uploadRefresh, setUploadRefresh] = useState(0)
   const fileInputRef = useRef(null)
   const PER_PAGE = 20
 
@@ -222,20 +231,24 @@ export default function VehicleDocuments() {
 
   // Load vehicle metadata once
   useEffect(() => {
-    vehicleApi.getById(vehicleId)
-      .then(r => setVehicle(r.data))
-      .catch(() => navigate('/vehicles'))
+    let active = true
+    vehicleApi.getHeader(vehicleId)
+      .then(r => { if (active) setVehicle(r.data) })
+      .catch(() => { if (active) navigate('/vehicles') })
+    return () => { active = false }
   }, [vehicleId, navigate])
 
   // Deep-link: ?open=<attachmentId> — auto-open the viewer for a specific file.
-  // Triggered when navigating here from GlobalSearch results.
+  // Search can select another file while this vehicle's page is already open.
   // We fetch the single attachment, open the viewer, then strip the param from
   // the URL so the browser back-button works naturally.
+  const openId = parseInt(searchParams.get('open'), 10)
   useEffect(() => {
-    const openId = parseInt(searchParams.get('open'), 10)
     if (!openId) return
+    let active = true
 
     attachmentApi.get(openId).then(res => {
+      if (!active) return
       const att = res.data
       // Safety: only open if the attachment actually belongs to this vehicle
       if (att && att.vehicle_id === parseInt(vehicleId, 10)) {
@@ -247,6 +260,7 @@ export default function VehicleDocuments() {
     }).catch(() => {
       // Attachment not found or not owned by user — silently ignore
     }).finally(() => {
+      if (!active) return
       // Clean the URL regardless of outcome
       setSearchParams(prev => {
         const next = new URLSearchParams(prev)
@@ -254,7 +268,8 @@ export default function VehicleDocuments() {
         return next
       }, { replace: true })
     })
-  }, []) // run once on mount only — intentional empty dep array
+    return () => { active = false }
+  }, [openId, vehicleId, setSearchParams])
 
   // Debounce query input → debouncedQ
   const handleQueryChange = (e) => {
@@ -269,6 +284,7 @@ export default function VehicleDocuments() {
   }
 
   const clearQuery = () => {
+    clearTimeout(timerRef.current)
     setQuery('')
     setDebouncedQ('')
     setPage(1)
@@ -277,6 +293,7 @@ export default function VehicleDocuments() {
 
   // Fetch attachments whenever debouncedQ or page changes
   const fetchAttachments = useCallback(async (pageNum, q) => {
+    const request = ++latestRequest.current
     try {
       const res = await attachmentApi.getAll({
         vehicleId,
@@ -284,7 +301,9 @@ export default function VehicleDocuments() {
         page: pageNum,
         perPage: PER_PAGE,
       })
+      if (request !== latestRequest.current) return
       const data = res.data
+      setPage(pageNum)
       if (pageNum === 1) {
         setAttachments(data.attachments)
       } else {
@@ -293,21 +312,24 @@ export default function VehicleDocuments() {
       setTotal(data.total)
       setHasMore(pageNum < data.pages)
     } catch {
-      setError(t('vehicleDocuments.loadError') || 'Failed to load documents')
+      if (request === latestRequest.current) setError(t('vehicleDocuments.loadError') || 'Failed to load documents')
     }
   }, [vehicleId, t])
 
-  // Initial + query-driven load
+  // New links can shift page boundaries. Refresh page one of the same query
+  // and ignore any older page that arrives after the refresh.
   useEffect(() => {
+    let active = true
+    setLoadingMore(false)
     setLoading(true)
     setError('')
-    fetchAttachments(1, debouncedQ).finally(() => setLoading(false))
-  }, [debouncedQ, fetchAttachments])
+    fetchAttachments(1, debouncedQ).finally(() => { if (active) setLoading(false) })
+    return () => { active = false }
+  }, [debouncedQ, fetchAttachments, linksRefresh, uploadRefresh])
 
   // Load more (pagination)
   const loadMore = async () => {
     const nextPage = page + 1
-    setPage(nextPage)
     setLoadingMore(true)
     await fetchAttachments(nextPage, debouncedQ)
     setLoadingMore(false)
@@ -321,11 +343,7 @@ export default function VehicleDocuments() {
     setViewerOpen(true)
   }
 
-  // Cleanup timers and blob URLs on unmount
-  useEffect(() => () => {
-    clearTimeout(timerRef.current)
-    clearTimeout(ocrPollRef.current)
-  }, [])
+  useEffect(() => () => clearTimeout(timerRef.current), [])
 
   // ── Upload helpers ─────────────────────────────────────────────────────────
 
@@ -386,41 +404,47 @@ export default function VehicleDocuments() {
       setUploadPreview(null)
       setUploadCategory('receipt')
       setUploading(false)
-      // Refresh list
-      setPage(1)
-      setAttachments([])
-      fetchAttachments(1, debouncedQ)
-      // Start OCR polling for images
-      if ((attachment?.is_image || attachment?.is_pdf) && ocrStatus === 'pending') {
-        _startOcrPoll(attachment.id)
-      }
+      // The upload may not match a previous search. Show it immediately,
+      // including its review action while recognition is still pending.
+      clearQuery()
+      setUploadRefresh(n => n + 1)
+      setUploadedScanId((attachment?.is_image || attachment?.is_pdf) && ocrStatus === 'pending' ? attachment.id : null)
     } catch {
       setUploadError(t('vehicleDocuments.uploadError') || 'Upload failed. Please try again.')
       setUploading(false)
     }
   }
 
-  const _startOcrPoll = (id) => {
-    if (ocrPollRef.current) clearTimeout(ocrPollRef.current)
+  // Allow the review page to take over polling, even mid-request.
+  useEffect(() => {
+    if (!uploadedScanId) return
+    const request = new AbortController()
+    let timer
     let attempts = 0
     const MAX_ATTEMPTS = 20
     const poll = async () => {
-      if (attempts >= MAX_ATTEMPTS) return
       attempts++
       try {
-        const res = await attachmentApi.getOcr(id)
+        const res = await attachmentApi.getOcr(uploadedScanId, request.signal)
+        if (request.signal.aborted) return
         const d = res.data
         if (ocrFinished(d)) {
           fetchAttachments(1, debouncedQ)
-        } else {
-          ocrPollRef.current = setTimeout(poll, 3000)
+        } else if (attempts < MAX_ATTEMPTS) {
+          timer = setTimeout(poll, 3000)
+          return
         }
       } catch {
         // Stop polling on error
       }
+      if (!request.signal.aborted) setUploadedScanId(null)
     }
-    ocrPollRef.current = setTimeout(poll, 3000)
-  }
+    timer = setTimeout(poll, 3000)
+    return () => {
+      clearTimeout(timer)
+      request.abort()
+    }
+  }, [uploadedScanId, fetchAttachments, debouncedQ])
 
   // Format file size
   const fmtSize = (bytes) => {
@@ -658,6 +682,7 @@ export default function VehicleDocuments() {
             {attachments.map((a) => {
               const filename = a.original_filename || a.filename
               const thumb = a.is_image ? a.view_url : null
+              const action = vehicle?.id === Number(vehicleId) && documentAction(vehicle, a)
 
               return (
                 <div key={a.id} className="card flex items-start gap-3 p-3">
@@ -732,6 +757,12 @@ export default function VehicleDocuments() {
                       <p className="text-xs text-(--color-text-muted) mt-1.5 leading-relaxed line-clamp-2 font-mono">
                         {a.ocr_snippet}
                       </p>
+                    )}
+                    {action && (
+                      <button type="button" onClick={() => navigate(action.path)}
+                        className="btn btn-secondary min-h-11 mt-2 max-w-full whitespace-normal focus-visible:outline-2 focus-visible:outline-offset-2">
+                        {t(documentActionLabel(action))}
+                      </button>
                     )}
                   </div>
 

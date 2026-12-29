@@ -4,9 +4,10 @@
  * Imported by BOTH the page (src/utils/pwaSync.js) and the service worker
  * (src/sw.js) so the registration side and the event side never drift.
  *
- * Note: offline WRITES are handled entirely by the Workbox background-sync
- * queue in the service worker, which owns its own tag
- * ('workbox-background-sync:gearcargo-sync-queue') — nothing here is involved.
+ * Note: offline WRITES are not involved here. The service worker replays them
+ * from the account mutation queue (src/db/mutationQueue.js) on its own sync
+ * tag, built from QUEUE_NAME in src/utils/offlinePolicy.js. The older Workbox
+ * queue ('gearcargo-sync-queue') is never replayed; its leftovers are quarantined.
  */
 
 // Periodic Background Sync: refreshes the (read-only) reminders cache while the

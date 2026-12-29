@@ -1,117 +1,70 @@
-import { useState, useEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { receiptUploadKey } from '../../utils/receiptProtocol'
 import { getBoundIdentity } from '../../utils/offlineIdentity'
-import { ocrFailed, ocrLabel } from '../../utils/ocrStatus'
+import { sameIdentity } from '../../utils/offlinePolicy'
 import { attachmentApi } from '../../services/api'
 import { useTranslation } from '../../contexts/LanguageContext'
+import useReceiptScan from '../../hooks/useReceiptScan'
+import ReceiptScanStatus from './ReceiptScanStatus'
+
+const isScannable = file => file && (file.type.startsWith('image/') || file.type === 'application/pdf'
+  || /\.(jpe?g|png|gif|webp|heic|heif|pdf)$/i.test(file.name))
 
 /**
- * Shown below the ReceiptUpload widget once a receipt is selected. It uploads the file at
- * once, so text recognition can start, and says what happens to it until that is finished.
- *
- * receiptFile        File | null   – the image or PDF selected in ReceiptUpload
- * vehicleId          number        – the vehicle the receipt belongs to
- * onUploadComplete   (id) => void  – called once the file is saved; the parent links it
- *                                    instead of uploading it again on submit
+ * A file starts a single upload. A saved attachmentId takes precedence and
+ * opens read-only. Expense forms can link the upload immediately, while a draft
+ * receives { attachmentId, status, text, canRetry } separately as OCR progresses.
  */
-
-const Icons = {
-  spinner: (
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="animate-spin">
-      <path d="M21 12a9 9 0 1 1-6.219-8.56"/>
-    </svg>
-  ),
-  warning: (
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
-      <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
-    </svg>
-  ),
-}
-
-const MAX_POLL_ATTEMPTS = 12
-const POLL_INTERVAL_MS = 3000
-const SCANNABLE_PDF_TYPE = 'application/pdf'
-const QUIET_PHASES = ['idle', 'done']
-const FAILED_PHASES = ['error', 'scan_failed']
-
-const isScannable = file => Boolean(file) && (file.type.startsWith('image/') || file.type === SCANNABLE_PDF_TYPE)
-
-export default function ScanReceiptBanner({ receiptFile, vehicleId, onUploadComplete }) {
+export default function ScanReceiptBanner({ receiptFile, vehicleId, attachmentId, onUploadComplete, onScanChange }) {
   const { t } = useTranslation()
-  // idle → uploading → scanning → done | scan_failed; error when the upload or a status check fails
-  const [phase, setPhase] = useState('idle')
-  const [scanStatus, setScanStatus] = useState(null)
-  const pollTimerRef = useRef(null)
-  const pollAttemptsRef = useRef(0)
-  const prevFileRef = useRef(null)
+  const [upload, setUpload] = useState(null)
+  const [attempt, setAttempt] = useState(0)
+  const callbacks = useRef({})
+  useLayoutEffect(() => { callbacks.current = { onUploadComplete, onScanChange } })
 
-  useEffect(() => () => { if (pollTimerRef.current) clearTimeout(pollTimerRef.current) }, [])
-
+  const file = !attachmentId && isScannable(receiptFile) ? receiptFile : null
   useEffect(() => {
-    if (prevFileRef.current === receiptFile) return
-    prevFileRef.current = receiptFile
-    if (pollTimerRef.current) clearTimeout(pollTimerRef.current)
-    pollAttemptsRef.current = 0
-    setScanStatus(null)
-    if (!isScannable(receiptFile)) {
-      setPhase('idle')
-      return
-    }
-
-    setPhase('uploading')
+    setUpload(null)
+    if (!file) return
+    const identity = getBoundIdentity()
     let active = true
-    attachmentApi.upload(receiptFile, { vehicleId, operationKey: receiptUploadKey(receiptFile), identity: getBoundIdentity() })
-      .then(res => {
-        if (!active || prevFileRef.current !== receiptFile) return
-        const attachment = res.data?.attachment
-        if (!attachment?.id) { setPhase('error'); return }
-        if (onUploadComplete) onUploadComplete(attachment.id)
-        setScanStatus(attachment)
-        if (ocrFailed(attachment)) { setPhase('scan_failed'); return }
-        setPhase('scanning')
-        pollOcr(attachment.id)
-      })
-      .catch(() => { if (active) setPhase('error') })
-    return () => { active = false }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [receiptFile])
-
-  function pollOcr(id) {
-    // Recognition goes on in the background; after this long there is nothing left to tell.
-    if (pollAttemptsRef.current >= MAX_POLL_ATTEMPTS) {
-      setPhase('done')
-      return
-    }
-    pollAttemptsRef.current += 1
-    pollTimerRef.current = setTimeout(async () => {
+    const isCurrent = () => active && (identity === getBoundIdentity() || sameIdentity(identity, getBoundIdentity()))
+    // StrictMode replays effects on mount. Only the surviving effect may POST.
+    Promise.resolve().then(async () => {
+      if (!isCurrent()) return
+      let attachment
       try {
-        const { data } = await attachmentApi.getOcr(id)
-        setScanStatus(data)
-        if (ocrFailed(data)) { setPhase('scan_failed'); return }
-        if (data.ocr_processed) { setPhase('done'); return }
-        pollOcr(id)
+        const { data } = await attachmentApi.upload(file, { vehicleId, operationKey: receiptUploadKey(file), identity })
+        attachment = data?.attachment
+        if (!Number.isSafeInteger(attachment?.id) || attachment.id <= 0
+          || (attachment.vehicle_id != null && attachment.vehicle_id !== Number(vehicleId))) {
+          throw new Error('Invalid receipt attachment')
+        }
       } catch {
-        setPhase('error')
+        if (isCurrent()) setUpload({ file, vehicleId, failed: true })
+        return
       }
-    }, POLL_INTERVAL_MS)
-  }
+      if (!isCurrent()) return
+      setUpload({ file, vehicleId, attachment })
+      callbacks.current.onUploadComplete?.(attachment.id)
+    })
+    return () => { active = false }
+  }, [file, vehicleId, attempt])
 
-  if (QUIET_PHASES.includes(phase)) return null
+  const current = upload?.file === file && upload.vehicleId === vehicleId ? upload : null
+  const id = attachmentId || current?.attachment?.id
+  const { scan, actOnScan } = useReceiptScan(id, current?.attachment, vehicleId)
+  useEffect(() => { callbacks.current.onScanChange?.(scan) }, [scan])
 
-  const failed = FAILED_PHASES.includes(phase)
-  const tone = failed ? 'border-red-500/30 bg-red-500/5' : 'border-(--color-border) bg-(--color-bg-tertiary)'
-  const iconTone = failed ? 'text-red-400' : 'text-(--color-text-secondary)'
-
-  return (
-    <div className={`mt-3 flex items-center gap-2 rounded-xl border px-3 py-2.5 ${tone}`}>
-      <span className={`shrink-0 ${iconTone}`}>{failed ? Icons.warning : Icons.spinner}</span>
-      <span className="flex-1 text-sm text-(--color-text-primary)">
-        {phase === 'uploading' && t('receipt.scanBannerUploading')}
-        {phase === 'scanning' && ocrLabel(scanStatus, t)}
-        {phase === 'scan_failed' && `${t('ocrQueue.saved')} ${ocrLabel(scanStatus, t)} ${t('ocrQueue.retryDocuments')}`}
-        {phase === 'error' && t('receipt.scanBannerError')}
-      </span>
+  if (id) return <ReceiptScanStatus scan={scan} actOnScan={actOnScan} banner />
+  if (!receiptFile) return null
+  if (!file || current?.failed) return (
+    <div role="alert" className="mt-3 text-sm text-red-700 dark:text-red-300">
+      {file ? t('vehicleDocuments.uploadError') : t('receipt.invalidType')}
+      {file && <button type="button" className="btn btn-secondary ml-2" onClick={() => setAttempt(n => n + 1)}>
+        {t('common.retry')}
+      </button>}
     </div>
   )
+  return <p role="status" className="mt-3 text-sm text-(--color-text-secondary)">{t('receipt.scanBannerUploading')}</p>
 }

@@ -4,11 +4,63 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import hashlib
 import json
 from app import db
-from app.models import Reminder, Todo, ServiceEntry
-from app.models.appointment import AppointmentTask
-from app.utils.entryparse import InvalidFieldError
+from app.models import Attachment, Entry, Reminder, Todo, ServiceEntry
+from app.models.appointment import Appointment, AppointmentExpense, AppointmentTask
+from app.services.task_options import successor_options
+from app.utils.entryparse import INT32_MAX, InvalidFieldError
+from app.utils.timeutils import isoformat_utc
 
 TARGETS = {'reminder_id': Reminder, 'todo_id': Todo, 'service_id': ServiceEntry}
+VISIT_PAGE_SIZE = 10
+
+
+def task_visits(user_id, vehicle_id, todo_id, before=None):
+    """Page visits before joining any expenses. A receipt never multiplies its expense."""
+    query = db.select(
+        Appointment.id, Appointment.title, Appointment.status, Appointment.start_at,
+        Appointment.time_zone, AppointmentTask.done,
+    ).join(AppointmentTask, AppointmentTask.appointment_id == Appointment.id).where(
+        Appointment.user_id == user_id, Appointment.vehicle_id == vehicle_id,
+        AppointmentTask.user_id == user_id, AppointmentTask.vehicle_id == vehicle_id,
+        AppointmentTask.todo_id == todo_id,
+    )
+    if before is not None:
+        query = query.where(Appointment.id < before)
+    rows = db.session.execute(query.order_by(Appointment.id.desc()).limit(VISIT_PAGE_SIZE + 1)).all()
+    visits = {row.id: dict(id=row.id, title=row.title, status=row.status, start_at=isoformat_utc(row.start_at),
+                          time_zone=row.time_zone, task_done=row.done, expenses=[])
+              for row in rows[:VISIT_PAGE_SIZE]}
+    completed = [visit['id'] for visit in visits.values() if visit['status'] == 'completed']
+    if completed:
+        _attach_visit_expenses(user_id, vehicle_id, visits, completed)
+    return dict(vehicle_id=vehicle_id, todo_id=todo_id, visits=list(visits.values()),
+                next_before=rows[VISIT_PAGE_SIZE - 1].id if len(rows) > VISIT_PAGE_SIZE else None)
+
+
+def _attach_visit_expenses(user_id, vehicle_id, visits, completed):
+    # Only project the fields needed for follow-up. The document viewer fetches
+    # the original record on demand, including any subsequent changes.
+    query = db.select(
+        AppointmentExpense.appointment_id, Entry.id.label('entry_id'), Entry.type,
+        Entry.title, Entry.amount, Entry.currency, Entry.date,
+        Attachment.id.label('receipt_id'), Attachment.original_filename,
+    ).join(Entry, Entry.id == AppointmentExpense.entry_id).outerjoin(Attachment, db.and_(
+        Attachment.entry_id == Entry.id, Attachment.user_id == user_id, Attachment.vehicle_id == vehicle_id,
+    )).where(
+        AppointmentExpense.appointment_id.in_(completed),
+        AppointmentExpense.user_id == user_id, AppointmentExpense.vehicle_id == vehicle_id,
+        Entry.user_id == user_id, Entry.vehicle_id == vehicle_id, Entry.type.in_(('service', 'repair')),
+    ).order_by(AppointmentExpense.id, Attachment.id)
+    expenses = {}
+    for row in db.session.execute(query):
+        if row.entry_id not in expenses:
+            expense = dict(entry_id=row.entry_id, type=row.type, title=row.title, date=row.date.isoformat(),
+                           amount=float(row.amount) if row.amount is not None else None,
+                           currency=row.currency, receipts=[])
+            expenses[row.entry_id] = expense
+            visits[row.appointment_id]['expenses'].append(expense)
+        if row.receipt_id is not None:
+            expenses[row.entry_id]['receipts'].append(dict(id=row.receipt_id, original_filename=row.original_filename))
 
 
 def invalid(field, key='invalid'):
@@ -91,11 +143,21 @@ def set_tasks(record, rows):
         task = existing.get(row_id)
         fields = [(f, row[f]) for f in TARGETS if row.get(f) is not None]
         if len(fields) > 1: invalid('tasks')
+        # A task-originated plan may arrive later through the offline queue.
+        # Validate the selected revision now, retaining portable signatures
+        # (not local revisions) for existing links and completion.
+        if 'todo_revision' in row and (row.get('todo_id') is None or type(row['todo_revision']) is not int):
+            invalid('tasks')
         target = None
         if fields:
             field, ident = fields[0]
-            if type(ident) is not int or (field, ident) in linked: invalid('tasks')
-            target = TARGETS[field].query.filter_by(id=ident, user_id=record.user_id, vehicle_id=record.vehicle_id).first()
+            if type(ident) is not int or not 0 < ident <= INT32_MAX or (field, ident) in linked: invalid('tasks')
+            query = TARGETS[field].query.filter_by(id=ident, user_id=record.user_id, vehicle_id=record.vehicle_id)
+            if 'todo_revision' in row:
+                query = query.with_for_update(read=True)
+            target = query.first()
+            if 'todo_revision' in row and (not target or target.completed or target.revision != row['todo_revision']):
+                invalid('tasks', 'changedTask')
             if not target or (field == 'reminder_id' and target.reminder_type == 'workshop_preparation'): invalid('tasks')
             linked.add((field, ident))
         unchanged_link = task is not None and all(getattr(task, f) == row.get(f) for f in TARGETS)
@@ -162,7 +224,7 @@ def resolve_task(task):
                         from dateutil.relativedelta import relativedelta
                         step = {'daily': 'days', 'weekly': 'weeks', 'monthly': 'months', 'yearly': 'years'}.get(target.frequency)
                         due = target.due_date + relativedelta(**{step: target.frequency_value or 1}) if step and target.due_date else None
-                        extra = {}
+                        extra = successor_options(target)
                     if due and not model.query.filter_by(completed_from_id=target.id).first():
                         db.session.add(model(user_id=target.user_id, vehicle_id=target.vehicle_id,
                             completed_from_id=target.id, title=target.title, description=target.description,

@@ -18,7 +18,11 @@ export function workerMessage(type, data = {}, worker = navigator.serviceWorker?
       channel.port1.close()
       error ? reject(error) : resolve(value)
     }
-    const timer = setTimeout(() => finish(new Error('Offline storage did not acknowledge the change. Reload online and try again.')), 15000)
+    const timer = setTimeout(() => {
+      const error = new Error('Offline storage did not acknowledge the change. Reload online and try again.')
+      error.code = 'OFFLINE_ACK_TIMEOUT'
+      finish(error)
+    }, 15000)
     channel.port1.onmessage = event => event.data?.error
       ? finish(new Error(event.data.error)) : finish(null, event.data)
     try { worker.postMessage({ type, ...data }, [channel.port2]) } catch (error) { finish(error) }

@@ -1,17 +1,25 @@
 import { notifyPendingCleanup } from '../utils/deletionFeedback'
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { lazy, Suspense, useState, useEffect, useRef, useCallback } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import toast from 'react-hot-toast'
-import { vehicleApi, insuranceApi, dueApi } from '../services/api'
+import { vehicleApi, dueApi } from '../services/api'
 import { useCurrency, useTranslation } from '../contexts/LanguageContext'
 import { useAuth } from '../contexts/AuthContext'
 import { isOfflineWriteError, announceOfflineSaved } from '../utils/offlineWrite'
 import { useDateFormat } from '../hooks/useDateFormat'
 import { useFuelPrices } from '../hooks/useFuelPrices'
+import { useDashboardData } from '../hooks/useDashboardData'
+import { hasVehiclePhoto } from '../utils/vehiclePhotos'
+import DashboardLayout from '../components/dashboard/DashboardLayout'
+import { defaultWidgets, supportsLayout } from '../utils/dashboardLayout'
+import VehiclePhoto from '../components/vehicles/VehiclePhoto'
+import { Skeleton } from '../components/ui/Skeleton'
 import ServiceUnavailable from '../components/ui/ServiceUnavailable'
 import { useConfirm } from '../components/ui/ConfirmDialog'
 import LocationPrimingModal from '../components/PWA/LocationPrimingModal'
 import { UNIT_PRICE_FRACTION_DIGITS } from '../utils/currencyFormat'
+
+const FleetForecast = lazy(() => import('../components/dashboard/FleetForecast'))
 
 const MILLISECONDS_PER_MINUTE = 60 * 1000
 const MINUTES_PER_HOUR = 60
@@ -53,6 +61,10 @@ function fuelTrend(history, type) {
   return { values, deltaPct: ((last - prior) / prior) * 100 }
 }
 
+// Match the stacked phone rows, three-column tablet and single desktop row.
+// These are minimums so longer translations and accessibility zoom can grow.
+const pricePanelSize = 'min-h-[17.625rem] sm:min-h-[13.25rem] lg:min-h-44'
+
 // Fuel Prices Widget
 function FuelPricesWidget({ fuelPrices, history, formatCurrency, t, onRefresh, isRefreshing, fetchedAt, error, onRetry, retrying, onDismiss, onUseLocation, locationUnavailable, headingRef }) {
   const { formatDateShort } = useDateFormat()
@@ -61,6 +73,7 @@ function FuelPricesWidget({ fuelPrices, history, formatCurrency, t, onRefresh, i
   useEffect(() => {
     const update = () => setTimeAgoLabel(fetchedAt ? updatedLabel(fetchedAt, t) : null)
     update()
+    if (!fetchedAt) return
     const id = setInterval(update, UPDATED_LABEL_TICK_MS)
     return () => clearInterval(id)
   }, [fetchedAt, t])
@@ -83,24 +96,17 @@ function FuelPricesWidget({ fuelPrices, history, formatCurrency, t, onRefresh, i
         onRetry={onRetry}
         retrying={retrying}
         onDismiss={onDismiss}
-        className="h-full"
+        className={`${pricePanelSize} flex flex-col justify-center`}
       />
     )
   }
 
   return (
-    <div className="bg-(--color-bg-card) rounded-xl border border-(--color-border) overflow-hidden h-full">
-      <div className="flex items-center justify-between px-4 py-3 border-b border-(--color-border)">
-        <div className="flex items-center gap-2">
-          <span className="text-lg">⛽</span>
-          <h3 ref={headingRef} tabIndex={-1} className="text-sm font-semibold">{t('fuelPrices.title')}</h3>
-          {fuelPrices?.country && (
-            <span className="text-xs px-1.5 py-0.5 bg-(--color-bg-tertiary) rounded-sm text-(--color-text-muted)">
-              {fuelPrices.country}
-            </span>
-          )}
-        </div>
-        <div className="flex items-center gap-2">
+    <div className={`${pricePanelSize} bg-(--color-bg-card) rounded-xl border border-(--color-border) overflow-hidden`}>
+      <div className="flex items-center gap-2 px-4 py-2 sm:py-3 border-b border-(--color-border)">
+        <span className="text-lg" aria-hidden="true">⛽</span>
+        <div className="flex flex-1 min-h-10 flex-col justify-center sm:min-h-7 sm:flex-row sm:items-center sm:justify-between">
+          <h3 ref={headingRef} tabIndex={-1} className="text-sm max-[360px]:text-xs font-semibold">{t('fuelPrices.title')}</h3>
           {isRefreshing ? (
             <span className="text-xs text-(--color-text-muted) animate-pulse">
               {t('fuelPrices.autoRefreshing') || 'Refreshing...'}
@@ -108,27 +114,32 @@ function FuelPricesWidget({ fuelPrices, history, formatCurrency, t, onRefresh, i
           ) : timeAgoLabel ? (
             <span className="text-xs text-(--color-text-muted)">{timeAgoLabel}</span>
           ) : null}
-          <button
-            onClick={onRefresh}
-            disabled={isRefreshing}
-            title={t('fuelPrices.refresh') || 'Refresh fuel prices'}
-            className="p-1.5 rounded-lg text-(--color-text-muted) hover:text-(--color-text-primary) hover:bg-(--color-bg-tertiary) transition-colors disabled:opacity-50"
-          >
-            <svg className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
-              <path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0013.803-3.7M4.031 9.865a8.25 8.25 0 0113.803-3.7l3.181 3.182m0-4.991v4.99" />
-            </svg>
-          </button>
         </div>
+        <button
+          onClick={onRefresh}
+          disabled={isRefreshing}
+          title={t('fuelPrices.refresh') || 'Refresh fuel prices'}
+          className="shrink-0 p-1.5 rounded-lg text-(--color-text-muted) hover:text-(--color-text-primary) hover:bg-(--color-bg-tertiary) transition-colors disabled:opacity-50"
+        >
+          <svg className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+            <path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0013.803-3.7M4.031 9.865a8.25 8.25 0 0113.803-3.7l3.181 3.182m0-4.991v4.99" />
+          </svg>
+        </button>
       </div>
       
       {/* Prices — a single horizontal row on desktop, stacked on mobile.
           Detected location sits on the left; the three fuel types spread
           across the remaining width with hairline dividers between them. */}
-      <div className="px-4 py-4 flex flex-col gap-4 lg:flex-row lg:items-center">
+      <div className="px-4 py-2 sm:py-4 flex flex-col gap-2 sm:gap-4 lg:flex-row lg:items-center">
         <div className="lg:w-52 lg:shrink-0 min-w-0">
           <div role="status" aria-live="polite">
-            <p className="text-sm text-(--color-text-secondary) truncate">
-              {fuelPrices?.location || t('common.loading') || 'Loading...'}
+            <p className="flex items-center gap-2 text-sm text-(--color-text-secondary)">
+              <span className="truncate">{fuelPrices?.location || t('common.loading') || 'Loading...'}</span>
+              {fuelPrices?.country && (
+                <span className="shrink-0 text-xs px-1.5 py-0.5 bg-(--color-bg-tertiary) rounded-sm text-(--color-text-muted)">
+                  {fuelPrices.country}
+                </span>
+              )}
             </p>
             {locationUnavailable && (
               <p className="mt-0.5 text-xs text-(--color-text-muted)">{t('locationConsent.unavailable')}</p>
@@ -154,40 +165,43 @@ function FuelPricesWidget({ fuelPrices, history, formatCurrency, t, onRefresh, i
             const price = fuelPrices?.prices?.[fuel.type]
             const trend = fuelTrend(history, fuel.type)
             return (
-              <div key={fuel.type} className="py-2 sm:py-0 sm:px-4 sm:first:pl-0 sm:last:pr-0">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="flex items-center gap-2 min-w-0">
-                    <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${fuel.color}`} aria-hidden="true"></span>
-                    <span className="text-sm text-(--color-text-primary) truncate">{t(fuel.labelKey)}</span>
-                  </span>
-                  <span className="flex items-center gap-1.5 whitespace-nowrap">
-                    <span className="font-semibold text-(--color-text-primary) tabular-nums">
-                      {price != null ? formatCurrency(price, { currency: fuelPrices?.currency_code, decimals: UNIT_PRICE_FRACTION_DIGITS }) : '--'}/L
+              <div key={fuel.type} className="sm:px-4 sm:first:pl-0 sm:last:pr-0">
+                {/* Keep space for history, which arrives after the prices. */}
+                <div className="flex flex-col justify-center min-h-11 sm:min-h-13">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-2 min-w-0">
+                      <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${fuel.color}`} aria-hidden="true"></span>
+                      <span className="text-sm text-(--color-text-primary) truncate">{t(fuel.labelKey)}</span>
                     </span>
-                    {price != null && (
-                      <svg className="w-3.5 h-3.5 text-(--color-text-muted)" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <polyline points="20 6 9 17 4 12" />
-                      </svg>
-                    )}
-                  </span>
-                </div>
-                {/* F25 — 12-week sparkline + delta vs ~4 weeks back */}
-                {trend && (
-                  <div className="mt-1 flex items-center justify-end gap-1.5">
-                    <span className={fuel.text}><Sparkline points={trend.values} /></span>
-                    <span className="text-2xs text-(--color-text-muted) whitespace-nowrap tabular-nums">
-                      {trend.deltaPct > 0.05 ? '↑' : trend.deltaPct < -0.05 ? '↓' : '→'}{' '}
-                      {Math.abs(trend.deltaPct).toFixed(1)}% {t('fuelPrices.trendVsMonth') || 'vs last month'}
+                    <span className="flex items-center gap-1.5 whitespace-nowrap">
+                      <span className="font-semibold text-(--color-text-primary) tabular-nums">
+                        {price != null ? formatCurrency(price, { currency: fuelPrices?.currency_code, decimals: UNIT_PRICE_FRACTION_DIGITS }) : '--'}/L
+                      </span>
+                      {price != null && (
+                        <svg className="w-3.5 h-3.5 text-(--color-text-muted)" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <polyline points="20 6 9 17 4 12" />
+                        </svg>
+                      )}
                     </span>
                   </div>
-                )}
+                  {/* F25 — 12-week sparkline + delta vs ~4 weeks back */}
+                  {trend && (
+                    <div className="mt-1 flex items-center justify-end gap-1.5">
+                      <span className={fuel.text}><Sparkline points={trend.values} /></span>
+                      <span className="text-2xs text-right text-(--color-text-muted) tabular-nums">
+                        {trend.deltaPct > 0.05 ? '↑' : trend.deltaPct < -0.05 ? '↓' : '→'}{' '}
+                        {Math.abs(trend.deltaPct).toFixed(1)}% {t('fuelPrices.trendVsMonth') || 'vs last month'}
+                      </span>
+                    </div>
+                  )}
+                </div>
               </div>
             )
           })}
         </div>
       </div>
 
-      <div className="px-4 py-2.5 border-t border-(--color-border)">
+      <div className="flex items-center min-h-[2.8125rem] sm:min-h-0 px-4 py-1.5 sm:py-2.5 border-t border-(--color-border)">
         <p className="text-xs text-(--color-text-muted)">
           {fuelPrices?.source || t('fuelPrices.dataSource')}
           {fuelPrices?.last_update && (
@@ -206,6 +220,7 @@ function FuelPricesWidget({ fuelPrices, history, formatCurrency, t, onRefresh, i
 
 // Category icon + color per transaction type — mirrors the vehicle Timeline styling.
 const TX_CATEGORY = {
+  charging:   { color: 'text-teal-500', bg: 'bg-teal-500/10', icon: <path d="M13 2 4 14h7l-1 8 10-12h-8z" /> },
   fuel:       { color: 'text-amber-500',  bg: 'bg-amber-500/10',  icon: <path d="M3 22V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v17M15 22H3M15 11h3a2 2 0 0 1 2 2v4a2 2 0 0 0 4 0V8l-4-3M6 6h6v5H6z" /> },
   service:    { color: 'text-blue-500',   bg: 'bg-blue-500/10',   icon: <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" /> },
   repair:     { color: 'text-red-500',    bg: 'bg-red-500/10',    icon: <path d="M3 21h4L17.5 10.5a2.12 2.12 0 0 0-3-3L4 18v3zM14.5 5.5l4 4" /> },
@@ -216,7 +231,7 @@ const TX_CATEGORY = {
 }
 const _DEFAULT_TX = { color: 'text-gray-500', bg: 'bg-gray-500/10', icon: <><rect x="3" y="4" width="18" height="18" rx="2" /><path d="M16 2v4M8 2v4M3 10h18" /></> }
 // Timeline supports these as filter chips; anything else deep-links to the "all" view.
-const TIMELINE_FILTER_TYPES = new Set(['fuel', 'service', 'repair', 'tax', 'parking', 'consumable', 'insurance'])
+const TIMELINE_FILTER_TYPES = new Set(['fuel', 'charging', 'service', 'repair', 'tax', 'parking', 'consumable', 'insurance'])
 
 // F12: normalize a policy's payment_frequency to an i18n key under insurance.frequency.*
 const INS_FREQ_KEY = {
@@ -257,13 +272,15 @@ function RecentTransactions({ transactions, loading, error, t, formatCurrency })
         <ul className="divide-y divide-(--color-border)" role="list">
           {transactions.map((tx) => {
             const cat = TX_CATEGORY[tx.type] || _DEFAULT_TX
+            const price = tx.cost != null ? formatCurrency(tx.cost, { currency: tx.currency })
+              : ['fuel', 'charging'].includes(tx.type) ? t('financial.costUnknown') : '—'
             const categoryLabel = t(`timeline.${tx.type}`) || tx.type
             return (
               <li key={`${tx.type}-${tx.id}`}>
                 <Link
                   to={txLink(tx)}
                   className="flex items-center gap-3 px-4 py-3 hover:bg-(--color-bg-tertiary) transition-colors focus:outline-hidden focus-visible:ring-2 focus-visible:ring-(--color-accent) focus-visible:ring-inset"
-                  aria-label={`${categoryLabel} · ${tx.vehicle_name} · ${tx.description || ''}`}
+                  aria-label={[categoryLabel, tx.vehicle_name, tx.description, tx.type === 'charging' && price].filter(Boolean).join(' · ')}
                 >
                   <span className={`shrink-0 w-9 h-9 rounded-lg flex items-center justify-center ${cat.bg} ${cat.color}`} aria-hidden="true">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -290,7 +307,7 @@ function RecentTransactions({ transactions, loading, error, t, formatCurrency })
                   </div>
                   <div className="shrink-0 text-right">
                     <p className="text-sm font-semibold text-(--color-text-primary) tabular-nums whitespace-nowrap">
-                      {tx.cost != null ? formatCurrency(tx.cost, { currency: tx.currency }) : '—'}
+                      {price}
                     </p>
                     {tx.date && (
                       <p className="text-xs text-(--color-text-muted) tabular-nums whitespace-nowrap">
@@ -493,30 +510,69 @@ function DueSoon({ items, loading, error, t, onDismiss }) {
   )
 }
 
-export default function Dashboard() {
+function InsuranceBadge({ badge }) {
+  const { t } = useTranslation()
   const { formatDate } = useDateFormat()
+  if (!badge) return null
+
+  // A future policy can expire soon even when there is no active policy today.
+  const expiry = badge.expires_on && formatDate(badge.expires_on)
+  if (!expiry && !badge.active) return null
+  const title = expiry ? `${t('dashboard.insuranceExpiring')}: ${expiry}` : t('dashboard.insuranceActive')
+  return (
+    <div
+      className={`absolute bottom-2 left-2 flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium shadow-lg ${expiry ? 'bg-amber-400 text-amber-950' : 'bg-emerald-800 text-white'}`}
+      title={title}
+    >
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+           strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" aria-hidden="true">
+        {expiry
+          ? <path d="M12 3 2 21h20L12 3zm0 7v4m0 3v.1" />
+          : <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10zM8.5 12l2.5 2.5 5-5" />}
+      </svg>
+      <span className="sr-only">{title}</span>
+      <span aria-hidden="true">{expiry ? t('dashboard.expiringSoon') : t('dashboard.insured')}</span>
+      {expiry && <time aria-hidden="true" dateTime={badge.expires_on}>{expiry}</time>}
+    </div>
+  )
+}
+
+function DashboardPhoto({ vehicle, priority, className = '' }) {
+  return (
+    <VehiclePhoto vehicle={vehicle} priority={priority} className={`w-full h-full object-cover ${className}`}
+      fallback={(
+        <div className="w-full h-full flex items-center justify-center bg-linear-to-br from-(--color-bg-secondary) to-(--color-bg-tertiary)">
+          <span aria-hidden="true" className="text-6xl opacity-30">🚗</span>
+        </div>
+      )}
+    />
+  )
+}
+
+export default function Dashboard() {
+  const { user, isLoading } = useAuth()
+  if (isLoading || !user) return null
+  return <AccountDashboard key={user.id} user={user} />
+}
+
+function AccountDashboard({ user }) {
   const navigate = useNavigate()
   const { formatCurrency } = useCurrency()
   const { t, language } = useTranslation()
-  const { user } = useAuth()
   const confirm = useConfirm()
-  const [vehicles, setVehicles] = useState([])
-  const [recentTx, setRecentTx] = useState([])
-  const [recentTxLoading, setRecentTxLoading] = useState(true)
-  const [recentTxError, setRecentTxError] = useState(false)
-  // F4 — unified "Due & Expiring" feed.
-  const [dueItems, setDueItems] = useState([])
-  const [dueLoading, setDueLoading] = useState(true)
-  const [dueError, setDueError] = useState(false)
-  const fuel = useFuelPrices(user, language)
+  // Only the confirmed profile drives requests. A draft can preview the
+  // placement of a hidden widget without fetching data or asking for location.
+  const layout = supportsLayout(user.dashboard_layout) ? user.dashboard_layout : null
+  const visible = Object.fromEntries((layout?.widgets ?? defaultWidgets).map(w => [w.id, w.visible]))
+  const [requestedVehicles, setRequestedVehicles] = useState(false)
+  // Shortcuts share the active list, even with every widget hidden. Opening
+  // the favourite selector is the only draft operation that needs the list.
+  const needVehicles = requestedVehicles || Boolean(layout?.pinned_actions.length)
+  const { fleet, insurance, recent, due, forecast } = useDashboardData(visible, needVehicles)
+  const { vehicles, setVehicles } = fleet
+  const { refresh: refreshDue, setState: setDue } = due
+  const fuel = useFuelPrices(user, language, visible.fuel_prices)
   const [fuelDismissed, setFuelDismissed] = useState(false)
-  const [isLoading, setIsLoading] = useState(true)
-  // Distinguish "vehicles failed to load" (5xx / network) from "genuinely no
-  // vehicles" so a transient backend hiccup never shows the onboarding screen
-  // (STARTUP_SLOWNESS_INVESTIGATION.md §4.5).
-  const [vehiclesError, setVehiclesError] = useState(false)
-  const [retryingVehicles, setRetryingVehicles] = useState(false)
-  const vehiclesRetryRef = useRef({ attempts: 0, timer: null })
   const fuelHeadingRef = useRef(null)
   // Agreeing removes the widget's "Use my location" button, so focus cannot go back to it if it opened the dialog.
   const confirmLocation = () => {
@@ -530,151 +586,10 @@ export default function Dashboard() {
   const [isReorderMode, setIsReorderMode] = useState(false)
   const [isSavingOrder, setIsSavingOrder] = useState(false)
   
-  // Insurance state
-  const [vehicleInsurance, setVehicleInsurance] = useState({}) // { vehicleId: { active: bool, expiring: policy|null } }
-
-  // Fetch vehicles. Returns true on success so the caller can schedule a
-  // backoff retry on failure. A failed load sets vehiclesError (NOT an empty
-  // list), so the render shows a "starting up / try again" state rather than
-  // the onboarding "add your first vehicle" screen.
-  const loadVehicles = useCallback(async () => {
-    try {
-      const vehiclesRes = await vehicleApi.getAll()
-      setVehicles(vehiclesRes.data.vehicles || [])
-      setVehiclesError(false)
-      vehiclesRetryRef.current.attempts = 0
-      return true
-    } catch (error) {
-      console.error('Failed to fetch vehicles:', error)
-      setVehiclesError(true)
-      return false
-    } finally {
-      setIsLoading(false)
-    }
-  }, [])
-
-  // Initial load + automatic exponential backoff while it keeps failing
-  // (2s, 4s, 8s, 16s, 30s, 30s…) so a backend that's still starting up
-  // recovers on its own without the user touching anything.
-  useEffect(() => {
-    let cancelled = false
-    const run = async () => {
-      const ok = await loadVehicles()
-      if (ok || cancelled) return
-      const attempt = (vehiclesRetryRef.current.attempts || 0) + 1
-      vehiclesRetryRef.current.attempts = attempt
-      if (attempt > 6) return // stop auto-retry; the manual "Try again" remains
-      const delay = Math.min(30000, 2000 * 2 ** (attempt - 1))
-      vehiclesRetryRef.current.timer = setTimeout(run, delay)
-    }
-    run()
-    return () => {
-      cancelled = true
-      if (vehiclesRetryRef.current.timer) clearTimeout(vehiclesRetryRef.current.timer)
-    }
-  }, [loadVehicles])
-
-  const handleRetryVehicles = useCallback(async () => {
-    if (vehiclesRetryRef.current.timer) clearTimeout(vehiclesRetryRef.current.timer)
-    vehiclesRetryRef.current.attempts = 0
-    setRetryingVehicles(true)
-    await loadVehicles()
-    setRetryingVehicles(false)
-  }, [loadVehicles])
-  
-  // Fetch insurance status for vehicles
-  useEffect(() => {
-    const fetchInsurance = async () => {
-      try {
-        const [activeRes, expiringRes] = await Promise.all([
-          insuranceApi.getActive(),
-          insuranceApi.getExpiring(30)
-        ])
-        
-        const activePolicies = activeRes.data.policies || []
-        const expiringPolicies = expiringRes.data.policies || []
-        
-        // Build a map: vehicleId -> { active, expiring }
-        const insuranceMap = {}
-        
-        // Mark vehicles with active insurance
-        activePolicies.forEach(policy => {
-          if (policy.vehicle_id) {
-            if (!insuranceMap[policy.vehicle_id]) {
-              insuranceMap[policy.vehicle_id] = { active: false, expiring: null }
-            }
-            insuranceMap[policy.vehicle_id].active = true
-          }
-        })
-        
-        // Mark vehicles with expiring insurance
-        expiringPolicies.forEach(policy => {
-          if (policy.vehicle_id) {
-            if (!insuranceMap[policy.vehicle_id]) {
-              insuranceMap[policy.vehicle_id] = { active: false, expiring: null }
-            }
-            // Keep the soonest expiring policy
-            if (!insuranceMap[policy.vehicle_id].expiring || 
-                new Date(policy.end_date) < new Date(insuranceMap[policy.vehicle_id].expiring.end_date)) {
-              insuranceMap[policy.vehicle_id].expiring = policy
-            }
-          }
-        })
-        
-        setVehicleInsurance(insuranceMap)
-      } catch (error) {
-        console.error('Failed to fetch insurance status:', error)
-      }
-    }
-    fetchInsurance()
-  }, [])
-
-  // Fetch the fleet-wide recent transactions feed (5 most recent, all vehicles).
-  useEffect(() => {
-    let cancelled = false
-    const fetchRecent = async () => {
-      try {
-        const res = await vehicleApi.getRecentTransactions(5)
-        if (cancelled) return
-        setRecentTx(res.data.transactions || [])
-        setRecentTxError(false)
-      } catch (error) {
-        if (cancelled) return
-        console.error('Failed to fetch recent transactions:', error)
-        setRecentTxError(true)
-      } finally {
-        if (!cancelled) setRecentTxLoading(false)
-      }
-    }
-    fetchRecent()
-    return () => { cancelled = true }
-  }, [])
-
-  // Fetch the unified "Due & Expiring" feed (F4) — one ranked list fleet-wide.
-  useEffect(() => {
-    let cancelled = false
-    const fetchDue = async () => {
-      try {
-        const res = await dueApi.get()
-        if (cancelled) return
-        setDueItems(res.data.items || [])
-        setDueError(false)
-      } catch (error) {
-        if (cancelled) return
-        console.error('Failed to fetch due items:', error)
-        setDueError(true)
-      } finally {
-        if (!cancelled) setDueLoading(false)
-      }
-    }
-    fetchDue()
-    return () => { cancelled = true }
-  }, [])
-
   // F40 — dismiss a "Coming up" item: optimistic removal, offline-tolerant
   // (the queued POST replays via Background Sync), with an Undo toast.
   const handleDismissDue = useCallback(async (item) => {
-    setDueItems(prev => prev.filter(i => !(i.kind === item.kind && i.ref_id === item.ref_id)))
+    setDue(prev => ({ data: prev.data.filter(i => !(i.kind === item.kind && i.ref_id === item.ref_id)) }))
     try {
       await dueApi.dismiss(item.kind, item.ref_id)
       toast((tst) => (
@@ -687,8 +602,7 @@ export default function Dashboard() {
               toast.dismiss(tst.id)
               try {
                 await dueApi.undismiss(item.kind, item.ref_id)
-                const res = await dueApi.get()
-                setDueItems(res.data.items || [])
+                refreshDue()
               } catch {
                 toast.error(t('due.dismissError') || 'Could not update — try again')
               }
@@ -705,12 +619,9 @@ export default function Dashboard() {
         return
       }
       toast.error(t('due.dismissError') || 'Could not update — try again')
-      try {
-        const res = await dueApi.get()
-        setDueItems(res.data.items || [])
-      } catch { /* keep optimistic state; next visit refetches */ }
+      refreshDue()
     }
-  }, [t])
+  }, [t, refreshDue, setDue])
 
   const handleDeleteVehicle = async (e, vehicleId) => {
     e.preventDefault()
@@ -729,6 +640,7 @@ export default function Dashboard() {
       const response = await vehicleApi.hardDelete(vehicleId)
       notifyPendingCleanup(response, t)
       setVehicles(vehicles.filter(v => v.id !== vehicleId))
+      if (visible.fleet_forecast) forecast.retry()
     } catch (error) {
       console.error('Failed to delete vehicle:', error)
       toast.error(error.response?.data?.error || t('archive.deleteFailed'))
@@ -924,37 +836,47 @@ export default function Dashboard() {
     setIsDragActive(false)
   }
   
-  if (isLoading) {
-    return (
-      <div className="p-4 lg:p-6 space-y-4">
-        <div className="skeleton h-28 rounded-xl" />
-        <div className="skeleton h-8 w-48 rounded-lg" />
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {[1, 2, 3].map(i => (
-            <div key={i} className="skeleton h-64 rounded-xl" />
-          ))}
-        </div>
-      </div>
-    )
-  }
-  
-  return (
-    <div className="p-4 lg:p-6 pb-24 lg:pb-6">
-      <LocationPrimingModal isOpen={fuel.consentPending} onConfirm={confirmLocation} onClose={fuel.deferLocation} />
+  const firstPhoto = visible.garage ? vehicles.findIndex(hasVehiclePhoto) : -1
+  const fuelPrices = visible.fuel_prices && (
+    <FuelPricesWidget fuelPrices={fuel.prices} history={fuel.history} formatCurrency={formatCurrency} t={t} onRefresh={fuel.refresh} isRefreshing={fuel.refreshing} fetchedAt={fuel.fetchedAt}
+      error={fuel.error && !fuelDismissed}
+      onRetry={fuel.retry}
+      retrying={fuel.retrying}
+      onDismiss={() => setFuelDismissed(true)}
+      onUseLocation={fuel.askForLocation}
+      locationUnavailable={fuel.locationUnavailable}
+      headingRef={fuelHeadingRef}
+    />
+  )
 
-      {/* Fuel Prices Widget — full-width banner */}
-      <div className="mb-6">
-        <FuelPricesWidget fuelPrices={fuel.prices} history={fuel.history} formatCurrency={formatCurrency} t={t} onRefresh={fuel.refresh} isRefreshing={fuel.refreshing} fetchedAt={fuel.fetchedAt}
-          error={fuel.error && !fuelDismissed}
-          onRetry={fuel.retry}
-          retrying={fuel.retrying}
-          onDismiss={() => setFuelDismissed(true)}
-          onUseLocation={fuel.askForLocation}
-          locationUnavailable={fuel.locationUnavailable}
-          headingRef={fuelHeadingRef}
-        />
-      </div>
+  const retryGarage = fleet.error && vehicles.length === 0 && (
+    <div
+      role="status"
+      aria-live="polite"
+      className="bg-(--color-bg-card) rounded-xl border border-(--color-border) text-center py-16 px-4"
+    >
+      <svg className="w-10 h-10 mx-auto mb-4 text-(--color-text-muted) animate-spin" fill="none" viewBox="0 0 24 24" aria-hidden="true">
+        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+        <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+      </svg>
+      <h3 className="text-lg font-medium mb-2">{t('dashboard.startingUpTitle')}</h3>
+      <p className="text-sm text-(--color-text-secondary) mb-6 max-w-md mx-auto">
+        {t('dashboard.startingUpMessage')}
+      </p>
+      <button
+        type="button"
+        onClick={fleet.retry}
+        disabled={fleet.retrying}
+        aria-busy={fleet.retrying}
+        className="btn btn-primary disabled:opacity-60 disabled:cursor-wait"
+      >
+        {t('dashboard.startingUpRetry')}
+      </button>
+    </div>
+  )
 
+  const garage = visible.garage && (
+    <>
       {/* Your Garage Section */}
       <div className="flex items-center justify-between mb-4">
         <div className="flex items-center gap-3">
@@ -1032,32 +954,27 @@ export default function Dashboard() {
         </div>
       )}
       
-      {/* Vehicles Grid */}
-      {vehiclesError && vehicles.length === 0 ? (
-        <div
-          role="status"
-          aria-live="polite"
-          className="bg-(--color-bg-card) rounded-xl border border-(--color-border) text-center py-16 px-4"
-        >
-          <svg className="w-10 h-10 mx-auto mb-4 text-(--color-text-muted) animate-spin" fill="none" viewBox="0 0 24 24" aria-hidden="true">
-            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-          </svg>
-          <h3 className="text-lg font-medium mb-2">{t('dashboard.startingUpTitle')}</h3>
-          <p className="text-sm text-(--color-text-secondary) mb-6 max-w-md mx-auto">
-            {t('dashboard.startingUpMessage')}
-          </p>
+      {vehicles.length > 0 && insurance.loading && (
+        <p role="status" className={insurance.retrying ? 'mb-4 text-sm text-(--color-text-secondary)' : 'sr-only'}>
+          {t('dashboard.insuranceLoading')}
+        </p>
+      )}
+      {vehicles.length > 0 && insurance.error && (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-(--color-border) bg-(--color-bg-card) px-4 py-3">
+          <p id="insurance-error" role="alert" className="text-sm">{t('dashboard.insuranceUnavailable')}</p>
           <button
             type="button"
-            onClick={handleRetryVehicles}
-            disabled={retryingVehicles}
-            aria-busy={retryingVehicles}
-            className="btn btn-primary disabled:opacity-60 disabled:cursor-wait"
+            className="btn btn-secondary scroll-my-24 focus-visible:ring-(--color-accent)"
+            aria-describedby="insurance-error"
+            onClick={insurance.retry}
           >
-            {t('dashboard.startingUpRetry')}
+            {t('common.retry')}
           </button>
         </div>
-      ) : vehicles.length === 0 ? (
+      )}
+
+      {/* Vehicles Grid */}
+      {retryGarage || (!fleet.loading && vehicles.length === 0 ? (
         <div className="bg-(--color-bg-card) rounded-xl border border-(--color-border) text-center py-16">
           <span className="text-6xl mb-4 block">🚗</span>
           <h3 className="text-lg font-medium mb-2">{t('dashboard.noVehicles')}</h3>
@@ -1073,6 +990,16 @@ export default function Dashboard() {
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
+          {fleet.loading && (
+            <div aria-hidden="true" className="overflow-hidden rounded-xl border border-(--color-border) bg-(--color-bg-card)">
+              <Skeleton className="aspect-16/10" />
+              <div className="p-4 space-y-3">
+                <Skeleton className="h-5 w-2/3" />
+                <Skeleton className="h-4 w-1/2" />
+                <Skeleton className="h-4 w-1/3" />
+              </div>
+            </div>
+          )}
           {vehicles.map((vehicle, index) => (
             <div
               key={vehicle.id}
@@ -1117,18 +1044,8 @@ export default function Dashboard() {
                 <>
                   {/* Vehicle Image */}
                   <div className="relative aspect-16/10 bg-(--color-bg-tertiary) overflow-hidden">
-                    {vehicle.photo_url || vehicle.photo ? (
-                      <img 
-                        src={vehicle.photo_url || vehicle.photo} 
-                        alt={vehicle.name}
-                        className="w-full h-full object-cover pointer-events-none"
-                        draggable={false}
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center bg-linear-to-br from-(--color-bg-secondary) to-(--color-bg-tertiary)">
-                        <span className="text-6xl opacity-30">🚗</span>
-                      </div>
-                    )}
+                    <DashboardPhoto vehicle={vehicle} priority={index === firstPhoto}
+                      className="pointer-events-none" />
                   </div>
                   
                   {/* Vehicle Info */}
@@ -1159,17 +1076,8 @@ export default function Dashboard() {
                 >
                   {/* Vehicle Image */}
                   <div className="relative aspect-16/10 bg-(--color-bg-tertiary) overflow-hidden">
-                    {vehicle.photo_url || vehicle.photo ? (
-                      <img 
-                        src={vehicle.photo_url || vehicle.photo} 
-                        alt={vehicle.name}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center bg-linear-to-br from-(--color-bg-secondary) to-(--color-bg-tertiary)">
-                        <span className="text-6xl opacity-30">🚗</span>
-                      </div>
-                    )}
+                    <DashboardPhoto vehicle={vehicle} priority={index === firstPhoto}
+                      className="group-hover:scale-105 transition-transform duration-500" />
                     
                     {/* Action Buttons Overlay */}
                     <div className="absolute top-2 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-all duration-300 translate-y-1 group-hover:translate-y-0">
@@ -1196,26 +1104,7 @@ export default function Dashboard() {
                       </button>
                     </div>
                     
-                    {/* Insurance Status Badges */}
-                    <div className="absolute bottom-2 left-2 flex items-center gap-1">
-                      {vehicleInsurance[vehicle.id]?.expiring ? (
-                        <div 
-                          className="flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500/90 backdrop-blur-xs text-white text-xs font-medium shadow-lg"
-                          title={`${t('dashboard.insuranceExpiring') || 'Insurance expiring'}: ${formatDate(vehicleInsurance[vehicle.id].expiring.end_date)}`}
-                        >
-                          <span className="material-icons-outlined text-sm">warning</span>
-                          <span className="hidden sm:inline">{t('dashboard.expiringSoon') || 'Expiring'}</span>
-                        </div>
-                      ) : vehicleInsurance[vehicle.id]?.active ? (
-                        <div 
-                          className="flex items-center gap-1 px-2 py-1 rounded-lg bg-green-500/90 backdrop-blur-xs text-white text-xs font-medium shadow-lg"
-                          title={t('dashboard.insuranceActive') || 'Insurance active'}
-                        >
-                          <span className="material-icons-outlined text-sm">verified_user</span>
-                          <span className="hidden sm:inline">{t('dashboard.insured') || 'Insured'}</span>
-                        </div>
-                      ) : null}
-                    </div>
+                    <InsuranceBadge badge={insurance.data?.get(vehicle.id)} />
                   </div>
                   
                   {/* Vehicle Info */}
@@ -1243,37 +1132,35 @@ export default function Dashboard() {
             </div>
           ))}
         </div>
-      )}
+      ))}
+    </>
+  )
 
-      {/* Coming up — unified "Due & Expiring" surface (F4), full-width above the feed.
-          Gated on having items so an all-caught-up fleet stays uncluttered. */}
-      {vehicles.length > 0 && (dueLoading || dueItems.length > 0) && (
-        <div className="mt-8">
-          <DueSoon
-            items={dueItems}
-            loading={dueLoading}
-            error={dueError}
-            t={t}
-            onDismiss={handleDismissDue}
-          />
-        </div>
-      )}
-
-      {/* Recent Transactions — full-width, below the garage */}
-      {vehicles.length > 0 && (
-        <div className="mt-8">
-          <RecentTransactions
-            transactions={recentTx}
-            loading={recentTxLoading}
-            error={recentTxError}
-            t={t}
-            formatCurrency={formatCurrency}
-          />
-        </div>
-      )}
+  const panels = {
+    fuel_prices: fuelPrices,
+    garage,
+    fleet_forecast: visible.fleet_forecast && (
+      <Suspense fallback={<p className="card" role="status">{t('common.loading')}</p>}>
+        <FleetForecast state={forecast} />
+      </Suspense>
+    ),
+    // A caught-up fleet needs no alert panel, but failed reads still need feedback.
+    due_soon: visible.due_soon && (fleet.loading || (vehicles.length > 0 && (due.loading || due.error || due.data?.length > 0))) && (
+      <DueSoon items={due.data} loading={fleet.loading || due.loading} error={due.error} t={t} onDismiss={handleDismissDue} />
+    ),
+    recent_transactions: visible.recent_transactions && (fleet.loading || vehicles.length > 0) && (
+      <RecentTransactions transactions={recent.data} loading={fleet.loading || recent.loading} error={recent.error}
+        t={t} formatCurrency={formatCurrency} />
+    ),
+  }
+  return (
+    <div className="p-4 lg:p-6 pb-24 lg:pb-6">
+      <LocationPrimingModal isOpen={visible.fuel_prices && fuel.consentPending} onConfirm={confirmLocation} onClose={fuel.deferLocation} />
+      <DashboardLayout layout={layout} panels={panels} retryGarage={retryGarage}
+        fleet={fleet} reordering={isReorderMode} onNeedVehicles={setRequestedVehicles} />
 
       {/* Drag Ghost for Touch Devices */}
-      {touchedVehicle && dragGhostPosition && (
+      {visible.garage && touchedVehicle && dragGhostPosition && (
         <div
           id="drag-ghost"
           className="fixed pointer-events-none z-50 transition-transform duration-75"
@@ -1295,18 +1182,7 @@ export default function Dashboard() {
             
             {/* Vehicle Image */}
             <div className="relative aspect-16/10 bg-(--color-bg-tertiary) overflow-hidden">
-              {touchedVehicle.photo_url || touchedVehicle.photo ? (
-                <img 
-                  src={touchedVehicle.photo_url || touchedVehicle.photo} 
-                  alt={touchedVehicle.name}
-                  className="w-full h-full object-cover"
-                  draggable={false}
-                />
-              ) : (
-                <div className="w-full h-full flex items-center justify-center bg-linear-to-br from-(--color-bg-secondary) to-(--color-bg-tertiary)">
-                  <span className="text-5xl opacity-30">🚗</span>
-                </div>
-              )}
+              <DashboardPhoto vehicle={touchedVehicle} priority />
             </div>
             
             {/* Vehicle Info */}

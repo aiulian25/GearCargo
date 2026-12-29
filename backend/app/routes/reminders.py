@@ -3,6 +3,8 @@ GearCargo - Reminders Routes
 """
 
 from app.services.vehicle_archive import active_vehicle_condition
+from app.services.maintenance_reminders import ScheduleConflict, reset_delivery, save_selection
+from app.utils import timeutils
 from app.services.mutations import mutation_endpoint, commit_mutation
 
 from datetime import datetime, date, timedelta, timezone
@@ -50,6 +52,25 @@ _INTEGER_FIELDS = {
     'recurrence_interval': 'frequency_value',
     'frequency_value': 'frequency_value',
 }
+
+
+DEFAULT_REMINDER_TYPE = 'custom'
+# The main Add Reminder form used to send its choice as `type`, with `tax` for
+# road tax. A request it queued offline may still arrive in that shape.
+LEGACY_TYPE_FIELD = 'type'
+LEGACY_TYPE_NAMES = {'tax': 'road_tax'}
+
+
+def _requested_type(data):
+    """The category a create request asks for. An unknown legacy value is not guessed at."""
+    if 'reminder_type' in data:
+        return data['reminder_type']
+    legacy = data.get(LEGACY_TYPE_FIELD)
+    if not isinstance(legacy, str):
+        return DEFAULT_REMINDER_TYPE
+    from app.services.domain_validation import ENUMS
+    canonical = LEGACY_TYPE_NAMES.get(legacy, legacy)
+    return canonical if canonical in ENUMS['reminder_type'] else DEFAULT_REMINDER_TYPE
 
 
 def _apply_repeat_interval(reminder, raw):
@@ -110,7 +131,8 @@ def get_reminders(current_user):
         elif status == 'dismissed':
             query = query.filter(Reminder.dismissed == True)
     
-    reminders = query.order_by(Reminder.due_date.asc()).paginate(
+    # The ID breaks ties, so rows sharing a date keep one place across pages.
+    reminders = query.order_by(Reminder.due_date.asc(), Reminder.id.asc()).paginate(
         page=page, per_page=per_page, error_out=False
     )
     
@@ -143,8 +165,7 @@ def create_reminder(current_user):
         return jsonify({'error': 'Title is required',
                         'message_key': REQUIRED_FIELD_KEY}), 400
 
-    # due_date is NOT NULL (models/reminder.py:22) — omitting it used to reach
-    # the flush as an IntegrityError 500.
+    # Only a selected maintenance occurrence can use mileage alone.
     if not data.get('due_date'):
         return jsonify({'error': 'Due date is required',
                         'message_key': REQUIRED_FIELD_KEY}), 400
@@ -168,7 +189,7 @@ def create_reminder(current_user):
         vehicle_id=vehicle_id,
         title=data['title'],
         description=data.get('description'),
-        reminder_type=data.get('reminder_type', 'custom'),
+        reminder_type=_requested_type(data),
         due_date=due_date,
         due_mileage=due_mileage,
         repeat_mileage=data.get('repeat_mileage'),
@@ -184,10 +205,7 @@ def create_reminder(current_user):
         notify_push=data.get('notify_push', data.get('notify_via_push', True)),
         notify_email=data.get('notify_email', data.get('notify_via_email', True)),
         # Calendar
-        calendar_sync=data.get('sync_to_calendar', False),
-        # Translations
-        title_translations=data.get('title_translations'),
-        description_translations=data.get('description_translations'),
+        calendar_sync=data.get('calendar_sync', data.get('sync_to_calendar', False)) is True,
     )
 
     # The reminder form sends 'notes' and 'repeat_interval' — map them to the
@@ -219,6 +237,19 @@ def create_reminder(current_user):
     }), 201
 
 
+@reminders_bp.route('/maintenance', methods=['POST'])
+@token_required
+@mutation_endpoint(Reminder)
+def schedule_maintenance(current_user):
+    """Save one selected proposal with a receipt in the reminder transaction."""
+    try:
+        row, outcome = save_selection(current_user.id, request.get_json(), timeutils.utc_today())
+    except ScheduleConflict as exc:
+        return jsonify(error=str(exc), code=exc.code), exc.status
+    commit_mutation()
+    return jsonify(reminder=row.to_dict(), outcome=outcome), 201 if outcome == 'created' else 200
+
+
 @reminders_bp.route('/<int:reminder_id>', methods=['GET'])
 @token_required
 def get_reminder(current_user, reminder_id):
@@ -231,7 +262,7 @@ def get_reminder(current_user, reminder_id):
     if not reminder:
         return jsonify({'error': 'Reminder not found'}), 404
     
-    return jsonify(reminder.to_dict())
+    return jsonify({**reminder.to_dict(), 'attachments': [document.to_dict() for document in reminder.documents]})
 
 
 @reminders_bp.route('/<int:reminder_id>', methods=['PUT'])
@@ -249,6 +280,9 @@ def update_reminder(current_user, reminder_id):
     
     data = request.get_json()
     
+    selected = reminder.maintenance_component is not None
+    if selected and reminder.vehicle.archived:
+        return jsonify(error='Restore this vehicle before editing maintenance.', code='VEHICLE_ARCHIVED'), 409
     old_schedule = (reminder.due_date, reminder.due_mileage)
 
     # F18 — request keys mapped to the REAL model columns. Aliases first,
@@ -265,18 +299,17 @@ def update_reminder(current_user, reminder_id):
         'notify_via_push': 'notify_push', 'notify_push': 'notify_push',
         'notify_via_email': 'notify_email', 'notify_email': 'notify_email',
         'sync_to_calendar': 'calendar_sync', 'calendar_sync': 'calendar_sync',
-        'title_translations': 'title_translations',
-        'description_translations': 'description_translations',
     }
 
     # Parsed up front so a rejected field cannot leave the earlier ones already
     # applied — the loop below used to mutate the reminder as it went (R4-11).
     try:
         parsed_columns = {}
-        # A falsy due_date stays a no-op, as before: the column is NOT NULL, and
-        # the edit form sends '' to mean "unchanged".
+        # An empty date on ordinary reminders continues to mean unchanged.
         if data.get('due_date'):
             parsed_columns['due_date'] = parse_iso_date(data['due_date'])
+        elif selected and 'due_date' in data:
+            parsed_columns['due_date'] = None
         for key, column in _INTEGER_FIELDS.items():
             if key in data:
                 parsed_columns[column] = parse_optional_int(data[key])
@@ -299,10 +332,16 @@ def update_reminder(current_user, reminder_id):
     if reminder.repeat_mileage is not None and (not reminder.recurring or not reminder.frequency or reminder.due_mileage is None):
         return jsonify({'error': 'Choose a repeat interval and a due mileage before setting a mileage interval.',
                         'message_key': 'reminderDelivery.intervalRequired'}), 400
+    if selected:
+        if reminder.due_date is None and (reminder.due_mileage is None or reminder.recurring):
+            return jsonify(error='Keep a due date for recurring reminders or set an odometer threshold.'), 400
+        if reminder.due_mileage is not None:
+            from app.services.maintenance import require_unit
+            require_unit(reminder.vehicle.distance_unit)
+        if db.session.is_modified(reminder, include_collections=False):
+            reminder.maintenance_basis = {**reminder.maintenance_basis, 'manual': True}
     if old_schedule != (reminder.due_date, reminder.due_mileage):
-        reminder.notification_state = {}
-        reminder.last_notified_at = None
-        reminder.mileage_notified = False
+        reset_delivery(reminder)
     if reminder.recurring and (old_schedule[0] != reminder.due_date or not reminder.recurrence_anchor_date):
         reminder.recurrence_anchor_date = reminder.due_date
 
@@ -327,7 +366,15 @@ def delete_reminder(current_user, reminder_id):
     if not reminder:
         return jsonify({'error': 'Reminder not found'}), 404
     
-    db.session.delete(reminder)
+    if reminder.maintenance_component and reminder.source_service_id:
+        # A hard delete would recreate this reminder on the next scheduler
+        # run. Keep the source link as the dismissal of this occurrence.
+        reminder.mark_dismissed()
+    else:
+        from app.routes.attachments import documents_deletion_requested, remove_attachments
+        if documents_deletion_requested():
+            remove_attachments(reminder.documents)
+        db.session.delete(reminder)
     commit_mutation()
     
     return jsonify({'message': 'Reminder deleted'})
@@ -397,6 +444,8 @@ def complete_reminder(current_user, reminder_id):
                 notify_days_before=reminder.notify_days_before,
                 notify_email=reminder.notify_email,
                 notify_push=reminder.notify_push,
+                # The next occurrence stays in, or out of, the calendar subscription.
+                calendar_sync=reminder.calendar_sync,
                 user_id=reminder.user_id,
                 vehicle_id=reminder.vehicle_id
             )

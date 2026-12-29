@@ -14,14 +14,17 @@ import os
 from pathlib import Path
 import re
 import stat
+import tarfile
 
 import pytest
+from PIL import Image
 from sqlalchemy import event, update
 from sqlalchemy.exc import OperationalError
 from werkzeug.datastructures import FileStorage
 
 from app import db
 from app.models import Vehicle
+from app.services import image_decoder, vehicle_photos
 from app.services.deletion import cleanup_pending
 
 PHOTO_ROUTE = '/api/vehicles/{vehicle_id}/photo'
@@ -160,9 +163,9 @@ def give_the_old_photo(vehicle_id, photo_folder):
     name_as_photo(vehicle_id, OLD_REFERENCE)
 
 
-def send_a_photo(client, headers, vehicle_id):
+def send_a_photo(client, headers, vehicle_id, content=NEW_PHOTO):
     return client.post(PHOTO_ROUTE.format(vehicle_id=vehicle_id), headers=headers, content_type=MULTIPART,
-                       data={PHOTO_FIELD: (BytesIO(NEW_PHOTO), UPLOAD_NAME, UPLOAD_TYPE)})
+                       data={PHOTO_FIELD: (BytesIO(content), UPLOAD_NAME, UPLOAD_TYPE)})
 
 
 def drop_the_photo(client, headers, vehicle_id):
@@ -316,3 +319,251 @@ def test_a_photo_the_cleanup_refuses_to_remove_cannot_be_dropped(
     answer = drop_the_photo(client, auth_headers(user.id), vehicle_id)
 
     assert_the_change_is_refused_with_the_reason(answer, vehicle_id, photo_folder)
+
+
+def real_png(size=(960, 480), orientation=1):
+    output = BytesIO()
+    exif = Image.Exif()
+    exif[274] = orientation
+    Image.new('RGB', size, 'green').save(output, 'PNG', exif=exif)
+    return output.getvalue()
+
+
+def backfill(app, *args):
+    return app.test_cli_runner().invoke(args=['backfill-vehicle-thumbnails', *args])
+
+
+def thumbnail_folder(photo_folder):
+    return photo_folder.parent / vehicle_photos.THUMBNAIL_FOLDER_NAME
+
+
+def file_snapshot(folder):
+    return {path: path.read_bytes() for path in folder.rglob('*') if path.is_file()}
+
+
+@pytest.mark.parametrize('size,orientation,expected', [
+    ((960, 480), 1, {'128': (128, 64), '640': (640, 320)}),
+    ((960, 480), 6, {'128': (64, 128), '640': (320, 640)}),
+    ((48, 96), 1, {'128': (48, 96), '640': (48, 96)}),
+])
+def test_signed_variants_preserve_original_and_display_size(
+        client, user, auth_headers, vehicle_id, photo_folder, size, orientation, expected):
+    headers = auth_headers(user.id)
+    content = real_png(size, orientation)
+    upload = send_a_photo(client, headers, vehicle_id, content)
+    assert upload.status_code == 200
+    variants = upload.json['photo_thumbnails']
+    assert set(variants) == set(expected)
+    with client.get(upload.json['photo_url']) as response:
+        assert response.data == content
+    for edge, url in variants.items():
+        public_path = url.split('?')[0]
+        path = thumbnail_folder(photo_folder) / Path(public_path).name
+        assert stat.S_IMODE(path.stat().st_mode) == PRIVATE_FILE_MODE
+        assert client.get(public_path).status_code == 403
+        assert client.get(url.replace('-' + edge + '.', '-other.')).status_code == 403
+        with client.get(url) as response:
+            assert response.status_code == 200
+            assert response.mimetype == 'image/webp'
+            assert response.cache_control.private
+            with Image.open(BytesIO(response.data)) as image:
+                assert image.format == 'WEBP'
+                assert image.size == expected[edge]
+                assert not image.getexif()
+    detail = client.get(f'/api/vehicles/{vehicle_id}', headers=headers).json
+    garage = client.get('/api/vehicles', headers=headers).json['vehicles']
+    for vehicle in [detail, garage[0]]:
+        assert vehicle['photo'] == vehicle['photo_url']
+        assert {k: v.split('?')[0] for k, v in vehicle['photo_thumbnails'].items()} == {
+            k: v.split('?')[0] for k, v in variants.items()}
+
+
+@pytest.mark.parametrize('failure', ['decoder', 'publish'])
+def test_thumbnail_failure_keeps_original_and_backfill_retries(
+        app, client, user, auth_headers, vehicle_id, photo_folder, monkeypatch, failure):
+    original = real_png()
+    publish = os.replace
+
+    def failed_decoder(source, stage):
+        (Path(stage) / '128.webp').write_bytes(b'incomplete output')
+        raise image_decoder.ImageDecodeError('decode failed')
+
+    def failed_publish(source, destination):
+        if Path(source).name == '640.webp':
+            raise OSError(errno.ENOSPC, 'disk full')
+        publish(source, destination)
+
+    with monkeypatch.context() as patch:
+        if failure == 'decoder':
+            patch.setattr(image_decoder, 'vehicle_thumbnails', failed_decoder)
+        else:
+            patch.setattr(os, 'replace', failed_publish)
+        answer = send_a_photo(client, auth_headers(user.id), vehicle_id, original)
+    assert answer.status_code == 200
+    assert answer.json['photo_thumbnails'] == {}
+    assert list(thumbnail_folder(photo_folder).iterdir()) == []
+    with client.get(answer.json['photo_url']) as response:
+        assert response.data == original
+    assert backfill(app).exit_code == 0
+    assert len(file_snapshot(thumbnail_folder(photo_folder))) == 2
+
+
+def test_missing_size_is_omitted_until_repaired_without_rewriting_other_size(
+        app, client, user, auth_headers, vehicle_id, photo_folder, monkeypatch):
+    headers = auth_headers(user.id)
+    upload = send_a_photo(client, headers, vehicle_id, real_png())
+    folder = thumbnail_folder(photo_folder)
+    small = next(folder.glob('*-128.webp'))
+    large = next(folder.glob('*-640.webp'))
+    stat_before = small.stat()
+    large.unlink()
+    with monkeypatch.context() as patch:
+        patch.setattr(image_decoder, 'vehicle_thumbnails', lambda *_: pytest.fail('decoder called on read'))
+        assert client.get(upload.json['photo_thumbnails']['640']).status_code == 404
+        car = client.get('/api/vehicles', headers=headers).json['vehicles'][0]
+        assert set(car['photo_thumbnails']) == {'128'}
+        assert car['photo_url']
+    assert 'Created 1 thumbnails' in backfill(app).output
+    assert large.exists()
+    assert (small.stat().st_ino, small.stat().st_mtime_ns) == (stat_before.st_ino, stat_before.st_mtime_ns)
+    monkeypatch.setattr(image_decoder, 'vehicle_thumbnails', lambda *_: pytest.fail('repeat decoded again'))
+    assert 'Created 0 thumbnails' in backfill(app).output
+
+
+def test_backfill_is_bounded_resumable_and_includes_archived_photos(app, user, vehicle_id, photo_folder):
+    assert 'Scanned 0' in backfill(app).output
+    photo_folder.mkdir(parents=True)
+    name_as_photo(vehicle_id, REFERENCE_TO_A_MISSING_FILE)
+    archived = Vehicle(user_id=user.id, name='Archived', photo=OLD_REFERENCE, archived=True)
+    db.session.add(archived)
+    db.session.commit()
+    (photo_folder / OLD_FILE_NAME).write_bytes(real_png())
+    assert backfill(app, '--limit', '101').exit_code == 2
+    failed = backfill(app, '--limit', '1')
+    assert failed.exit_code == 1
+    assert f'Continue with --after {vehicle_id}' in failed.output
+    assert not thumbnail_folder(photo_folder).exists()
+    result = backfill(app, '--limit', '1', '--after', str(vehicle_id))
+    assert result.exit_code == 0 and 'Continue' not in result.output
+    assert set(archived.to_dict()['photo_thumbnails']) == {'128', '640'}
+    (photo_folder / 'gone.png').write_bytes(real_png())
+    assert backfill(app, '--limit', '1').exit_code == 0
+    assert len(file_snapshot(thumbnail_folder(photo_folder))) == 4
+
+
+def test_backfill_does_not_republish_a_photo_removed_during_decode(
+        app, vehicle_id, photo_folder, monkeypatch):
+    photo_folder.mkdir(parents=True)
+    (photo_folder / OLD_FILE_NAME).write_bytes(real_png())
+    name_as_photo(vehicle_id, OLD_REFERENCE)
+    decode = image_decoder.vehicle_thumbnails
+
+    def remove_mid_decode(*args):
+        decode(*args)
+        vehicle_photos.remove(db.session.get(Vehicle, vehicle_id))
+
+    monkeypatch.setattr(image_decoder, 'vehicle_thumbnails', remove_mid_decode)
+    assert backfill(app).exit_code == 0
+    assert photo_named_by(vehicle_id) is None
+    assert photos_once_the_deletion_cleanup_has_run(photo_folder) == {}
+    assert list(thumbnail_folder(photo_folder).iterdir()) == []
+
+
+def test_refused_replacement_preserves_only_committed_files(
+        client, user, auth_headers, vehicle_id, photo_folder, database_refuses_photo_changes):
+    headers = auth_headers(user.id)
+    assert send_a_photo(client, headers, vehicle_id, real_png()).status_code == 200
+    old = photo_named_by(vehicle_id)
+    before = file_snapshot(photo_folder.parent)
+    assert len(before) == 3
+    database_refuses_photo_changes()
+    assert send_a_photo(client, headers, vehicle_id, real_png((128, 256))).status_code == 500
+    assert photo_named_by(vehicle_id) == old
+    db.session.rollback()
+    cleanup_pending()
+    assert file_snapshot(photo_folder.parent) == before
+
+
+def test_committed_replacement_and_removal_queue_both_sizes(
+        client, user, auth_headers, vehicle_id, photo_folder):
+    headers = auth_headers(user.id)
+    assert send_a_photo(client, headers, vehicle_id, real_png()).status_code == 200
+    old = file_snapshot(photo_folder.parent)
+    assert len(old) == 3
+    assert send_a_photo(client, headers, vehicle_id, real_png((128, 256))).status_code == 200
+    both = file_snapshot(photo_folder.parent)
+    assert len(both) == 6 and old.items() <= both.items()
+    photos_once_the_deletion_cleanup_has_run(photo_folder)
+    assert file_snapshot(photo_folder.parent) == {p: data for p, data in both.items() if p not in old}
+    assert drop_the_photo(client, headers, vehicle_id).status_code == 200
+    assert len(file_snapshot(photo_folder.parent)) == 3
+    photos_once_the_deletion_cleanup_has_run(photo_folder)
+    assert file_snapshot(photo_folder.parent) == {}
+
+
+def test_system_media_archive_skips_generated_and_staged_thumbnails(
+        client, user, auth_headers, vehicle_id, photo_folder):
+    from app.routes.backup import _add_directory_to_tar
+
+    assert send_a_photo(client, auth_headers(user.id), vehicle_id, real_png()).status_code == 200
+    original = Path(photo_named_by(vehicle_id)).name
+    stage = thumbnail_folder(photo_folder) / 'staging'
+    stage.mkdir()
+    (stage / '640.webp').write_bytes(b'incomplete')
+    stream = BytesIO()
+    with tarfile.open(fileobj=stream, mode='w') as output:
+        checksums = _add_directory_to_tar(output, str(photo_folder.parent), 'media/uploads')
+    assert set(checksums) == {f'media/uploads/vehicles/{original}'}
+    stream.seek(0)
+    with tarfile.open(fileobj=stream) as archive:
+        assert not any('vehicle-thumbnails' in item for item in archive.getnames())
+        assert archive.extractfile(f'media/uploads/vehicles/{original}').read() == real_png()
+
+
+def test_lost_commit_reply_does_not_unlink_the_committed_replacement(
+        client, user, auth_headers, vehicle_id, photo_folder, monkeypatch):
+    headers = auth_headers(user.id)
+    assert send_a_photo(client, headers, vehicle_id, real_png()).status_code == 200
+    old = file_snapshot(photo_folder.parent)
+    commit = db.session.commit
+
+    def disconnect_after_commit():
+        commit()
+        raise OperationalError('COMMIT', {}, RuntimeError('lost response'))
+
+    replacement = real_png((128, 256))
+    with monkeypatch.context() as patch:
+        patch.setattr(db.session, 'commit', disconnect_after_commit)
+        vehicle = db.session.get(Vehicle, vehicle_id)
+        with pytest.raises(OperationalError):
+            vehicle_photos.replace(vehicle, FileStorage(stream=BytesIO(replacement)), 'png')
+    reference = photo_named_by(vehicle_id)
+    assert photos_once_the_deletion_cleanup_has_run(photo_folder) == {reference: replacement}
+    current = file_snapshot(photo_folder.parent)
+    assert len(current) == 3 and old.keys().isdisjoint(current)
+    assert set(vehicle_photos.signed_thumbnails(reference)) == {'128', '640'}
+
+
+def test_inaccessible_and_empty_previews_never_break_garage_reads(
+        app, client, user, auth_headers, vehicle_id, photo_folder, monkeypatch):
+    headers = auth_headers(user.id)
+    assert send_a_photo(client, headers, vehicle_id, real_png()).status_code == 200
+    folder = thumbnail_folder(photo_folder)
+    large = next(folder.glob('*-640.webp'))
+    large.write_bytes(b'')
+    lstat = os.lstat
+
+    def unavailable(path, *args, **kwargs):
+        if str(path).endswith('-128.webp'):
+            raise PermissionError
+        return lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'lstat', unavailable)
+        response = client.get('/api/vehicles', headers=headers)
+    assert response.status_code == 200
+    car, = response.json['vehicles']
+    assert car['photo_thumbnails'] == {} and car['photo_url']
+    assert backfill(app).exit_code == 0
+    with Image.open(large) as image:
+        assert image.size == (640, 320)

@@ -73,6 +73,21 @@ def transcode_jpeg(source, destination):
     return _decode(source, destination, 'jpeg')
 
 
+def export_clean_image(source: str, destination: str) -> str:
+    """Write a shareable copy to a new private path and report its actual MIME type."""
+    result = _decode(source, destination, 'clean')
+    if result.get('format') == 'JPEG':
+        return 'image/jpeg'
+    if result.get('format') == 'PNG':
+        return 'image/png'
+    raise ImageDecodeError(_ERRORS['invalid_image'])
+
+
+def vehicle_thumbnails(source, destination_dir):
+    """Write both WebP sizes into a private staging directory in one decoder slot."""
+    _decode(source, destination_dir, 'vehicle_thumbnails')
+
+
 def image_for_ocr(source):
     from PIL import Image
     with TemporaryDirectory(prefix='gc-image-') as folder:

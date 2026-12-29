@@ -118,7 +118,10 @@ fi
 
 echo "[backup] Copying uploads"
 if [ -d "${UPLOADS_DIR}" ]; then
-    cp -a "${UPLOADS_DIR}/." "${temp_dir}/media/uploads/"
+    # Skip only the generated root directory, including in-progress backfills.
+    # Batch all other entries (even dotfiles) and propagate any copy failure.
+    find -H "${UPLOADS_DIR}" -mindepth 1 -maxdepth 1 ! \( -name 'vehicle-thumbnails' -type d \) \
+        -exec cp -a -t "${temp_dir}/media/uploads/" -- {} +
 else
     echo "[backup] WARNING: uploads dir not found: ${UPLOADS_DIR}"
 fi

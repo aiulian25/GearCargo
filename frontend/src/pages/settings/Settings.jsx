@@ -1,14 +1,22 @@
+import { incompleteCostLabel } from '../../utils/currencyFormat'
 import FinancialTotalsStatus from '../../components/ui/FinancialTotalsStatus'
 import { mutationOptions } from '../../utils/mutationProtocol'
 import { notifyPendingCleanup } from '../../utils/deletionFeedback'
 import { useState, useEffect, useRef } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { DISPLAY_VERSION } from '../../config/build'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAuth } from '../../contexts/AuthContext'
 import { useLanguage, useTranslation } from '../../contexts/LanguageContext'
 import { backupApi, vehicleApi, authApi, calendarApi, reportsApi, attachmentApi, pushApi } from '../../services/api'
+import { hasVehiclePhoto } from '../../utils/vehiclePhotos'
+import VehiclePhoto from '../../components/vehicles/VehiclePhoto'
 import CalendarSyncStatus from '../../components/settings/CalendarSyncStatus'
+import AlertPauseSwitch from '../../components/settings/AlertPauseSwitch'
+import SubscriptionReminders from '../../components/settings/SubscriptionReminders'
+import CalendarProviderSelect from '../../components/settings/CalendarProviderSelect'
+import { DISCONNECT_ALL, REMOVE_LOCALLY, removalPlan } from '../../utils/calendarSources'
+import { PUSH_TEST_ACCEPTED, PUSH_TEST_PARTIAL, pushTestMessageKey } from '../../utils/pushTest'
 import { usePushNotifications } from '../../hooks/usePushNotifications'
 import { useConfirm } from '../../components/ui/ConfirmDialog'
 import UserManagement from '../../components/admin/UserManagement'
@@ -19,6 +27,7 @@ import SecurityBlocking from '../../components/admin/SecurityBlocking'
 import TwoFactorSetup from '../../components/settings/TwoFactorSetup'
 import PasskeySettings from '../../components/settings/PasskeySettings'
 import BackupSettings from '../../components/settings/BackupSettings'
+import ReportChargingSummary from '../../components/settings/ReportChargingSummary'
 import ReportSharePreview from '../../components/settings/ReportSharePreview'
 import IntegrationSettings from '../../components/settings/IntegrationSettings'
 import PrivacyPolicy from '../../components/settings/PrivacyPolicy'
@@ -179,9 +188,16 @@ const SettingsIcons = {
 export default function Settings() {
   const { formatDate, formatDateTime } = useDateFormat()
   const navigate = useNavigate()
+  const location = useLocation()
+  useEffect(() => {
+    if (location.hash !== '#offline-changes') return
+    const panel = document.getElementById('offline-changes')
+    panel?.focus({ preventScroll: true })
+    panel?.scrollIntoView({ block: 'start', behavior: 'instant' })
+  }, [location])
   const { theme, setTheme } = useTheme()
   const { user, logout, refreshUser } = useAuth()
-  const { language, setLanguage, currency, languageNames, supportedLanguages, formatCurrency } = useLanguage()
+  const { language, setLanguage, pendingLanguage, failedLanguage, currency, languageNames, supportedLanguages, formatCurrency } = useLanguage()
   const { t } = useTranslation()
   const confirm = useConfirm()
   
@@ -211,6 +227,7 @@ export default function Settings() {
   // Email notification settings
   const [emailSettings, setEmailSettings] = useState({
     notifications_enabled: true,
+    alerts_paused: false,
     notification_email: '',
     email_insurance_alerts: true,
     email_tax_alerts: true,
@@ -239,6 +256,7 @@ export default function Settings() {
   const [showPrivacyPolicy, setShowPrivacyPolicy] = useState(false)
   const [showTermsOfService, setShowTermsOfService] = useState(false)
   const [archivedVehicles, setArchivedVehicles] = useState([])
+  const firstArchivedPhoto = archivedVehicles.findIndex(hasVehiclePhoto)
   const [loadingArchived, setLoadingArchived] = useState(false)
   
   // Calendar sync settings
@@ -255,6 +273,8 @@ export default function Settings() {
     sources: [],
   })
   const [selectedCalendarSourceId, setSelectedCalendarSourceId] = useState('')
+  // The sources stored on the server, as last loaded or saved.
+  const [savedCalendarSourceIds, setSavedCalendarSourceIds] = useState([])
   const [calendarProviders, setCalendarProviders] = useState([])
   const [calendarLoading, setCalendarLoading] = useState(false)
   const [calendarTesting, setCalendarTesting] = useState(false)
@@ -279,6 +299,7 @@ export default function Settings() {
     month: new Date().getMonth() + 1,
   })
   const [reportPreview, setReportPreview] = useState(null)
+  const [reportLoadFailed, setReportLoadFailed] = useState(false)
   const reportPreviewRequest = useRef(0)
   const [reportLoading, setReportLoading] = useState(false)
   const [reportGenerating, setReportGenerating] = useState(false)
@@ -425,6 +446,7 @@ export default function Settings() {
           sources,
         }))
         setSelectedCalendarSourceId(firstSource?.id || '')
+        setSavedCalendarSourceIds(sources.map(source => source.id))
         setCalendarProviders(providersRes.data.providers || [])
       } catch (error) {
         console.error('Failed to fetch calendar settings:', error)
@@ -438,6 +460,7 @@ export default function Settings() {
     if (showReportsSection && reportVehicles.length === 0) {
       const fetchReportData = async () => {
         setReportLoading(true)
+        setReportLoadFailed(false)
         try {
           const [vehiclesRes, periodsRes] = await Promise.all([
             vehicleApi.getAll(),
@@ -454,6 +477,7 @@ export default function Settings() {
           }))
         } catch (error) {
           console.error('Failed to fetch report data:', error)
+          setReportLoadFailed(true)
         } finally {
           setReportLoading(false)
         }
@@ -595,12 +619,15 @@ export default function Settings() {
   }
 
   const handleTestNotification = async () => {
-    const success = await sendTestNotification()
-    if (success) {
-      toast.success(t('settings.testNotificationSent') || 'Test notification sent!')
-    } else {
+    const result = await sendTestNotification()
+    if (!result) {
       toast.error(t('settings.testNotificationFailed') || 'Failed to send test notification')
+      return
     }
+    const text = t(pushTestMessageKey(result.outcome), { sent: result.sent, total: result.total })
+    if (result.outcome === PUSH_TEST_ACCEPTED) toast.success(text)
+    else if (result.outcome === PUSH_TEST_PARTIAL) toast(text)
+    else toast.error(text)
   }
   
   // Email notification handlers
@@ -617,6 +644,7 @@ export default function Settings() {
           : (t('settings.emailAlertsDisabled') || 'Email alerts disabled')
         )
       }
+      if (field === 'alerts_paused') toast.success(t(value ? 'settings.alertsPaused' : 'settings.alertsResumed'))
     } catch (error) {
       console.error('Failed to update email settings:', error)
       // Revert on error
@@ -756,19 +784,32 @@ export default function Settings() {
     })
   }
 
-  const removeCalendarSource = (sourceId) => {
-    updateCalendarSources((sources) => {
-      if (sources.length <= 1) {
-        const fallback = createEmptyCalendarSource(1)
-        setSelectedCalendarSourceId(fallback.id)
-        return [fallback]
+  const removeCalendarSource = async (sourceId) => {
+    const plan = removalPlan(calendarSettings.sources || [], sourceId, savedCalendarSourceIds)
+    if (plan.kind === REMOVE_LOCALLY) {
+      updateCalendarSources(() => plan.sources)
+      if (!plan.sources.find(source => source.id === selectedCalendarSourceId)) {
+        setSelectedCalendarSourceId(plan.sources[0]?.id || '')
       }
-      const next = sources.filter(source => source.id !== sourceId)
-      if (!next.find(source => source.id === selectedCalendarSourceId)) {
-        setSelectedCalendarSourceId(next[0]?.id || '')
-      }
-      return next
-    })
+      return
+    }
+    // The last stored calendar: nothing changes, here or on the server, until this is confirmed.
+    if (!window.confirm(t('settings.disconnectLastCalendarConfirm'))) return
+    setCalendarLoading(true)
+    try {
+      const response = await calendarApi.updateSettings(DISCONNECT_ALL)
+      setCalendarSettings(prev => ({ ...prev, ...response.data, sources: [], enabled: false, password: '' }))
+      setSavedCalendarSourceIds([])
+      setSelectedCalendarSourceId('')
+      setAvailableCalendars([])
+      toast.success(t('settings.calendarDisconnected'))
+    } catch (error) {
+      console.error('Failed to disconnect the calendar:', error)
+      const messageKey = error.response?.data?.message_key
+      toast.error((messageKey ? t(messageKey) : null) || error.response?.data?.error || t('settings.calendarSettingsFailed'))
+    } finally {
+      setCalendarLoading(false)
+    }
   }
   
   const handleSaveCalendarSettings = async () => {
@@ -792,6 +833,7 @@ export default function Settings() {
 
       const savedSources = response.data?.sources || []
       setCalendarSettings(prev => ({ ...prev, ...response.data, sources: savedSources, password: '' }))
+      setSavedCalendarSourceIds(savedSources.map(source => source.id))
       if (savedSources.length && !savedSources.find(source => source.id === selectedCalendarSourceId)) {
         setSelectedCalendarSourceId(savedSources[0].id)
       }
@@ -919,6 +961,7 @@ export default function Settings() {
   
   const handlePreviewReport = async () => {
     const requestId = ++reportPreviewRequest.current
+    setReportPreview(null)
     setReportLoading(true)
     try {
       const data = {
@@ -930,6 +973,7 @@ export default function Settings() {
       const response = await reportsApi.preview(data)
       if (requestId === reportPreviewRequest.current) setReportPreview(response.data)
     } catch (error) {
+      if (requestId !== reportPreviewRequest.current) return
       console.error('Failed to preview report:', error)
       toast.error(t('settings.reportPreviewFailed') || 'Failed to load report preview')
     } finally {
@@ -1248,18 +1292,30 @@ export default function Settings() {
               <button
                 key={lang}
                 onClick={() => setLanguage(lang)}
+                aria-pressed={language === lang}
                 className={`flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium transition-all ${
                   language === lang
                     ? 'bg-(--color-accent) text-white shadow-md'
                     : 'bg-(--color-bg-tertiary) text-(--color-text-secondary) hover:bg-(--color-bg-tertiary)/80'
                 }`}
               >
-                <span>{languageNames[lang]?.flag}</span>
-                <span>{languageNames[lang]?.native}</span>
+                <span aria-hidden="true">{languageNames[lang].flag}</span>
+                <span lang={lang}>{languageNames[lang].native}</span>
               </button>
             ))}
           </div>
           
+          {pendingLanguage && (
+            <p role="status" className="text-sm text-(--color-text-secondary)">
+              {t('settings.languageLoading', { language: languageNames[pendingLanguage].native })}
+            </p>
+          )}
+          {failedLanguage && (
+            <p role="alert" className="text-sm text-red-700 dark:text-red-400">
+              {t('settings.languageLoadError', { language: languageNames[failedLanguage].native })}
+            </p>
+          )}
+
           {/* Currency Display */}
           <div className="flex items-center justify-between py-2 border-t border-(--color-border) mt-2 pt-3">
             <div className="flex items-center gap-3">
@@ -1368,6 +1424,8 @@ export default function Settings() {
               </label>
             </div>
           </div>
+          <AlertPauseSwitch paused={!!emailSettings.alerts_paused}
+            onChange={paused => handleEmailSettingChange('alerts_paused', paused)} />
         </div>
       </div>
 
@@ -1765,7 +1823,7 @@ export default function Settings() {
             <div className="text-left">
               <h3 className="text-sm font-medium">{t('settings.calendarSync') || 'Calendar Sync'}</h3>
               <p className="text-2xs text-(--color-text-muted)">
-                {t('settings.calendarSyncDesc') || 'Sync entries to Google Calendar, Nextcloud, etc.'}
+                {t('settings.calendarSyncDesc')}
               </p>
             </div>
           </div>
@@ -1836,8 +1894,8 @@ export default function Settings() {
                         </label>
                         <button
                           onClick={() => removeCalendarSource(source.id)}
-                          className="px-2 py-1 text-xs text-red-500 hover:bg-red-500/10 rounded-sm shrink-0"
-                          disabled={(calendarSettings.sources || []).length <= 1}
+                          className="px-2 py-1 text-xs text-red-500 hover:bg-red-500/10 rounded-sm shrink-0 disabled:opacity-50"
+                          disabled={calendarLoading}
                         >
                           {t('settings.removeSource') || 'Remove'}
                         </button>
@@ -1864,20 +1922,8 @@ export default function Settings() {
 
               {/* Provider Selection */}
               <div>
-                <label htmlFor="calendar-source-provider" className="block text-sm font-medium mb-2">
-                  {t('settings.calendarProvider') || 'Calendar Provider'}
-                </label>
-                <select
-                  id="calendar-source-provider"
-                  value={selectedCalendarSource.provider || ''}
-                  onChange={(e) => handleCalendarProviderChange(e.target.value)}
-                  className="w-full bg-(--color-bg-tertiary) border border-(--color-border) rounded-lg px-3 py-2 text-sm"
-                >
-                  <option value="">{t('settings.selectProvider') || 'Select a provider...'}</option>
-                  {calendarProviders.map(provider => (
-                    <option key={provider.id} value={provider.id}>{provider.name}</option>
-                  ))}
-                </select>
+                <CalendarProviderSelect providers={calendarProviders} value={selectedCalendarSource.provider}
+                  onChange={handleCalendarProviderChange} />
               </div>
               
               {/* Setup Guide */}
@@ -1931,7 +1977,7 @@ export default function Settings() {
                     type="text"
                     value={selectedCalendarSource.username || ''}
                     onChange={(e) => handleCalendarSettingChange('username', e.target.value)}
-                    placeholder={selectedCalendarSource.provider === 'google' ? 'your.email@gmail.com' : 'username'}
+                    placeholder="username"
                     className="w-full bg-(--color-bg-tertiary) border border-(--color-border) rounded-lg px-3 py-2 text-sm"
                   />
                 </div>
@@ -1941,10 +1987,7 @@ export default function Settings() {
               {selectedCalendarSource.provider && (
                 <div>
                   <label htmlFor="calendar-source-password" className="block text-sm font-medium mb-2">
-                    {selectedCalendarSource.provider === 'google' 
-                      ? (t('settings.googleAppPassword') || 'App Password (16 characters)')
-                      : (t('settings.calendarPassword') || 'Password / App Password')
-                    }
+                    {t('settings.calendarPassword') || 'Password / App Password'}
                   </label>
                   <input
                     id="calendar-source-password"
@@ -2050,6 +2093,7 @@ export default function Settings() {
                 <p className="text-2xs text-(--color-text-muted) mb-3">
                   {t('calendar.subscribeHint') || 'Read-only feed of your GearCargo events. Link is valid for 90 days.'}
                 </p>
+                <SubscriptionReminders />
 
                 {!feedUrl ? (
                   <button
@@ -2136,6 +2180,7 @@ export default function Settings() {
       <div className="card mb-4">
         <button
           onClick={() => setShowReportsSection(!showReportsSection)}
+          aria-expanded={showReportsSection}
           className="w-full flex items-center justify-between"
         >
           <div className="flex items-center gap-3">
@@ -2156,8 +2201,10 @@ export default function Settings() {
         
         {showReportsSection && (
           <div className="mt-4 pt-4 border-t border-(--color-border)">
-            {reportLoading && reportVehicles.length === 0 ? (
-              <div className="flex items-center justify-center py-4">
+            {reportLoadFailed ? (
+              <p role="alert" className="text-sm">{t('chargingReport.loadFailed')}</p>
+            ) : reportLoading && reportVehicles.length === 0 ? (
+              <div role="status" aria-label={t('common.loading')} className="flex items-center justify-center py-4">
                 <svg className="animate-spin h-5 w-5 text-(--color-accent)" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
                   <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
                   <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
@@ -2179,7 +2226,8 @@ export default function Settings() {
                     <option value="all">{t('settings.allVehicles') || 'All Vehicles'}</option>
                     {reportVehicles.map(vehicle => (
                       <option key={vehicle.id} value={vehicle.id}>
-                        {vehicle.make} {vehicle.model} {vehicle.license_plate ? `(${vehicle.license_plate})` : ''}
+                        {vehicle.name || [vehicle.make, vehicle.model].filter(Boolean).join(' ') || '#' + vehicle.id}
+                        {vehicle.license_plate ? ` (${vehicle.license_plate})` : ''}
                       </option>
                     ))}
                   </select>
@@ -2247,6 +2295,8 @@ export default function Settings() {
                 {/* Preview Button */}
                 <button
                   onClick={handlePreviewReport}
+                  aria-busy={reportLoading}
+                  aria-live="polite"
                   disabled={reportLoading || reportVehicles.length === 0}
                   className="w-full bg-(--color-bg-tertiary) border border-(--color-border) rounded-lg px-4 py-2 text-sm font-medium hover:bg-(--color-bg-secondary) disabled:opacity-50"
                 >
@@ -2280,6 +2330,12 @@ export default function Settings() {
                           <span className="text-(--color-text-muted)">⛽ {t('nav.fuel') || 'Fuel'}:</span>
                           <span>{reportPreview.entry_counts?.fuel || 0}</span>
                         </div>
+                        {reportPreview.entry_counts?.charging > 0 && (
+                          <div className="flex justify-between gap-2">
+                            <span className="text-(--color-text-muted)">{t('financial.charging')}</span>
+                            <span>{reportPreview.entry_counts.charging}</span>
+                          </div>
+                        )}
                         <div className="flex justify-between">
                           <span className="text-(--color-text-muted)">🔧 {t('settings.service') || 'Service'}:</span>
                           <span>{reportPreview.entry_counts?.service || 0}</span>
@@ -2307,12 +2363,16 @@ export default function Settings() {
                       </div>
                     </div>
                     
+                    <ReportChargingSummary preview={reportPreview} />
+
                     {/* Total cost */}
                     <div className="pt-2 border-t border-(--color-border)">
                       <div className="flex items-center justify-between">
                         <span className="text-sm font-medium">{t('settings.totalCost') || 'Total Cost'}:</span>
                         <span className="text-lg font-bold text-(--color-accent)">
-                          {formatCurrency(reportPreview.totals?.grand_total, { currency: reportPreview.currency })}
+                          {incompleteCostLabel(t, reportPreview.totals?.grand_total, reportPreview) ?? formatCurrency(reportPreview.totals?.grand_total, {
+                            currency: reportPreview.currency, decimals: reportPreview.entry_counts?.charging ? 2 : undefined,
+                          })}
                         </span>
                       </div>
                     </div>
@@ -2357,7 +2417,7 @@ export default function Settings() {
                       </p>
                     </div>
 
-                    <ReportSharePreview preview={reportPreview} />
+                    <ReportSharePreview preview={reportPreview} showStatus={false} />
 
                     <div className="flex items-end gap-2">
                       <div className="flex-1">
@@ -2599,7 +2659,7 @@ export default function Settings() {
               </div>
             ) : (
               <div className="space-y-3">
-                {archivedVehicles.map(vehicle => (
+                {archivedVehicles.map((vehicle, index) => (
                   <div 
                     key={vehicle.id} 
                     className="flex items-center gap-3 p-3 rounded-lg bg-(--color-bg-tertiary) cursor-pointer hover:bg-(--color-bg-tertiary)/80 transition-colors"
@@ -2607,15 +2667,13 @@ export default function Settings() {
                   >
                     {/* Vehicle photo or icon */}
                     <div className="w-12 h-12 rounded-lg bg-(--color-bg-primary) flex items-center justify-center overflow-hidden shrink-0">
-                      {vehicle.photo ? (
-                        <img 
-                          src={vehicle.photo} 
-                          alt={vehicle.name} 
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <span className="text-(--color-text-muted)">{SettingsIcons.car}</span>
-                      )}
+                      <VehiclePhoto
+                        vehicle={vehicle}
+                        size={48}
+                        priority={index === firstArchivedPhoto}
+                        className="w-full h-full object-cover"
+                        fallback={<span className="text-(--color-text-muted)">{SettingsIcons.car}</span>}
+                      />
                     </div>
                     
                     {/* Vehicle info */}

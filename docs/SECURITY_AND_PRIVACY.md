@@ -159,6 +159,17 @@ The unsubscribe link in each email only asks: opening it, as a mail scanner does
 changes nothing. Notifications go off on its POST, from the page's button or from a
 mail client's RFC 8058 one-click request (`List-Unsubscribe-Post`); the token in
 the link authorizes it, without cookies or a CSRF token.
+
+**E-mail, push and the pause are separate.** The e-mail switch in Settings and the
+unsubscribe link stop e-mail alerts only. Push follows each device's own push
+switch. **Pause all alerts** stops reminder, due-date, report and backup alerts on
+both channels, is checked again when a queued notice is delivered, and works on a
+server without mail and on a device without push permission. Sign-in security
+and account e-mails are not paused. The pause belongs to this installation: a
+personal backup does not carry it. Earlier releases used the e-mail switch for
+everything, so an account that had it off is paused by the upgrade and stays
+quiet until its owner resumes alerts; resuming brings push back and leaves
+e-mail off until its own switch is turned on.
 [Token tests](../backend/tests/test_verification_token_hashing.py) exercise custom
 address verification; [unsubscribe-token tests](../backend/tests/test_unsubscribe_token_hashing.py)
 cover token storage/replay, not every email-client behavior.

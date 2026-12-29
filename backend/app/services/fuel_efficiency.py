@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from itertools import groupby
 from operator import attrgetter
 
+from app.models.fuel import is_pending_electric
 from app.utils.entryparse import INT32_MAX
 
 # A memory/flush bound, never a limit on the history considered.
@@ -34,6 +35,7 @@ ODOMETER_REGRESSION = 'odometer_regression'
 ODOMETER_MISSING = 'odometer_missing'
 ODOMETER_INVALID = 'odometer_invalid'
 VOLUME_INVALID = 'volume_invalid'
+PENDING_ELECTRIC = 'pending_electric'
 DISTANCE_UNIT_UNKNOWN = 'distance_unit_unknown'
 
 ODOMETER_REGRESSION_MESSAGE = (
@@ -179,6 +181,12 @@ def measure_fills(entries, unit):
     pending_liters = 0.0
     for entry in entries:
         previous_odometer = anchor_odometer
+        if is_pending_electric(getattr(entry, 'fuel_type', None)):
+            # Neither the original unit nor the meaning of the tank flag
+            # is known. A later liquid full tank must establish a new anchor.
+            anchor_odometer, pending_liters = None, 0.0
+            yield entry, FuelMeasurement(None, None, PENDING_ELECTRIC, previous_odometer)
+            continue
         liters = _measurable_liters(entry.liters)
         odometer = entry.odometer
         if liters is None:
@@ -217,32 +225,73 @@ def measurement_warnings(measurement):
              'message': ODOMETER_REGRESSION_MESSAGE.format(previous=previous_odometer)}]
 
 
-def measurement_statuses(user_id, vehicle_ids):
-    """{entry_id: status} from one ordered read of the listed vehicles' complete histories.
-
-    A status can depend on an anchor far back, so a page is never measured on its own.
-    """
+def _status_history(user_id, positions):
+    """Read each vehicle from its preceding full tank through its last requested fill."""
+    from datetime import date
+    from sqlalchemy import Date, Integer, column, func, select, tuple_, values
     from app import db
-    from app.models import FuelEntry, Vehicle
+    from app.models import Entry, FuelEntry, Vehicle
+    from app.utils.entryparse import INT32_LIMITS
 
-    if not vehicle_ids:
+    bounds = values(
+        column('vehicle_id', Integer), column('first_day', Date), column('first_id', Integer),
+        column('last_day', Date), column('last_id', Integer),
+    ).data([(vid, *min(points), *max(points)) for vid, points in positions.items()]).cte('bounds')
+    b = bounds.c
+    # Both parts of the date/ID index belong to entries, not its fuel subtype.
+    position = tuple_(Entry.date, Entry.id)
+    previous = (
+        select(Entry.id).select_from(FuelEntry)
+        .where(Entry.user_id == user_id, Entry.vehicle_id == b.vehicle_id,
+               position < tuple_(b.first_day, b.first_id), FuelEntry.full_tank.is_(True),
+               Entry.odometer.between(0, INT32_MAX), FuelEntry.liters >= 0)
+        .order_by(Entry.date.desc(), Entry.id.desc()).limit(1).correlate(bounds).scalar_subquery()
+    )
+    # Resolve the backward seek once per vehicle in the same snapshot as the
+    # walk. Without an anchor, include the entire prefix, however long it is.
+    anchor = Entry.__table__.alias('anchor')
+    windows = (
+        select(b.vehicle_id, Vehicle.distance_unit, b.last_day, b.last_id,
+               func.coalesce(anchor.c.date, date.min).label('start_day'),
+               func.coalesce(anchor.c.id, INT32_LIMITS[0]).label('start_id'))
+        .select_from(bounds).join(Vehicle, Vehicle.id == b.vehicle_id)
+        .outerjoin(anchor, anchor.c.id == previous)
+        .where(Vehicle.user_id == user_id).cte('windows').prefix_with('MATERIALIZED')
+    )
+    w = windows.c
+    # The explicit date range helps PostgreSQL choose indexed fuel lookups
+    # instead of scanning the subtype table. The tuples handle same-day ties.
+    return db.session.execute(
+        select(Entry.id, Entry.vehicle_id, Entry.odometer, FuelEntry.liters,
+               FuelEntry.full_tank, FuelEntry.fuel_type, w.distance_unit)
+        .select_from(FuelEntry).join(windows, Entry.vehicle_id == w.vehicle_id)
+        .where(Entry.user_id == user_id, Entry.date.between(w.start_day, w.last_day),
+               position >= tuple_(w.start_day, w.start_id), position <= tuple_(w.last_day, w.last_id))
+        .order_by(Entry.vehicle_id, Entry.date, Entry.id)
+    )
+
+
+def measurement_statuses(user_id, entries):
+    """Return only requested statuses, walking intervening fills and resets in order."""
+    positions = {}
+    requested = set()
+    for entry in entries:
+        positions.setdefault(entry.vehicle_id, []).append(_position(entry))
+        requested.add(entry.id)
+    if not requested:
         return {}
-    # ponytail: re-walks complete histories on every read; persist or cache statuses if list latency matters.
-    rows = db.session.query(
-        FuelEntry.id, FuelEntry.vehicle_id, FuelEntry.odometer, FuelEntry.liters,
-        FuelEntry.full_tank, Vehicle.distance_unit,
-    ).join(Vehicle, Vehicle.id == FuelEntry.vehicle_id).filter(
-        FuelEntry.user_id == user_id, Vehicle.user_id == user_id, FuelEntry.vehicle_id.in_(vehicle_ids),
-    ).order_by(FuelEntry.vehicle_id, FuelEntry.date, FuelEntry.id)
+
+    rows = _status_history(user_id, positions)
     statuses = {}
     for (_, unit), history in groupby(rows, key=attrgetter('vehicle_id', 'distance_unit')):
         for row, measurement in measure_fills(history, unit):
-            statuses[row.id] = measurement.status
+            if row.id in requested:
+                statuses[row.id] = measurement.status
     return statuses
 
 
-def weighted_efficiency_query(*filters):
-    """Distance-weighted canonical L/100km across known vehicle units, in SQL."""
+def _weighted_totals(*filters):
+    """Share measured-window filters and kilometre weights across both reads."""
     from app import db
     from app.models import FuelEntry, Vehicle
     from sqlalchemy import case, func
@@ -251,17 +300,36 @@ def weighted_efficiency_query(*filters):
     km = FuelEntry.trip_distance * case(
         (Vehicle.distance_unit.in_(('miles', 'mi')), float(KM_PER_MILE)),
         (Vehicle.distance_unit == 'km', 1.0), else_=None)
-    numerator, denominator = db.session.query(
+    return db.session.query(
         func.sum(FuelEntry.fuel_efficiency * km), func.sum(km)
     ).join(Vehicle).filter(
-        *filters, FuelEntry.fuel_efficiency.isnot(None),
+        *filters, ~FuelEntry.pending_electric, FuelEntry.fuel_efficiency.isnot(None),
         FuelEntry.fuel_efficiency >= 0, FuelEntry.trip_distance > 0,
-    ).one()
+    )
+
+
+def weighted_efficiency_query(*filters):
+    """Distance-weighted canonical L/100km across known vehicle units, in SQL."""
+    numerator, denominator = _weighted_totals(*filters).one()
     return float(numerator / denominator) if denominator else None
+
+
+def weighted_efficiency_by_vehicle(user_id, vehicle_ids):
+    """One L/100km result per requested active vehicle with measured distance."""
+    from app.models import FuelEntry, Vehicle
+
+    if not vehicle_ids:
+        return {}
+    rows = _weighted_totals(
+        FuelEntry.user_id == user_id, Vehicle.user_id == user_id,
+        Vehicle.archived.is_(False), FuelEntry.vehicle_id.in_(vehicle_ids),
+    ).add_columns(FuelEntry.vehicle_id).group_by(FuelEntry.vehicle_id)
+    return {vid: float(total / km) for total, km, vid in rows if km}
 
 
 def weighted_efficiency(entries):
     """Single-vehicle subsets have a common distance unit; its factor cancels."""
-    usable = [e for e in entries if e.fuel_efficiency is not None and e.trip_distance and e.trip_distance > 0]
+    usable = [e for e in entries if e.fuel_efficiency is not None and e.trip_distance and e.trip_distance > 0
+              and not is_pending_electric(getattr(e, 'fuel_type', None))]
     distance = sum(e.trip_distance for e in usable)
     return sum(e.fuel_efficiency * e.trip_distance for e in usable) / distance if distance else None

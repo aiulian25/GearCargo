@@ -3,6 +3,8 @@ GearCargo - Service Entry Routes
 """
 
 from app.services.vehicle_archive import active_vehicle_condition
+from app.services.maintenance_reminders import lock_vehicle, reconcile_vehicle, unclaimed_followup
+from app.utils import timeutils
 from app.services.mutations import mutation_endpoint, commit_mutation
 
 from datetime import datetime, date, timezone
@@ -11,9 +13,10 @@ from sqlalchemy import func
 from sqlalchemy.orm import selectinload
 
 from app import db
-from app.models import Vehicle, ServiceEntry
+from app.models import Vehicle, ServiceEntry, Reminder
 from app.models.service import VALID_SERVICE_TYPES
 from app.routes.auth import token_required
+from app.routes.reviewed_receipt import expense_source
 from app.utils.entryparse import (
     InvalidFieldError,
     invalid_field_response,
@@ -70,7 +73,7 @@ def get_service_entries(current_user):
     # R4-15: batch the attachments the rows serialize — one query for the
     # page instead of one per entry.
     entries = query.options(selectinload(ServiceEntry.attachments)) \
-        .order_by(ServiceEntry.date.desc()).paginate(
+        .order_by(ServiceEntry.date.desc(), ServiceEntry.id.desc()).paginate(
         page=page, per_page=per_page, error_out=False
     )
     
@@ -88,15 +91,14 @@ def get_service_entries(current_user):
 def create_service_entry(current_user):
     """Create a new service entry."""
     data = request.get_json()
-    
-    vehicle = Vehicle.query.filter_by(
-        id=data.get('vehicle_id'),
-        user_id=current_user.id
-    ).first()
-    
-    if not vehicle:
-        return jsonify({'error': 'Vehicle not found'}), 404
-    
+    vehicle, receipt, error = expense_source(current_user.id, data)
+    if error:
+        return error
+
+    vehicle = lock_vehicle(current_user.id, vehicle.id)
+    if not vehicle or vehicle.archived:
+        return jsonify(error='Restore this vehicle before logging work.', code='VEHICLE_ARCHIVED'), 409
+
     # Handle multi-select service_types (array) with legacy service_type (string) fallback
     service_types_list = data.get('service_types') or []
     if not isinstance(service_types_list, list):
@@ -107,7 +109,7 @@ def create_service_entry(current_user):
         service_types_list = [data['service_type']]
     
     # Validate: filter to known types, require at least one
-    service_types_list = [t for t in service_types_list if t in VALID_SERVICE_TYPES]
+    service_types_list = [t for t in service_types_list if isinstance(t, str) and t in VALID_SERVICE_TYPES]
     if not service_types_list:
         return jsonify({'error': 'At least one valid service type is required'}), 400
     
@@ -150,10 +152,17 @@ def create_service_entry(current_user):
         currency = parse_currency_code(data.get('currency') or current_user.chosen_currency)
 
         # Explicit total wins; otherwise the parts and labour add up to it.
-        raw_amount = data.get('total_cost') or data.get('cost') or data.get('amount')
-        amount = parse_amount(raw_amount) if raw_amount else 0.0
-        if not amount:
-            amount = (labor_cost or 0) + (parts_cost or 0)
+        if receipt is not None:
+            # A reviewed invoice may include tax, discounts and other charges.
+            # Its confirmed total must never fall back to a partial breakdown.
+            amount = parse_amount(data.get('total_cost', data.get('cost', data.get('amount'))))
+            if amount <= 0:
+                return jsonify({'error': 'Check the reviewed invoice total.'}), 400
+        else:
+            raw_amount = data.get('total_cost') or data.get('cost') or data.get('amount')
+            amount = parse_amount(raw_amount) if raw_amount else 0.0
+            if not amount:
+                amount = (labor_cost or 0) + (parts_cost or 0)
     except InvalidFieldError as invalid:
         payload, status = invalid_field_response(invalid)
         return jsonify(payload), status
@@ -189,8 +198,11 @@ def create_service_entry(current_user):
     if entry.odometer and entry.odometer > (vehicle.current_mileage or 0):
         vehicle.current_mileage = entry.odometer
     
+    if receipt is not None:
+        entry.attachments.append(receipt)
     db.session.add(entry)
     commit_mutation()
+    reconcile_vehicle(vehicle, timeutils.utc_today())
     
     # Auto-sync to calendar if enabled
     if current_user.calendar_enabled:
@@ -236,6 +248,8 @@ def update_service_entry(current_user, entry_id):
     
     data = request.get_json()
     
+    vehicle = lock_vehicle(current_user.id, entry.vehicle_id)
+
     # Handle multi-select service_types update
     if 'service_types' in data or 'service_type' in data:
         service_types_list = data.get('service_types') or []
@@ -311,7 +325,8 @@ def update_service_entry(current_user, entry_id):
         entry.amount = float(entry.labor_cost or 0) + float(entry.parts_cost or 0)
 
     commit_mutation()
-    
+    reconcile_vehicle(vehicle, timeutils.utc_today())
+
     return jsonify({
         'message': 'Service entry updated',
         'entry': entry.to_dict()
@@ -334,6 +349,20 @@ def delete_service_entry(current_user, entry_id):
     from app.routes.attachments import documents_deletion_requested, remove_attachments
     if documents_deletion_requested():
         remove_attachments(entry.attachments)
+    # A selected reminder belongs to the owner even after its source is
+    # removed. Keep the schedule and delivery history as a manual choice.
+    linked = Reminder.query.filter(
+        Reminder.user_id == current_user.id,
+        db.or_(Reminder.maintenance_service_id == entry.id, Reminder.source_service_id == entry.id),
+    ).with_for_update().all()
+    for reminder in linked:
+        if reminder.maintenance_service_id == entry.id:
+            reminder.maintenance_service_id = None
+            reminder.maintenance_basis = {**reminder.maintenance_basis, 'manual': True}
+        if reminder.source_service_id == entry.id:
+            reminder.source_service_id = None
+    if linked:
+        db.session.flush()
     db.session.delete(entry)
     commit_mutation()
     
@@ -349,6 +378,7 @@ def get_upcoming_services(current_user):
     query = ServiceEntry.query.join(Vehicle).filter(
         active_vehicle_condition(ServiceEntry),
         Vehicle.user_id == current_user.id,
+        unclaimed_followup(),
         ServiceEntry.next_due_date.isnot(None),
         ServiceEntry.next_due_date >= utc_today()
     )

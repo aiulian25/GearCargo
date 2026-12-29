@@ -71,7 +71,7 @@ references. A regression test requires a policy review when new FKs are added.
 | `passkeys.user_id` | Keep | Delete owned passkeys |
 | Blocked IP/device `target_user_id`, `blocked_by_id`, `unblocked_by_id` | Keep | Detach links and scrub target email/descriptions; preserve the instance security block |
 | Admin activity JSON `created_user_id`, `target_user_id`, `deleted_user_id` | Keep | Scrub target identifiers/email and description; keep the administrator's audit event |
-| Vehicle photo; account avatar/history | Queue selected vehicle photo | Also queue avatars, including superseded files in the account avatar directory |
+| Vehicle photos, thumbnails and account avatars | Queue the selected original and both available thumbnail sizes | Also queue avatars, including superseded files in the account avatar directory |
 | Redis session/location/device/2FA and email attempt keys | Keep | Retry removal scoped to deleted account; never purge another account's keys |
 | Personal backups in the [backup mirror](BACKUP_MIRROR.md) | Keep | Once the account's local backups are gone, retry removal of its mirror folder until the mirror is reachable. The mirror would copy back a local file that is still pending |
 
@@ -79,13 +79,17 @@ Removing a single push subscription, outside those two flows, keeps the account'
 notification history and clears `notification_logs.subscription_id` on the rows
 that named it. Evidence: [subscription removal](../backend/tests/test_push_subscription_removal.py).
 
-Replacing or removing a vehicle's photo, outside those two flows, queues the file
-the vehicle had in the same transaction as the change. A change that fails keeps
-the photo, and the new file of a refused replacement is removed. A file that
-cleanup would refuse to remove, such as a symbolic link, stops the change with
-HTTP 409 and a repair message. The old file goes with the next cleanup run, within
-about five minutes. Evidence:
-[vehicle photo changes](../backend/tests/test_vehicle_photo_changes.py).
+Replacing or removing a vehicle's photo queues its original and each existing
+thumbnail in the same transaction as the change. The next cleanup run checks
+each file independently, normally within five minutes. A surviving reference,
+including an archived vehicle, protects all three files. An unsafe path such as
+a symbolic link stops the change with HTTP 409 and a repair message.
+
+If a replacement rolls back, the old files remain and the new ones are discarded.
+If the connection drops during commit, refresh before retrying. The server checks
+the saved photo before unlinking anything. If the database remains unreachable,
+the server preserves the files and logs the failed check for operator review.
+See the [photo change tests](../backend/tests/test_vehicle_photo_changes.py).
 
 The new account-deletion audit is committed with deletion and contains no deleted
 email, name or account ID. Account deletion does not erase independent security
@@ -93,6 +97,38 @@ blocks, operator log files, externally exported calendars/backups or existing
 administrator system snapshots, including the copies of those snapshots in the
 backup mirror. Those have their own retention/access policies; deletion is not a
 claim of erasure from every historical copy.
+
+## Vehicle thumbnail backfill
+
+New uploads keep their original bytes. GearCargo creates two WebP previews in
+`uploads/vehicle-thumbnails/` with maximum edges of 128 and 640 pixels. It applies
+orientation, takes the first frame and never enlarges a small image. Vehicle
+responses expose available sizes as signed URLs under `photo_thumbnails` with
+keys `"128"` and `"640"`. If decoding is busy or fails, use `photo_url`. Reading a
+garage never starts an image conversion.
+
+After deploying all workers, or after restoring a personal ZIP or system archive,
+run the following command in the usual application environment as the service user.
+Backups carry original photos and omit generated previews. A data-only backup
+cannot recover missing photo files.
+
+```sh
+flask backfill-vehicle-thumbnails --limit 25 --after 0
+```
+
+Each run scans up to 25 vehicles with photo references across all accounts,
+including archived vehicles. Choose a batch size from 1 to 100. Repeat with the
+printed `--after` value until there is no continuation. A failed batch exits
+nonzero and identifies failed vehicle IDs. Check missing originals, decoder
+limits, capacity and storage permissions, then retry with the same starting
+value. Restarting from zero is safe. The command skips existing sizes, preserves
+vehicle revisions and uses the same decoder limits as new uploads.
+
+No schema migration is needed. For rollback, stop the backfill and redeploy the
+previous version. It reads the unchanged originals. Older workers cannot queue
+new thumbnail removals, so clear only the generated `uploads/vehicle-thumbnails/`
+directory during rollback maintenance after verifying the storage path. Rebuild
+from originals on upgrade.
 
 ## Cleanup and retention
 

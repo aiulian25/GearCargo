@@ -368,6 +368,22 @@ def delete_subscription(current_user, sub_id):
     return jsonify({'message': 'Subscription deleted'})
 
 
+# What a test establishes: whether the browser push services accepted it. A push
+# service accepting a message does not prove a device displayed it.
+TEST_ACCEPTED, TEST_PARTIAL, TEST_NOT_ACCEPTED = 'accepted', 'partial', 'none'
+TEST_OUTCOME_MESSAGES = {
+    TEST_ACCEPTED: 'The push service accepted the test notification.',
+    TEST_PARTIAL: 'The push service accepted the test notification for some devices only.',
+    TEST_NOT_ACCEPTED: 'No push service accepted the test notification.',
+}
+
+
+def _test_outcome(sent, failed):
+    if sent == 0:
+        return TEST_NOT_ACCEPTED
+    return TEST_PARTIAL if failed else TEST_ACCEPTED
+
+
 @push_bp.route('/test', methods=['POST'])
 @token_required
 def test_notification(current_user):
@@ -441,8 +457,10 @@ def test_notification(current_user):
     
     db.session.commit()
     
+    outcome = _test_outcome(sent, failed)
     return jsonify({
-        'message': 'Test notification sent',
+        'message': TEST_OUTCOME_MESSAGES[outcome],
+        'outcome': outcome,
         'sent': sent,
         'failed': failed
     })
@@ -453,7 +471,7 @@ def send_push_to_user(user_id, title, body, data=None, tag=None):
     from flask import current_app
 
     from app.services.scheduled_effects import enqueue_effect
-    if (data or {}).get('type') not in ('reminder', 'reminder_mileage') and enqueue_effect(
+    if (data or {}).get('type') not in ('reminder', 'reminder_mileage', 'todo_reminder') and enqueue_effect(
         'push', user_id, tag or (data or {}).get('type', 'general'),
         dict(title=title, body=body, data=data, tag=tag)):
         return 1  # Accepted durably; actual transport acknowledgement is separate.

@@ -6,47 +6,50 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { useForm } from 'react-hook-form'
 import { vehicleApi } from '../../services/api'
 import { useLanguage, useCurrency } from '../../contexts/LanguageContext'
-
-// F31 — component keys + km defaults, mirroring the backend wear table.
-// Placeholders show the effective default in the vehicle's own unit.
-const MAINTENANCE_COMPONENTS = [
-  ['oil_change', 10000], ['air_filter', 20000], ['cabin_filter', 25000],
-  ['brake_pads', 50000], ['brake_fluid', 40000], ['transmission_fluid', 60000],
-  ['coolant', 50000], ['spark_plugs', 40000], ['timing_belt', 100000],
-  ['tires', 50000], ['battery', 50000],
-]
-const defaultIntervalFor = (km, unit) =>
-  (unit || 'km').toLowerCase().startsWith('mi')
-    ? Math.max(500, Math.round(km * 0.621371 / 500) * 500)
-    : km
+import VehiclePhoto from '../../components/vehicles/VehiclePhoto'
+import MaintenanceIntervals from '../../components/vehicles/MaintenanceIntervals'
+import { hasDistances, intervalFields, intervalOverrides } from '../../utils/maintenanceIntervals'
 
 export default function EditVehicle() {
-  const mutation = useMutationIntent()
   const { id } = useParams()
+  // A selected file and its preview belong only to the vehicle being edited.
+  return <EditVehicleForm key={id} id={id} />
+}
+
+function EditVehicleForm({ id }) {
+  const mutation = useMutationIntent()
   const navigate = useNavigate()
   const { t } = useLanguage()
   const { symbolFor } = useCurrency()
   const [isLoading, setIsLoading] = useState(true)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState('')
+  const [storedVehicle, setStoredVehicle] = useState(null)
   const [photoPreview, setPhotoPreview] = useState(null)
   const [photoFile, setPhotoFile] = useState(null)
   const [photoChanged, setPhotoChanged] = useState(false)
   const [showDimensions, setShowDimensions] = useState(false)
   const [showIntervals, setShowIntervals] = useState(false)
+  const [templateApplied, setTemplateApplied] = useState(false)
   const [distanceUnit, setDistanceUnit] = useState('km')
   const initialDistanceUnit = useRef('km')
   const [distanceUnitLocked, setDistanceUnitLocked] = useState(false)
   const fileInputRef = useRef(null)
   const cameraInputRef = useRef(null)
   
-  const { register, handleSubmit, formState: { errors, isDirty, dirtyFields }, reset, watch } = useForm()
-  
-  // Load existing vehicle data
+  const { register, handleSubmit, formState: { errors, isDirty, dirtyFields }, reset, watch, setValue } = useForm()
+  const intervals = watch('intervals')
+  const supportsExclusions = storedVehicle?.maintenance_template_version === 1
+  const unitLocked = distanceUnitLocked || hasDistances(intervals)
+
+  // Changing the display language must not replace a draft or capture a
+  // newer revision than the one the user actually started editing.
   useEffect(() => {
+    let active = true
     const fetchVehicle = async () => {
       try {
         const response = await vehicleApi.getById(id)
+        if (!active) return
         const vehicle = response.data
         mutation.capture(vehicle)
         
@@ -70,20 +73,16 @@ export default function EditVehicle() {
           purchase_date: vehicle.purchase_date ? vehicle.purchase_date.split('T')[0] : '',
           purchase_price: vehicle.purchase_price ?? '',
           purchase_currency: vehicle.purchase_currency || '',
-          // F31 — maintenance-interval overrides (empty = use default).
-          ...Object.fromEntries(MAINTENANCE_COMPONENTS.map(([key]) =>
-            [`mi_${key}`, vehicle.maintenance_intervals?.[key] ?? ''])),
+          intervals: intervalFields(vehicle.maintenance_intervals),
         })
         
         setDistanceUnitLocked(Boolean(vehicle.distance_unit_locked))
         // Set distance unit from vehicle data
-        initialDistanceUnit.current = vehicle.distance_unit === 'mi' ? 'miles' : (vehicle.distance_unit ?? null)
+        initialDistanceUnit.current = ['mi', 'miles'].includes(vehicle.distance_unit)
+          ? 'miles' : vehicle.distance_unit === 'km' ? 'km' : null
         setDistanceUnit(initialDistanceUnit.current)
         
-        // Set existing photo if available
-        if (vehicle.photo_url) {
-          setPhotoPreview(vehicle.photo_url)
-        }
+        setStoredVehicle(vehicle)
         
         // Show dimensions section if any dimension is set
         if (vehicle.vehicle_height_cm || vehicle.vehicle_width_cm || vehicle.vehicle_weight_kg) {
@@ -95,40 +94,51 @@ export default function EditVehicle() {
           setShowIntervals(true)
         }
       } catch (err) {
+        if (!active) return
         console.error('Failed to load vehicle:', err)
-        setError(t('vehicles.loadFailed'))
       } finally {
-        setIsLoading(false)
+        if (active) setIsLoading(false)
       }
     }
     
     fetchVehicle()
-  }, [id, reset, t, mutation])
+    return () => { active = false }
+  }, [id, reset, mutation])
   
+  // Cancel a previous read if a second file is selected, removed or discarded.
+  useEffect(() => {
+    if (!photoFile) return
+    const reader = new FileReader()
+    reader.onload = () => setPhotoPreview(reader.result)
+    reader.readAsDataURL(photoFile)
+    return () => {
+      reader.onload = null
+      reader.abort()
+    }
+  }, [photoFile])
+
   const handlePhotoSelect = (e) => {
     const file = e.target.files[0]
-    if (file) {
+    if (file && file !== photoFile) {
+      setPhotoPreview(null)
       setPhotoFile(file)
       setPhotoChanged(true)
-      const reader = new FileReader()
-      reader.onloadend = () => {
-        setPhotoPreview(reader.result)
-      }
-      reader.readAsDataURL(file)
     }
   }
-  
+
+  const hasStoredPhoto = Boolean(storedVehicle?.photo_url || storedVehicle?.photo)
   const handleRemovePhoto = () => {
     setPhotoPreview(null)
     setPhotoFile(null)
-    setPhotoChanged(true)
+    setPhotoChanged(hasStoredPhoto)
     if (fileInputRef.current) fileInputRef.current.value = ''
     if (cameraInputRef.current) cameraInputRef.current.value = ''
   }
   
   const markSaved = useUnsavedChanges(isDirty || photoChanged || distanceUnit !== initialDistanceUnit.current)
 
-  const onSubmit = async (data) => {
+  const onSubmit = async ({ intervals, ...data }) => {
+    if (isSubmitting || !storedVehicle) return
     setIsSubmitting(true)
     setError('')
     
@@ -148,16 +158,12 @@ export default function EditVehicle() {
         purchase_currency: data.purchase_currency || null,
         purchase_price: data.purchase_price !== '' && data.purchase_price != null
           ? parseFloat(data.purchase_price) : null,
-        distance_unit: distanceUnit,
-        // F31 — only non-empty overrides are sent; null clears them all.
-        maintenance_intervals: (() => {
-          const overrides = {}
-          for (const [key] of MAINTENANCE_COMPONENTS) {
-            const v = data[`mi_${key}`]
-            if (v !== '' && v != null) overrides[key] = parseInt(v)
-          }
-          return Object.keys(overrides).length ? overrides : null
-        })(),
+        ...(distanceUnit && { distance_unit: distanceUnit }),
+      }
+      // Unrelated edits must leave the stored map intact, including exclusions.
+      const overrides = intervalOverrides(intervals)
+      if (dirtyFields.intervals && !storedVehicle.archived) {
+        payload.maintenance_intervals = overrides
       }
       // The stored code travels only with a new price: a code that new input may no
       // longer use must not block unrelated edits.
@@ -165,7 +171,15 @@ export default function EditVehicle() {
       const response = await vehicleApi.update(id, payload, mutation.options())
 
       // Keep the acknowledged revision for edits/retries after a photo failure.
-      if (response.data?.vehicle?.revision) mutation.capture(response.data.vehicle)
+      if (response.data?.vehicle?.revision) {
+        mutation.capture(response.data.vehicle)
+        // If the photo fails, compare further changes with the acknowledged
+        // intervals, including a reset back to the original form values.
+        if (photoChanged && dirtyFields.intervals) {
+          reset({ ...data, intervals })
+          if (hasDistances(intervals)) setDistanceUnitLocked(true)
+        }
+      }
 
       // Handle photo changes
       if (photoChanged) {
@@ -179,7 +193,7 @@ export default function EditVehicle() {
       }
       
       if (!markSaved()) return
-      navigate(`/vehicles/${id}`)
+      navigate(`/vehicles/${id}${templateApplied && overrides ? '/health' : ''}`)
     } catch (err) {
       if (isOfflineWriteError(err)) {
         announceOfflineSaved(t)
@@ -194,12 +208,16 @@ export default function EditVehicle() {
       // Prefer the server's message_key so the reason is shown in the user's
       // language (e.g. a duplicate VIN); fall back to its English text.
       const data = err.response?.data
-      setError((data?.message_key && t(data.message_key)) || data?.error || t('vehicles.updateFailed'))
+      setError(data?.code === 'REVISION_CONFLICT' ? t('maintenance.conflict')
+        : (data?.message_key && t(data.message_key)) || data?.error || t('vehicles.updateFailed'))
     } finally {
       setIsSubmitting(false)
     }
   }
   
+  const submit = handleSubmit(onSubmit, errors => {
+    if (errors.intervals) setShowIntervals(true)
+  })
   const fuelTypes = [
     { value: 'petrol', label: t('fuel.petrol') },
     { value: 'diesel', label: t('fuel.diesel') },
@@ -221,7 +239,7 @@ export default function EditVehicle() {
         </div>
         <div className="p-4 space-y-4">
           <div className="card flex flex-col items-center py-6">
-            <div className="skeleton w-24 h-24 rounded-2xl" />
+            <div className="skeleton w-32 h-32 rounded-2xl" />
           </div>
           <div className="card space-y-4">
             <div className="skeleton h-4 w-24 rounded-sm" />
@@ -236,6 +254,14 @@ export default function EditVehicle() {
     )
   }
   
+  const emptyPhoto = (
+    <div className="w-full h-full rounded-2xl bg-(--color-bg-tertiary) flex items-center justify-center">
+      <span aria-hidden="true" className="material-icons-outlined icon-xl text-(--color-text-muted)">
+        directions_car
+      </span>
+    </div>
+  )
+
   return (
     <div className="pb-4">
       {/* Header */}
@@ -246,9 +272,9 @@ export default function EditVehicle() {
         </button>
         <h1 className="text-base font-semibold flex-1">{t('vehicles.edit')}</h1>
         <button 
-          onClick={handleSubmit(onSubmit)}
-          aria-label={t('common.save')}
-          disabled={isSubmitting}
+          onClick={submit}
+          aria-label={t(isSubmitting ? 'common.saving' : 'common.save')}
+          disabled={isSubmitting || !storedVehicle}
           className="btn btn-primary btn-sm"
         >
           {isSubmitting ? (
@@ -259,10 +285,10 @@ export default function EditVehicle() {
         </button>
       </div>
       
-      <form onSubmit={handleSubmit(onSubmit)} className="p-4 space-y-4">
-        {error && (
-          <div className="bg-red-500/10 border border-red-500/20 text-red-500 px-4 py-3 rounded-xl text-sm">
-            {error}
+      <form onSubmit={submit} className="p-4 space-y-4">
+        {(!storedVehicle || error) && (
+          <div role="alert" className="bg-red-500/10 border border-red-500/20 text-red-500 px-4 py-3 rounded-xl text-sm">
+            {storedVehicle ? error : t('vehicles.loadFailed')}
           </div>
         )}
         
@@ -285,13 +311,14 @@ export default function EditVehicle() {
             className="hidden"
           />
           
-          {photoPreview ? (
-            <div className="relative">
-              <img
-                src={photoPreview}
-                alt="Vehicle preview"
-                className="w-32 h-32 rounded-2xl object-cover"
-              />
+          <div className="relative w-32 h-32">
+            {storedVehicle && !photoChanged ? (
+              <VehiclePhoto vehicle={storedVehicle} size={128} priority fallback={emptyPhoto}
+                className="w-full h-full rounded-2xl object-cover" />
+            ) : photoPreview ? (
+              <img src={photoPreview} alt={storedVehicle?.name || ''} className="w-full h-full rounded-2xl object-cover" />
+            ) : emptyPhoto}
+            {(photoChanged ? photoFile : hasStoredPhoto) && (
               <button
                 type="button"
                 onClick={handleRemovePhoto}
@@ -300,14 +327,8 @@ export default function EditVehicle() {
               >
                 <span aria-hidden="true" className="material-icons-outlined text-sm">close</span>
               </button>
-            </div>
-          ) : (
-            <div className="w-24 h-24 rounded-2xl bg-(--color-bg-tertiary) flex items-center justify-center mb-3">
-              <span aria-hidden="true" className="material-icons-outlined icon-xl text-(--color-text-muted)">
-                directions_car
-              </span>
-            </div>
-          )}
+            )}
+          </div>
           
           {/* Photo action buttons */}
           <div className="flex gap-2 mt-3">
@@ -442,8 +463,8 @@ export default function EditVehicle() {
                   key={unit}
                   type="button"
                   onClick={() => setDistanceUnit(unit)}
-                  disabled={distanceUnitLocked}
-                  aria-disabled={distanceUnitLocked}
+                  disabled={unitLocked}
+                  aria-disabled={unitLocked}
                   className={`flex-1 py-2 text-sm font-medium transition-colors ${
                     distanceUnit === unit
                       ? 'bg-(--color-accent) text-white'
@@ -454,7 +475,7 @@ export default function EditVehicle() {
                 </button>
               ))}
             </div>
-            {distanceUnitLocked && <p className="text-xs text-(--color-text-muted) mt-2">{t('vehicles.distanceUnitLocked')}</p>}
+            {unitLocked && <p className="text-xs text-(--color-text-muted) mt-2">{t('vehicles.distanceUnitLocked')}</p>}
           </div>
 
           <div className="grid grid-cols-2 gap-3">
@@ -633,46 +654,11 @@ export default function EditVehicle() {
           )}
         </div>
 
-        {/* Maintenance intervals (F31, collapsible) — per-vehicle wear thresholds */}
-        <div className="card">
-          <button
-            type="button"
-            onClick={() => setShowIntervals(!showIntervals)}
-            className="w-full flex items-center justify-between py-1"
-          >
-            <h3 className="text-sm font-medium text-(--color-text-secondary)">
-              {t('maintenance.intervalsTitle') || 'Maintenance intervals'}
-            </h3>
-            <span aria-hidden="true" className={`material-icons-outlined icon-sm text-(--color-text-muted) transition-transform ${showIntervals ? 'rotate-180' : ''}`}>
-              expand_more
-            </span>
-          </button>
-
-          {showIntervals && (
-            <div className="space-y-4 mt-4 pt-4 border-t border-(--color-border)">
-              <p className="text-xs text-(--color-text-muted)">
-                {(t('maintenance.intervalsHint') || 'Leave empty to use the default')} ({distanceUnit || t('units.unknown')})
-              </p>
-
-              <div className="grid grid-cols-2 gap-3">
-                {MAINTENANCE_COMPONENTS.map(([key, km]) => (
-                  <div key={key}>
-                    <label htmlFor={`mi_${key}`} className="block text-xs text-(--color-text-muted) mb-1">
-                      {t(`vehicleHealth.components_${key}`) || key.replace(/_/g, ' ')}
-                    </label>
-                    <input
-                      id={`mi_${key}`}
-                      type="number" inputMode="numeric" min="1"
-                      {...register(`mi_${key}`)}
-                      className="input"
-                      placeholder={distanceUnit ? String(defaultIntervalFor(km, distanceUnit)) : ''}
-                    />
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
+        <MaintenanceIntervals distanceUnit={distanceUnit} intervals={intervals}
+          showIntervals={showIntervals} setShowIntervals={setShowIntervals}
+          register={register} setValue={setValue} errors={errors} dirty={dirtyFields.intervals}
+          templateApplied={templateApplied} setTemplateApplied={setTemplateApplied}
+          supportsExclusions={supportsExclusions} archived={storedVehicle?.archived} />
       </form>
     </div>
   )

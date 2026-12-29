@@ -4,6 +4,8 @@ Archive hides a vehicle and pauses GearCargo's automatic activity. The archive
 button and soft vehicle deletion have the same behavior. Insurance status,
 coverage dates, auto-renew preferences, recurring taxes and parking schedules,
 reminders, to-dos, service pointers, receipt files and notification state are kept.
+[Inspection history](VEHICLE_INSPECTIONS.md) stays with the vehicle.
+Restore the vehicle to open its checklist, record a result or start another inspection.
 Restoring changes only the vehicle's archive flags.
 
 While archived, GearCargo excludes the vehicle from due/expiry feeds and calendar

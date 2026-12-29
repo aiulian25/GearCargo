@@ -10,19 +10,23 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 import math
+from uuid import UUID
 
 from sqlalchemy import Boolean, Date, DateTime, Float, Integer, JSON, Numeric, String, inspect, null
 from sqlalchemy.orm.attributes import flag_modified
 
 from app import db
-from app.models import (Entry, Vehicle, FuelEntry, ServiceEntry, RepairEntry, TaxEntry,
-                        ParkingEntry, ConsumableEntry, InsurancePolicy, Reminder,
+from app.models import (Entry, ElectricReview, Vehicle, InspectionResult, FuelEntry, ServiceEntry, RepairEntry, TaxEntry,
+                        ParkingEntry, ConsumableEntry, ChargingEntry, InsurancePolicy, Reminder,
                         Todo, Attachment, DueDismissal, User, TireSet, Tire, FitmentEvent, TreadReading, Appointment, AppointmentTask, AppointmentExpense, StatementBatch, StatementTransaction, StatementMatch)
+from app.services import charging_defaults, dashboard_layout
 from app.utils.timeutils import utc_today
+from app.utils.units import distance_unit
 
-USER_BACKUP_VERSION = '4.8'
+USER_BACKUP_VERSION = '4.16'
 # Oldest first. A feature is read from every version listed from its first one on.
-STRICT_VERSIONS = ('4.0', '4.1', '4.2', '4.3', '4.4', '4.5', '4.6', '4.7', USER_BACKUP_VERSION)
+STRICT_VERSIONS = ('4.0', '4.1', '4.2', '4.3', '4.4', '4.5', '4.6', '4.7', '4.8', '4.9', '4.10', '4.11',
+                   '4.12', '4.13', '4.14', '4.15', USER_BACKUP_VERSION)
 STATEMENT_COLLECTIONS = ('statement_batches', 'statement_transactions', 'statement_matches')
 APPOINTMENT_COLLECTIONS = ('appointments', 'appointment_tasks', 'appointment_expenses')
 TIRE_COLLECTIONS = ('tire_sets', 'tires', 'tire_fitments', 'tread_readings')
@@ -31,6 +35,16 @@ SOURCE_METADATA_SINCE = '4.2'
 TIRES_SINCE = '4.5'
 APPOINTMENTS_SINCE = '4.6'
 STATEMENTS_SINCE = '4.7'
+MAINTENANCE_REMINDERS_SINCE = '4.9'
+INSPECTIONS_SINCE = '4.10'
+INSPECTION_TASKS_SINCE = '4.11'
+TASK_OPTIONS_SINCE = '4.12'
+CHARGING_SINCE = '4.13'
+ELECTRIC_REVIEWS_SINCE = '4.14'
+ELECTRIC_ODOMETER_SINCE = '4.15'
+TASK_DOCUMENTS_SINCE = '4.16'
+TASK_DOCUMENT_LINKS = {'reminder_id': 'reminders', 'todo_id': 'todos'}
+MAINTENANCE_FIELDS = ('maintenance_component', 'maintenance_service_id', 'maintenance_basis')
 # Data that versions before 4.8 carried and no release reads any more. It is dropped on import.
 RETIRED_COLLECTION = 'predictions'
 RETIRED_DUE_KIND = 'prediction'
@@ -39,7 +53,7 @@ RETIRED_PREFERENCE = 'email_smart_alerts'
 RETIRED_VEHICLE_FIELDS = ('prediction_accuracy_score', 'last_prediction_at')
 RETIRED_FUEL_FIELD = 'ocr_populated'
 ENTRY_COLLECTIONS = ('fuel_entries', 'service_entries', 'repair_entries',
-                     'tax_entries', 'parking_entries', 'consumable_entries')
+                     'tax_entries', 'parking_entries', 'consumable_entries', 'charging_entries')
 
 # Explicit inventory. The regression test requires a decision for each mapped
 # column, so adding a model field cannot silently make backups incomplete.
@@ -51,8 +65,10 @@ MODELS = {
     'tax_entries': TaxEntry,
     'parking_entries': ParkingEntry,
     'consumable_entries': ConsumableEntry,
+    'charging_entries': ChargingEntry,
     'insurance_policies': InsurancePolicy,
     'reminders': Reminder,
+    'inspection_results': InspectionResult,
     'todos': Todo,
     'attachments': Attachment,
     'tire_sets': TireSet, 'tires': Tire, 'tire_fitments': FitmentEvent, 'tread_readings': TreadReading,
@@ -62,6 +78,7 @@ MODELS = {
 }
 
 FIELDS = {
+    'inspection_results': tuple('id vehicle_id checklist_id season_year occurrence item_id custom_label status note created_at updated_at reset_at todo_id task_linked_at'.split()),
     'statement_batches': tuple('id name source_key selection_hash status created_at updated_at'.split()),
     'statement_transactions': tuple('id batch_id row_number fingerprint date amount currency vendor exclusion_reason created_at'.split()),
     'statement_matches': tuple('id transaction_id entry_id amount entry_signature created_at'.split()),
@@ -116,6 +133,11 @@ FIELDS = {
         notes vehicle_id created_at updated_at consumable_type brand quantity
         install_date install_odometer expected_lifespan_km expected_lifespan_months warranty_months replace_notified warranty_notified
     '''.split()),
+    'charging_entries': tuple('''
+        id title description amount currency odometer date notes vehicle_id created_at updated_at
+        energy_kwh tariff_per_kwh fixed_fee billed_total cost_basis energy_basis measurement_point
+        location_type site_name charger_type end_charge_percent electric_odometer session_order history_complete
+    '''.split()),
     'insurance_policies': tuple('''
         id vehicle_id policy_number provider policy_type coverage_amount deductible
         coverage_details premium payment_frequency currency start_date end_date agent_name
@@ -127,15 +149,17 @@ FIELDS = {
         recurring frequency frequency_value recurrence_end repeat_mileage recurrence_anchor_date notification_state completed completed_at dismissed
         dismissed_at snoozed_until calendar_sync title_translations description_translations notify_days_before notify_email
         notify_push last_notified_at vehicle_id source_service_id completed_from_id mileage_notified created_at updated_at
+        maintenance_component maintenance_service_id maintenance_basis
     '''.split()),
     'todos': tuple('''
         id title description due_date priority recurring frequency
         frequency_value completed completed_at completed_from_id vehicle_id created_at updated_at
+        estimate_amount estimate_currency reminder_enabled notification_state
     '''.split()),
     'attachments': tuple('''
         id filename original_filename file_type file_size description category
         tags ocr_text ocr_processed vin_extracted expires_at expiry_notified entry_id
-        vehicle_id created_at updated_at
+        reminder_id todo_id vehicle_id created_at updated_at
     '''.split()),
     'due_dismissals': tuple('''
         id kind ref_id due_date created_at
@@ -143,6 +167,7 @@ FIELDS = {
 }
 
 EXCLUDED_COLUMNS = {
+    'inspection_results': ('user_id', 'revision'),
     'statement_batches': ('user_id', 'revision'), 'statement_transactions': ('user_id',), 'statement_matches': ('user_id',),
     'appointments': ('user_id', 'revision'), 'appointment_tasks': ('user_id',), 'appointment_expenses': ('user_id',),
     'tire_sets': ('user_id', 'revision'),
@@ -154,6 +179,7 @@ EXCLUDED_COLUMNS = {
     'tax_entries': ('type', 'user_id'),
     'parking_entries': ('type', 'user_id'),
     'consumable_entries': ('type', 'user_id'),
+    'charging_entries': ('type', 'user_id'),
     'insurance_policies': ('user_id',),
     'reminders': ('calendar_service', 'external_calendar_id', 'external_checksum', 'external_etag', 'last_synced_at', 'local_version_data', 'remote_version_data', 'sync_conflict', 'user_id'),
     'todos': ('user_id',),
@@ -175,14 +201,15 @@ PREFERENCE_FIELDS = tuple('''
 '''.split())
 # Do not copy arbitrary preferences: avatar URLs, calendar credentials and future
 # integration settings must not cross account boundaries through an open dict.
-PREFERENCE_JSON_KEYS = ('seasonal_checklists', 'checklist_settings')
+PREFERENCE_JSON_KEYS = ('seasonal_checklists', 'checklist_settings', 'dashboard_layout', charging_defaults.PREFERENCE)
 
 # Account identity/security/operational columns are intentionally not portable.
 # Keep this explicit so future profile/preferences additions require a decision.
-ACCOUNT_EXCLUDED_COLUMNS = tuple('export_namespace id username email password_hash first_name last_name avatar two_factor_secret two_factor_enabled two_factor_backup_codes two_factor_last_step email_otp_secret email_verified email_verification_token email_verification_expires password_reset_token password_reset_expires last_password_change is_active is_admin is_dummy must_change_password vehicle_limit max_sessions api_key api_key_hash api_key_prefix notification_email notification_email_hash notification_email_verified notification_email_token notification_email_token_exp notification_email_consented_at notification_email_consent_ip notification_email_bounce_count unsubscribe_token last_weekly_report last_monthly_report calendar_enabled calendar_provider calendar_url calendar_username calendar_password calendar_id calendar_last_sync calendar_feed_secret failed_login_attempts locked_until created_at updated_at last_login'.split())
+ACCOUNT_EXCLUDED_COLUMNS = tuple('alerts_paused export_namespace id username email password_hash first_name last_name avatar two_factor_secret two_factor_enabled two_factor_backup_codes two_factor_last_step email_otp_secret email_verified email_verification_token email_verification_expires password_reset_token password_reset_expires last_password_change is_active is_admin is_dummy must_change_password vehicle_limit max_sessions api_key api_key_hash api_key_prefix notification_email notification_email_hash notification_email_verified notification_email_token notification_email_token_exp notification_email_consented_at notification_email_consent_ip notification_email_bounce_count unsubscribe_token last_weekly_report last_monthly_report calendar_enabled calendar_provider calendar_url calendar_username calendar_password calendar_id calendar_last_sync calendar_feed_secret failed_login_attempts locked_until created_at updated_at last_login'.split())
 EXCLUDED_MODELS = {
     'User': 'Only allowlisted preferences are portable; identity/security remain local.',
-    'Entry': 'Base table covered by the six supported concrete expense types.',
+    'Entry': 'Base table covered by the supported concrete expense types.',
+    'ElectricReview': 'Original evidence and review events travel inside their owning expense. Revisions are local.',
     'Backup': 'Local archive catalog and paths.',
     'BackupSchedule': 'Deployment scheduling and external credentials.',
     'PushSubscription': 'Device-bound subscription credentials.',
@@ -226,9 +253,11 @@ LINKS = {
     'tax_entries': {'insurance_policy_id': 'insurance_policies'},
     'insurance_policies': {'renewed_from_id': 'insurance_policies',
                            'document_attachment_id': 'attachments'},
-    'reminders': {'source_service_id': 'service_entries', 'completed_from_id': 'reminders'},
+    'reminders': {'source_service_id': 'service_entries', 'maintenance_service_id': 'service_entries',
+                  'completed_from_id': 'reminders'},
     'todos': {'completed_from_id': 'todos'},
-    'attachments': {'entry_id': 'entries'},
+    'inspection_results': {'todo_id': 'todos'},
+    'attachments': {'entry_id': 'entries', **TASK_DOCUMENT_LINKS},
 }
 for _kind in MODELS:
     if 'vehicle_id' in FIELDS[_kind]:
@@ -258,6 +287,41 @@ def serialize_record(kind, record):
     return {field: serialize_value(getattr(record, field)) for field in FIELDS[kind]}
 
 
+def entry_count(export_data):
+    """Use the same inventory for manual, downloaded and scheduled backups."""
+    return sum(len(vehicle.get(kind, [])) for vehicle in export_data['vehicles'] for kind in ENTRY_COLLECTIONS)
+
+
+def _portable_preferences(raw, vehicles, *, exporting=False):
+    """Validate portable preferences before resolving the archive's vehicle references."""
+    preferences = {key: deepcopy(raw[key]) for key in PREFERENCE_JSON_KEYS if key in raw}
+    key = charging_defaults.PREFERENCE
+    if key in preferences:
+        try:
+            preferences[key] = charging_defaults.validate_tariff(preferences[key])
+        except ValueError:
+            if not exporting:
+                raise BackupSchemaError('Invalid home charging tariff.', f'user.preferences.preferences.{key}') from None
+            # Keep the rest of the backup usable without guessing a damaged setting.
+            del preferences[key]
+    if 'dashboard_layout' in preferences:
+        try:
+            layout = dashboard_layout.validate_layout(preferences['dashboard_layout'])
+        except ValueError:
+            if exporting:
+                # An unreadable local layout must not block a vehicle backup or
+                # replace another account's layout with an invented default.
+                del preferences['dashboard_layout']
+                return preferences
+            raise BackupSchemaError('Invalid dashboard layout.', 'user.preferences.preferences.dashboard_layout') from None
+        favourite = layout['favourite_vehicle_id']
+        if favourite is not None and not any(
+                v['id'] == favourite and v.get('archived', False) is False for v in vehicles):
+            layout['favourite_vehicle_id'] = None
+        preferences['dashboard_layout'] = layout
+    return preferences
+
+
 def export_user_data(user, include_attachments=True):
     """Export stored values and portable preferences, including attachment metadata.
 
@@ -270,30 +334,44 @@ def export_user_data(user, include_attachments=True):
     except AttachmentParentError as exc:
         raise BackupSchemaError(exc.error, 'attachments') from None
     allowed_types = [MODELS[kind].__mapper_args__['polymorphic_identity'] for kind in ENTRY_COLLECTIONS]
-    if Entry.query.filter(Entry.user_id == user.id,
-                          db.or_(Entry.type.is_(None), Entry.type.notin_(allowed_types))).with_entities(Entry.id).first():
+    # The subtype query below uses an inner join. A missing charging detail
+    # would silently drop a bill from the archive, even without any receipts.
+    missing_charge = db.and_(Entry.type == 'charging',
+                             ~db.exists().where(ChargingEntry.__table__.c.id == Entry.id))
+    invalid = Entry.query.filter(Entry.user_id == user.id, db.or_(
+        Entry.type.is_(None), Entry.type.notin_(allowed_types), missing_charge,
+    )).with_entities(Entry.type).first()
+    if invalid is not None:
+        if invalid[0] == 'charging':
+            raise BackupSchemaError('A charging session is missing its details.', 'charging_entries')
         raise BackupSchemaError('Unsupported expense type in this account.', 'vehicles')
     records = {}
     for kind, model in MODELS.items():
         records[kind] = [serialize_record(kind, row) for row in
                          model.query.filter_by(user_id=user.id).order_by(model.id).all()]
+    from app.services.electric_review_backup import export_reviews
+    reviewed_entries = export_reviews(user.id, records)
     vehicles = records.pop('vehicles')
     for vehicle in vehicles:
         for kind in ENTRY_COLLECTIONS:
             vehicle[kind] = [row for row in records[kind] if row['vehicle_id'] == vehicle['id']]
     # Fail instead of silently losing a child that is not in its owner's garage.
     owned_ids = {v['id'] for v in vehicles}
+    if any(row['vehicle_id'] not in owned_ids for row in records['inspection_results']):
+        raise BackupSchemaError('Record has no vehicle in this account.', 'inspection_results')
+    if records['inspection_results']:
+        from app.services.inspection_backup import validate_task_links
+        validate_task_links(records['inspection_results'], records['todos'])
     for kind in ENTRY_COLLECTIONS:
         if any(row['vehicle_id'] not in owned_ids for row in records.pop(kind)):
             raise BackupSchemaError('Record has no vehicle in this account.', kind)
     prefs = {key: serialize_value(getattr(user, key)) for key in PREFERENCE_FIELDS}
-    prefs['preferences'] = {key: deepcopy(user.preferences[key]) for key in PREFERENCE_JSON_KEYS
-                            if user.preferences and key in user.preferences}
+    prefs['preferences'] = _portable_preferences(user.preferences or {}, vehicles, exporting=True)
     return {
         'version': USER_BACKUP_VERSION,
         'format': 'gearcargo-user',
         'source_namespace': 'gearcargo:' + user.export_namespace,
-        'source_metadata': export_source_metadata(user),
+        'source_metadata': export_source_metadata(user, reviewed_entries),
         'exported_at': datetime.now(timezone.utc).isoformat(),
         'media_included': bool(include_attachments),
         'user': {'preferences': prefs},
@@ -387,7 +465,7 @@ def _versions_since(first):
 def _collections_absent_from(version):
     """Collections that a backup of this version cannot contain."""
     introduced = ((TIRE_COLLECTIONS, TIRES_SINCE), (APPOINTMENT_COLLECTIONS, APPOINTMENTS_SINCE),
-                  (STATEMENT_COLLECTIONS, STATEMENTS_SINCE))
+                  (STATEMENT_COLLECTIONS, STATEMENTS_SINCE), (('inspection_results',), INSPECTIONS_SINCE))
     return {kind for collections, first in introduced if version not in _versions_since(first) for kind in collections}
 
 
@@ -419,6 +497,143 @@ def _without_retired_data(data):
     return data
 
 
+def _validate_task_options(row, path):
+    if (row['estimate_amount'] is None) != (row['estimate_currency'] is None):
+        raise BackupSchemaError('An estimate needs both an amount and currency.', path)
+    if row['reminder_enabled'] and not row.get('due_date'):
+        raise BackupSchemaError('A task reminder needs a due date.', path)
+    state = row['notification_state']
+    if state is None:
+        return
+    # Changing dates starts a new delivery cycle. An opt-out or completion
+    # can retain a delivery record for the same date to prevent repeat alerts.
+    from app.services.reminder_delivery import CHANNELS, task_occurrence_key
+    error = BackupSchemaError('Invalid task reminder delivery record.', path + '.notification_state')
+    if (not row.get('due_date') or not isinstance(state, dict)
+            or set(state) != {'version', 'occurrence', 'channels'}
+            or type(state['version']) is not int or state['version'] != 1
+            or state['occurrence'] != task_occurrence_key(row['due_date'])
+            or not isinstance(state['channels'], dict) or set(state['channels']) - set(CHANNELS)):
+        raise error
+    stamps = {'sending': 'lease_until', 'sent': 'sent_at', 'retry': 'next_attempt_at'}
+    for outcome in state['channels'].values():
+        if not isinstance(outcome, dict) or not isinstance(outcome.get('status'), str):
+            raise error
+        stamp = stamps.get(outcome['status'])
+        fields = {'status', 'attempts', 'attempted_at', stamp}
+        if outcome['status'] == 'sending':
+            fields.add('claim')
+        if (not stamp or set(outcome) != fields or type(outcome['attempts']) is not int
+                or not 1 <= outcome['attempts'] <= 1_000_000):
+            raise error
+        try:
+            if 'claim' in fields:
+                UUID(outcome['claim'])
+            for field in ('attempted_at', stamp):
+                instant = datetime.fromisoformat(outcome[field])
+                if instant.tzinfo or instant.isoformat() != outcome[field]:
+                    raise ValueError()
+        except (ValueError, TypeError, AttributeError):
+            raise error from None
+
+
+def _validate_maintenance_reminders(records):
+    """Check selected occurrences before any archive-local IDs are remapped."""
+    from app.services.maintenance import MAINTENANCE_INTERVALS
+    from app.services.maintenance_reminders import calculate
+    from app.utils.entryparse import InvalidFieldError
+
+    units = {row['id']: distance_unit(row.get('distance_unit')) for row in records['vehicles']}
+    services = {row['id']: row['vehicle_id'] for row in records['service_entries']}
+    today = utc_today()
+    for row in records['reminders']:
+        path = f'reminders[id={row["id"]}]'
+        component = row.get('maintenance_component')
+        service = row.get('maintenance_service_id')
+        basis = row.get('maintenance_basis')
+        due = row.get('due_date'), row.get('due_mileage')
+        if component is None:
+            if due[0] is None or basis is not None or service is not None:
+                raise BackupSchemaError('Ordinary reminders require a date and no maintenance fields.', path)
+            continue
+        vehicle = row.get('vehicle_id')
+        if component not in MAINTENANCE_INTERVALS or vehicle not in units:
+            raise BackupSchemaError('Unknown maintenance component or missing vehicle.', path)
+        if ((service is not None and services.get(service) != vehicle)
+                or row.get('source_service_id') not in (None, service)):
+            raise BackupSchemaError('Maintenance reminder and source must refer to the same service and vehicle.', path)
+        try:
+            calculated = calculate(basis, today, units[vehicle])
+        except InvalidFieldError as exc:
+            raise BackupSchemaError(exc.error, f'{path}.maintenance_basis') from None
+        if (due == (None, None) or (due[1] is not None and units[vehicle] is None)
+                or (row.get('recurring') and (due[0] is None or not basis['manual']))
+                or (not basis['manual'] and due != calculated)):
+            raise BackupSchemaError('Invalid maintenance reminder triggers.', path)
+    _check_maintenance_occurrences(records['reminders'])
+
+
+def _check_maintenance_occurrences(rows):
+    active, occurrences, pointers = set(), set(), {}
+    for row in rows:
+        path = f'reminders[id={row["id"]}]'
+        component = row.get('maintenance_component')
+        pointer = row.get('source_service_id')
+        if pointer is not None:
+            # Older backups may have two unselected auto-generated reminders.
+            if pointer in pointers and (component or pointers[pointer]):
+                raise BackupSchemaError('Another reminder already covers this service next-due date.', path)
+            pointers[pointer] = component
+        if component is None:
+            continue
+        service = row.get('maintenance_service_id')
+        basis = row['maintenance_basis']
+        key = row['vehicle_id'], component
+        if not row.get('completed') and not row.get('dismissed'):
+            if key in active:
+                raise BackupSchemaError('Multiple open reminders for one component.', path)
+            active.add(key)
+        # A deleted source leaves a protected snapshot. Two deleted services
+        # might have shared the same date and odometer reading.
+        if service is not None or not basis['manual']:
+            occurrence = key, service if service is not None else (basis['date'], basis['odometer'])
+            if occurrence in occurrences:
+                raise BackupSchemaError('Duplicate maintenance occurrence.', path)
+            occurrences.add(occurrence)
+
+
+def check_maintenance_merge(plan):
+    """An incremental restore can map several archive records to one local vehicle."""
+    additions = []
+    for row in plan.prepared.records.get('reminders', []):
+        if not (row.get('maintenance_component') or row.get('source_service_id')):
+            continue
+        if plan.actions['reminders', row['id']]['action'] != 'create':
+            continue
+        merged = row.copy()
+        for field in ('vehicle_id', 'maintenance_service_id', 'source_service_id'):
+            if row.get(field) is None:
+                continue
+            parent = plan.actions.get((LINKS['reminders'][field], row[field]))
+            if parent and parent['target'] is not None:
+                merged[field] = parent['target'].id
+                if field == 'maintenance_service_id' and parent['target'].vehicle_id != merged['vehicle_id']:
+                    raise BackupSchemaError('The destination service belongs to another vehicle.', 'reminders')
+            elif parent and parent['action'] == 'create':
+                merged[field] = ('new', row[field])
+            elif field == 'maintenance_service_id':
+                raise BackupSchemaError('The selected maintenance service no longer exists.', 'reminders')
+            else:
+                merged[field] = None
+        additions.append(merged)
+    if additions:
+        for existing in plan.existing.get('reminders', {}).values():
+            if existing.maintenance_component or existing.source_service_id:
+                additions.append({field: getattr(existing, field) for field in
+                                  ('id', 'vehicle_id', 'completed', 'dismissed', 'source_service_id', *MAINTENANCE_FIELDS)})
+        _check_maintenance_occurrences(additions)
+
+
 def prepare_backup(data, *, validate_domains=True):
     """Validate the full payload before any data is inserted; adapt legacy DTOs.
 
@@ -433,7 +648,7 @@ def prepare_backup(data, *, validate_domains=True):
     legacy = version in LEGACY_VERSIONS
     # The fingerprint identifies the file as written, so it is taken before anything is dropped.
     file_fingerprint_source = data
-    if version != USER_BACKUP_VERSION:
+    if version not in _versions_since('4.8'):
         data = _without_retired_data(data)
     warnings = []
     if legacy:
@@ -446,6 +661,8 @@ def prepare_backup(data, *, validate_domains=True):
         allowed_root |= {'source_namespace', 'source_metadata'}
     required_root = allowed_root - {'warnings'}
     absent_collections = _collections_absent_from(version)
+    if 'inspection_results' in absent_collections and data.get('inspection_results'):
+        raise BackupSchemaError('Inspection history requires backup format 4.10.', 'inspection_results')
     required_root -= absent_collections
     if not legacy and (set(data) - allowed_root or required_root - set(data)):
         raise BackupSchemaError('Unsupported or missing backup collection or field.', 'backup')
@@ -458,6 +675,10 @@ def prepare_backup(data, *, validate_domains=True):
     source_vehicles = _list(data.get('vehicles', []), 'vehicles')
     for i, raw_vehicle in enumerate(source_vehicles):
         raw_vehicle = deepcopy(raw_vehicle)
+        if version not in _versions_since(CHARGING_SINCE):
+            if raw_vehicle.setdefault('charging_entries', []):
+                raise BackupSchemaError('Charging sessions require backup format 4.13.',
+                                        f'vehicles[{i}].charging_entries')
         if legacy:
             raw_vehicle.setdefault('id', -(i + 1))
         records['vehicles'].append((deepcopy(raw_vehicle), f'vehicles[{i}]'))
@@ -468,6 +689,14 @@ def prepare_backup(data, *, validate_domains=True):
                     row['vehicle_id'] = raw_vehicle.get('id')
                 elif row.get('vehicle_id') != raw_vehicle.get('id'):
                     raise BackupSchemaError('Entry vehicle does not match its containing vehicle.', f'vehicles[{i}].{kind}[{j}]')
+                if kind == 'charging_entries':
+                    field = f'vehicles[{i}].{kind}[{j}].electric_odometer'
+                    if version not in _versions_since(ELECTRIC_ODOMETER_SINCE):
+                        if row.setdefault('electric_odometer', None) is not None:
+                            raise BackupSchemaError('Electric readings require backup format 4.15.', field)
+                    # A vehicle's fuel type may have changed since the reading.
+                    if row.get('electric_odometer') is not None and distance_unit(raw_vehicle.get('distance_unit')) is None:
+                        raise BackupSchemaError('An electric reading needs a vehicle distance unit.', field)
                 records[kind].append((row, f'vehicles[{i}].{kind}[{j}]'))
     for kind in MODELS:
         if kind == 'vehicles' or kind in ENTRY_COLLECTIONS:
@@ -479,11 +708,39 @@ def prepare_backup(data, *, validate_domains=True):
             raise BackupSchemaError('Missing record collection.', kind)
         records[kind] = [(deepcopy(row), f'{kind}[{i}]') for i, row in enumerate(_list(data.get(kind, []), kind))]
     normalized = {}
+    reviewed_entries = {}
     next_missing_id = -1
     for kind, rows in records.items():
         normalized[kind] = []
         used_ids = set()
         for index, (row, path) in enumerate(rows):
+            review = None
+            if 'electric_review' in row:
+                if kind not in ('fuel_entries', 'charging_entries') or version not in _versions_since(ELECTRIC_REVIEWS_SINCE):
+                    raise BackupSchemaError('Electric reviews require a fuel or charging record in format 4.14.', path)
+                review = row.pop('electric_review')
+                if not isinstance(review, dict):
+                    raise BackupSchemaError('Expected an electric review.', f'{path}.electric_review')
+            if kind == 'todos' and version not in _versions_since(TASK_OPTIONS_SINCE):
+                defaults = dict(estimate_amount=None, estimate_currency=None, reminder_enabled=False,
+                                notification_state=None)
+                for field, default in defaults.items():
+                    if row.setdefault(field, default) is not default:
+                        raise BackupSchemaError('Task options require backup format 4.12.', f'{path}.{field}')
+            if kind == 'attachments' and version not in _versions_since(TASK_DOCUMENTS_SINCE):
+                for field in TASK_DOCUMENT_LINKS:
+                    if row.setdefault(field, None) is not None:
+                        raise BackupSchemaError('Task documents require backup format 4.16.', f'{path}.{field}')
+            if kind == 'inspection_results' and version not in _versions_since(INSPECTION_TASKS_SINCE):
+                for field in ('todo_id', 'task_linked_at'):
+                    if row.get(field) is not None:
+                        raise BackupSchemaError('Inspection tasks require backup format 4.11.', f'{path}.{field}')
+                    row[field] = None
+            if kind == 'reminders' and version not in _versions_since(MAINTENANCE_REMINDERS_SINCE):
+                for field in MAINTENANCE_FIELDS:
+                    if row.get(field) is not None:
+                        raise BackupSchemaError('Maintenance links require backup format 4.9.', f'{path}.{field}')
+                    row[field] = None
             if legacy:
                 aliases = {'date': ('entry_date',), 'odometer': ('mileage',),
                            'amount': ('cost', 'total_price', 'total_cost'),
@@ -539,6 +796,20 @@ def prepare_backup(data, *, validate_domains=True):
                     raise BackupSchemaError('Missing vehicle entry collection.', path)
             values = {field: _parse_field(MODELS[kind], field, row[field], f'{path}.{field}', validate_domains=validate_domains)
                       for field in FIELDS[kind] if field in row}
+            if kind == 'todos':
+                _validate_task_options(values, path)
+            if review is not None:
+                from app.services.electric_review_backup import validate_review
+                validate_review(kind, values, review, f'{path}.electric_review')
+                values['_electric_review'] = review
+                reviewed_entries[values['id']] = kind
+            if kind == 'charging_entries' and validate_domains:
+                from app.services.charging import validate_session
+                from app.utils.entryparse import InvalidFieldError
+                try:
+                    validate_session(values, historical=review is not None)
+                except InvalidFieldError as exc:
+                    raise BackupSchemaError(exc.error, f'{path}.{exc.field}' if exc.field else path) from None
             for field in FIELDS[kind]:
                 column = inspect(MODELS[kind]).columns[field]
                 if field not in values and not column.nullable and column.default is None:
@@ -576,6 +847,11 @@ def prepare_backup(data, *, validate_domains=True):
             raise BackupSchemaError('Multiple successors reference the same completion.', kind)
         if any(row.get('completed_from_id') == row['id'] for row in normalized[kind]):
             raise BackupSchemaError('A recurring record cannot succeed itself.', kind)
+    _validate_maintenance_reminders(normalized)
+    if normalized['inspection_results']:
+        from app.services.inspection_backup import validate_inspections, validate_task_links
+        validate_inspections(normalized['inspection_results'])
+        validate_task_links(normalized['inspection_results'], normalized['todos'])
     from app.services.reconciliation import validate_backup_reconciliation
     validate_backup_reconciliation(normalized)
     from app.services.attachment_consistency import validate_archive
@@ -600,7 +876,7 @@ def prepare_backup(data, *, validate_domains=True):
     if not isinstance(json_prefs, dict) or (not legacy and set(json_prefs) - set(PREFERENCE_JSON_KEYS)):
         raise BackupSchemaError('Unsupported portable preference data.', 'user.preferences.preferences')
     json_prefs = _parse_field(User, 'preferences', json_prefs, 'user.preferences.preferences')
-    parsed_prefs['preferences'] = {k: deepcopy(v) for k, v in json_prefs.items() if k in PREFERENCE_JSON_KEYS}
+    parsed_prefs['preferences'] = _portable_preferences(json_prefs, normalized['vehicles'])
     media_included = data.get('media_included', True if legacy else False)
     if not isinstance(media_included, bool):
         raise BackupSchemaError('Expected a boolean.', 'media_included')
@@ -610,7 +886,7 @@ def prepare_backup(data, *, validate_domains=True):
         raise BackupSchemaError('Invalid source namespace.', 'source_namespace')
     prepared = PreparedBackup(version, normalized, parsed_prefs, warnings, media_included,
                               namespace=namespace or 'backup:file:' + digest(file_fingerprint_source), batch_key=digest(file_fingerprint_source))
-    prepared.origins = parse_source_metadata(data.get('source_metadata', []), ids)
+    prepared.origins = parse_source_metadata(data.get('source_metadata', []), ids, reviewed_entries)
     return prepared
 
 
@@ -643,6 +919,8 @@ def import_records(user, prepared, merge_mode, id_maps, attachment_paths, *, con
     lock_imports(user.id)
     plan = ImportPlan(user, prepared)
     plan.validate_apply(conflict_policy, preview_token)
+    if prepared.import_format == 'backup' and 'dashboard_layout' not in prepared.preferences.get('preferences', {}):
+        dashboard_layout.clear_dangling_favourite(user)
     plan.begin(conflict_policy)
     summary.update(plan.result())
     summary['skipped_conflicts'] = 0
@@ -716,7 +994,15 @@ def import_records(user, prepared, merge_mode, id_maps, attachment_paths, *, con
             flag_modified(obj, 'updated_at')
     for key, value in prepared.preferences.items():
         if key == 'preferences':
-            user.preferences = {**(user.preferences or {}), **value}
+            portable = dict(value)
+            layout = portable.pop('dashboard_layout', None)
+            if layout is not None:
+                # Replays may keep an existing vehicle that has since been archived.
+                mapped = id_maps['vehicles'].get(layout['favourite_vehicle_id'])
+                portable['dashboard_layout'] = {
+                    **layout, 'favourite_vehicle_id': dashboard_layout.active_vehicle_id(user, mapped, lock=True),
+                }
+            user.preferences = {**(user.preferences or {}), **portable}
         else:
             setattr(user, key, value)
     from app.services.fuel_efficiency import recalculate_efficiencies
@@ -731,6 +1017,13 @@ def import_records(user, prepared, merge_mode, id_maps, attachment_paths, *, con
     db.session.flush()
     for vehicle_id in {obj.vehicle_id for (kind, _), (obj, _) in created.items() if kind in TIRE_COLLECTIONS}:
         validate_vehicle(vehicle_id)
+    # Assign the fresh local revision only after the fuel rebuild and link
+    # updates have finished. A replay must never revive a stale undo.
+    for obj, row in created.values():
+        if '_electric_review' in row:
+            review = row['_electric_review']
+            db.session.add(ElectricReview(entry_id=obj.id, original=review['original'], events=review['events'],
+                                          revision=obj.revision if review['undo_available'] else None))
     from app.services.reconciliation import validate_restored_allocations
     validate_restored_allocations(user.id)
     summary['new_records'] = len(created)
@@ -738,13 +1031,18 @@ def import_records(user, prepared, merge_mode, id_maps, attachment_paths, *, con
     return summary
 
 
-def export_source_metadata(user):
+def export_source_metadata(user, reviewed_entries):
     """Portable active provenance; deleted-target tombstones remain operational."""
     from app.models import ImportIdentity, ImportBatch
     from app.services.import_identity import created_stamp
     result = []
     for identity in ImportIdentity.query.filter_by(user_id=user.id).order_by(ImportIdentity.id):
-        model = MODELS.get(identity.entity_kind)
+        # A reviewed entry retains the identity of the original source kind.
+        # Restrict that exception to the two interchangeable review targets.
+        target_kind = identity.entity_kind
+        if target_kind in ('fuel_entries', 'charging_entries'):
+            target_kind = reviewed_entries.get(identity.target_id, target_kind)
+        model = MODELS.get(target_kind)
         target = model.query.filter_by(id=identity.target_id, user_id=user.id).first() if model else None
         if target is None or created_stamp(target) != identity.target_created_at:
             continue
@@ -762,12 +1060,18 @@ def export_source_metadata(user):
     return result
 
 
-def parse_source_metadata(raw, ids):
+def parse_source_metadata(raw, ids, reviewed_entries):
     from app.services.import_identity import digest
     parsed, seen = {}, set()
     for row in _list(raw, 'source_metadata'):
         allowed = {'kind', 'target_id', 'namespace', 'source_id', 'source_hash', 'source_payload', 'original_payload', 'first_batch', 'last_batch'}
-        if not isinstance(row, dict) or set(row) != allowed or not isinstance(row['kind'], str) or row['kind'] not in MODELS or type(row['target_id']) is not int or row['target_id'] not in ids[row['kind']]:
+        if (not isinstance(row, dict) or set(row) != allowed or not isinstance(row['kind'], str)
+                or row['kind'] not in MODELS or type(row['target_id']) is not int):
+            raise BackupSchemaError('Invalid source metadata target.', 'source_metadata')
+        target_kind = row['kind']
+        if target_kind in ('fuel_entries', 'charging_entries'):
+            target_kind = reviewed_entries.get(row['target_id'], target_kind)
+        if row['target_id'] not in ids[target_kind]:
             raise BackupSchemaError('Invalid source metadata target.', 'source_metadata')
         if any(not isinstance(row[key], str) or not 1 <= len(row[key]) <= 160 for key in ('namespace', 'source_id')):
             raise BackupSchemaError('Invalid source identity.', 'source_metadata')
@@ -779,5 +1083,5 @@ def parse_source_metadata(raw, ids):
         if key in seen:
             raise BackupSchemaError('Duplicate source identity.', 'source_metadata')
         seen.add(key)
-        parsed.setdefault((row['kind'], row['target_id']), []).append(deepcopy(row))
+        parsed.setdefault((target_kind, row['target_id']), []).append(deepcopy(row))
     return parsed

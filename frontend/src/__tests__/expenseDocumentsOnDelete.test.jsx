@@ -26,7 +26,7 @@ vi.mock('../contexts/LanguageContext', () => ({
 }))
 vi.mock('../hooks/useDateFormat', () => ({ useDateFormat: () => ({ formatDate: value => value }) }))
 vi.mock('../services/api', () => ({
-  vehicleApi: { getById: vi.fn() },
+  vehicleApi: { getHeader: vi.fn() },
   consumableApi: { getByVehicle: vi.fn(), delete: vi.fn() },
 }))
 
@@ -38,7 +38,7 @@ const WITHOUT_DOCUMENT = { id: 12, consumable_type: 'battery', date: '2026-06-02
   attachments: [] }
 
 beforeEach(() => {
-  vehicleApi.getById.mockResolvedValue({ data: { id: 7, name: 'Car', distance_unit: 'km' } })
+  vehicleApi.getHeader.mockResolvedValue({ data: { id: 7, name: 'Car', distance_unit: 'km' } })
   consumableApi.getByVehicle.mockResolvedValue({ data: { entries: [WITH_DOCUMENT, WITHOUT_DOCUMENT] } })
   consumableApi.delete.mockResolvedValue({ data: {} })
 })

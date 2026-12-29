@@ -12,6 +12,10 @@ The same byte-identical file and same normalized selection return the existing o
 
 ## Review and confirm
 
+After [electric fuel review](CHARGING.md#historical-review-and-one-expense)
+or undo, an earlier statement allocation needs a fresh confirmation. The
+same expense ID remains available for matching as fuel or charging.
+
 Suggestions use the same original currency and sign, a seven-day date window, and deterministic ordering by exact available amount, vendor equality, date distance and expense ID within each page. Search expense titles to find older records. Candidate pages contain at most 50 expenses. Review receipts with the existing attachment viewer. Scheduled insurance premiums are estimates and are not candidates; optional payment-matching proposal 8 is not implemented.
 
 Enter signed allocations explicitly (dot decimals in allocation inputs). A row may allocate to multiple expenses, and several rows or statements may allocate to one expense. The server locks expenses, verifies displayed revisions and prevents allocations exceeding either a statement row or the expense's available amount. Saving a row replaces its previous allocation list. Enter all allocations to retain, including those on other candidate pages. Blank allocations and a blank exclusion reason clear that row. A row can instead be explicitly excluded with a reason and no allocations. Partial matches stay unmatched. Totals show statement, allocated, excluded and remaining amounts separately by original currency; a net zero balance does not resolve individual rows.

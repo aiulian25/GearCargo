@@ -1,11 +1,13 @@
 import useExpenseNavigation from '../../hooks/useExpenseNavigation'
-import { useMutationIntent } from '../../hooks/useMutationIntent'
-import { useState, useEffect, useRef } from 'react'
-import { useParams, useSearchParams } from 'react-router-dom'
+import VehicleRecordForm from '../../components/vehicles/VehicleRecordForm'
+import { TaskOptions } from '../../components/vehicles/TaskOptions'
+import TaskWorkshop from '../../components/vehicles/TaskWorkshop'
+import { useTaskOptions, validTaskOptions } from '../../hooks/useTaskOptions'
+import { useState, useRef } from 'react'
 import { isOfflineWriteError, announceOfflineSaved } from '../../utils/offlineWrite'
 import { useForm } from 'react-hook-form'
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges'
-import { vehicleApi, attachmentApi } from '../../services/api'
+import { attachmentApi } from '../../services/api'
 import { useTranslation } from '../../contexts/LanguageContext'
 import api from '../../services/api'
 import ReceiptUpload from '../../components/ReceiptUpload'
@@ -32,72 +34,45 @@ const Icons = {
 // Todo API (may need to be added to the backend)
 const todoApi = {
   create: (data, config) => api.post('/todos', data, config),
-  get: (id) => api.get(`/todos/${id}`),
+  get: async id => {
+    const response = await api.get(`/todos/${id}`)
+    if (response.data?.task_options_version === 1 && !validTaskOptions(response.data)) {
+      throw new Error('Incomplete task options')
+    }
+    return response
+  },
   update: (id, data, config) => api.put(`/todos/${id}`, data, config),
 }
 
 export default function AddVehicleTodo() {
-  const mutation = useMutationIntent()
+  return <VehicleRecordForm form={TodoForm} getRecord={todoApi.get} />
+}
+
+function TodoForm({ vehicleId, editId, vehicle, entry, mutation }) {
   const savedEntry = useRef(null)
-  const { id: vehicleId } = useParams()
-  const [searchParams] = useSearchParams()
-  const editId = searchParams.get('edit')
   const isEditMode = !!editId
   const navigate = useExpenseNavigation(vehicleId)
   const { t } = useTranslation()
   
-  const [vehicle, setVehicle] = useState(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState('')
-  const [isLoading, setIsLoading] = useState(true)
   const [receiptFile, setReceiptFile] = useState(null)
-  const [existingAttachments, setExistingAttachments] = useState([])
   
-  const { register, handleSubmit, formState: { errors, isDirty }, reset } = useForm({
+  const options = useTaskOptions((entry ?? vehicle).task_options_version === 1, entry)
+  const { register, watch, handleSubmit, formState: { errors, isDirty } } = useForm({
     defaultValues: {
-      title: '',
-      description: '',
-      priority: 'medium',
-      due_date: '',
-      repeat: '',   // F15: '' | weekly | monthly | yearly
+      title: entry?.title || '',
+      description: entry?.description || '',
+      priority: entry?.priority || 'medium',
+      due_date: entry?.due_date?.split('T')[0] || '',
+      repeat: entry?.recurring ? (entry?.frequency || '') : '',
     }
   })
-  
-  useEffect(() => {
-    const fetchData = async () => {
-      try {
-        const response = await vehicleApi.getById(vehicleId)
-        setVehicle(response.data)
-        
-        // If edit mode, fetch the entry
-        if (isEditMode) {
-          const entryRes = await todoApi.get(editId)
-          const entry = entryRes.data
-          mutation.capture(entry)
-          
-          reset({
-            title: entry.title || '',
-            description: entry.description || '',
-            priority: entry.priority || 'medium',
-            due_date: entry.due_date ? entry.due_date.split('T')[0] : '',
-            repeat: entry.recurring ? (entry.frequency || '') : '',
-          })
-          
-        }
-      } catch (error) {
-        console.error('Failed to fetch data:', error)
-        navigate('/vehicles')
-      } finally {
-        setIsLoading(false)
-      }
-    }
-    
-    fetchData()
-  }, [vehicleId, editId, isEditMode, navigate, reset, mutation])
-  
-  const markSaved = useUnsavedChanges(isDirty || receiptFile)
+
+  const markSaved = useUnsavedChanges(isDirty || receiptFile || options.dirty)
 
   const onSubmit = async (data) => {
+    if (options.invalid || isSubmitting) return
     setIsSubmitting(true)
     setError('')
     
@@ -109,7 +84,8 @@ export default function AddVehicleTodo() {
         vehicle_id: parseInt(vehicleId),
         recurring: !!repeat,
         frequency: repeat || null,
-        frequency_value: 1,
+        frequency_value: repeat && repeat === entry?.frequency ? entry.frequency_value || 1 : 1,
+        ...options.payload,
       }
       
       const targetId = editId || savedEntry.current?.id
@@ -127,11 +103,11 @@ export default function AddVehicleTodo() {
       }
 
       // Upload document if selected (only for new entries or if new file selected)
-      const entryId = targetId || savedEntry.current?.id
-      if (receiptFile && entryId) {
+      const taskId = targetId || savedEntry.current?.id
+      if (receiptFile && taskId) {
         await attachmentApi.upload(receiptFile, {
           vehicleId: parseInt(vehicleId),
-          entryId: entryId,
+          todoId: taskId,
           category: 'document',
         })
       }
@@ -160,17 +136,7 @@ export default function AddVehicleTodo() {
     { value: 'medium', label: t('priorities.medium') || 'Medium', color: 'text-amber-500' },
     { value: 'high', label: t('priorities.high') || 'High', color: 'text-red-500' },
   ]
-  
-  if (isLoading) {
-    return (
-      <div className="p-4">
-        <div className="skeleton h-12 rounded-xl mb-4" />
-        <div className="skeleton h-40 rounded-xl mb-4" />
-        <div className="skeleton h-40 rounded-xl" />
-      </div>
-    )
-  }
-  
+
   return (
     <div className="pb-4">
       {/* Header */}
@@ -186,16 +152,16 @@ export default function AddVehicleTodo() {
         </div>
         <button 
           onClick={handleSubmit(onSubmit)}
-          disabled={isSubmitting}
+          disabled={isSubmitting || options.invalid}
           className="btn btn-primary btn-sm"
         >
-          {isSubmitting ? Icons.spinner : (t('common.save') || 'Save')}
+          {isSubmitting ? <>{Icons.spinner}<span role="status" className="sr-only">{t('common.saving')}</span></> : t('common.save')}
         </button>
       </div>
       
       <form onSubmit={handleSubmit(onSubmit)} className="p-4 space-y-4">
         {error && (
-          <div className="bg-red-500/10 border border-red-500/20 text-red-500 px-4 py-3 rounded-xl text-sm">
+          <div role="alert" className="bg-red-500/10 border border-red-500/20 text-red-500 px-4 py-3 rounded-xl text-sm">
             {error}
           </div>
         )}
@@ -247,7 +213,7 @@ export default function AddVehicleTodo() {
         
         {/* Priority & Due Date */}
         <div className="card space-y-4">
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid sm:grid-cols-2 gap-3">
             <div>
               <label htmlFor="priority" className="block text-xs text-(--color-text-muted) mb-1">
                 {t('addTodo.priority') || 'Priority'}
@@ -266,11 +232,13 @@ export default function AddVehicleTodo() {
               <input
                 id="due_date"
                 type="date"
-                {...register('due_date')}
-                className="input"
+                {...register('due_date', { onChange: event => { if (!event.target.value) options.setReminder(false) } })}
+                className="input min-w-0 scroll-my-28 dark:scheme-dark focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-(--color-text-primary)"
               />
             </div>
           </div>
+
+          <TaskOptions prefix="todo" options={options} dueDate={watch('due_date')} completed={entry?.completed} busy={isSubmitting} />
 
           {/* F15: Repeats — a recurring todo respawns its next occurrence on
               completion. Needs a due date to advance from. */}
@@ -280,15 +248,25 @@ export default function AddVehicleTodo() {
             </label>
             <select id="repeat" {...register('repeat')} className="input">
               <option value="">{t('addReminder.noRepeat') || 'Does not repeat'}</option>
+              {entry?.frequency === 'daily' && <option value="daily">{t('taskOptions.daily')}</option>}
               <option value="weekly">{t('recurring.weekly') || 'Weekly'}</option>
               <option value="monthly">{t('recurring.monthly') || 'Monthly'}</option>
               <option value="yearly">{t('recurring.annual') || 'Yearly'}</option>
             </select>
+            {options.supported && watch('repeat') && (options.amount || options.reminder) &&
+              <p className="mt-1 text-xs text-(--color-text-secondary)">{t('taskOptions.repeatHint')}</p>}
           </div>
         </div>
         
+        {entry?.workshop_version === 1 && entry.vehicle_id === vehicle.id && !isSubmitting &&
+          <div className="card">
+            <TaskWorkshop vehicleId={vehicle.id} task={entry} open={entry.completed === false && !vehicle.archived} />
+          </div>}
+
         {/* Document Upload */}
         <div className="card">
+          {entry?.attachments?.map(item => <a key={item.id} className="flex items-center min-h-11 break-all underline"
+            href={attachmentApi.getViewUrl(item.id)} target="_blank" rel="noreferrer">{item.original_filename || t('common.attachment')}</a>)}
           <ReceiptUpload
             selectedFile={receiptFile}
             onFileSelect={setReceiptFile}

@@ -1,15 +1,14 @@
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges'
-import { localDate } from '../../utils/dateFormat'
+import { addCalendarYears, localDate, parseCalendarDate } from '../../utils/dateFormat'
 import useExpenseNavigation from '../../hooks/useExpenseNavigation'
-import { readPrivateNavigationState } from '../../utils/privateNavigation'
-import toast from 'react-hot-toast'
+import useInvoiceReview from '../../hooks/useInvoiceReview'
+import { InvoiceSource, InvoiceConfirmation } from '../../components/vehicles/InvoiceReview'
 import { saveExpenseWithReceipt } from '../../utils/receiptExpense'
-import { useMutationIntent } from '../../hooks/useMutationIntent'
-import { useState, useEffect } from 'react'
-import { useParams, useSearchParams, useLocation } from 'react-router-dom'
+import VehicleRecordForm from '../../components/vehicles/VehicleRecordForm'
+import { useState } from 'react'
 import { isOfflineWriteError, announceOfflineSaved } from '../../utils/offlineWrite'
 import { useForm } from 'react-hook-form'
-import { vehicleApi, consumableApi } from '../../services/api'
+import { consumableApi } from '../../services/api'
 import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import ReceiptUpload from '../../components/ReceiptUpload'
 
@@ -34,101 +33,67 @@ const CONSUMABLE_TYPES = [
 ]
 
 export default function AddVehicleConsumable() {
-  const mutation = useMutationIntent()
-  const { id: vehicleId } = useParams()
-  const [searchParams] = useSearchParams()
-  const editId = searchParams.get('edit')
+  return <VehicleRecordForm acceptReceipt="consumable" form={ConsumableForm} getRecord={consumableApi.get} />
+}
+
+function validPurchaseDate(value) {
+  const latest = addCalendarYears(new Date().toISOString().slice(0, 10), 50)
+  return parseCalendarDate(value) && value >= '1900-01-01' && value <= latest
+}
+
+function ConsumableForm({ vehicleId, editId, vehicle, entry, mutation, prefill, owner }) {
   const isEditMode = !!editId
   const navigate = useExpenseNavigation(vehicleId)
-  const location = useLocation()
   const { t } = useTranslation()
   const { currency, symbolFor } = useCurrency()
 
-  const [vehicle, setVehicle] = useState(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState('')
-  const [isLoading, setIsLoading] = useState(true)
   const [receiptFile, setReceiptFile] = useState(null)
+  const receipt = prefill?.receipt
+  const review = useInvoiceReview(receipt, owner, navigate)
+  // A reviewed document supplies no replacement or wear defaults.
+  const replacement = receipt ? null : prefill
+  // Entry.to_dict falls back to title when the description is empty.
+  const hasDescription = !!entry?.description && entry.description !== entry.title
 
-  const { register, handleSubmit, formState: { errors, isDirty }, reset, watch } = useForm({
+  // New consumables may carry a replacement part or a bank statement prefill.
+  const { register, handleSubmit, formState: { isDirty, errors }, watch } = useForm({
     defaultValues: {
-      consumable_type: 'tire',
-      brand: '',
-      date: localDate(),
-      odometer: '',
-      amount: '',
-      currency: currency.code,
-      quantity: 1,
-      expected_lifespan_km: '',
-      expected_lifespan_months: '',
-      warranty_months: '',
-      notes: '',
+      consumable_type: entry?.consumable_type ?? replacement?.consumable_type ?? (receipt ? '' : 'tire'),
+      ...(receipt && { description: prefill.consumableDescription?.trim() || '' }),
+      ...(hasDescription && { description: entry.description }),
+      brand: entry?.brand ?? replacement?.brand ?? '',
+      date: entry?.date?.split('T')[0] ?? prefill?.date ?? (receipt ? '' : localDate()),
+      odometer: entry ? (entry.install_odometer ?? entry.odometer ?? '') : (receipt ? '' : vehicle.current_mileage || ''),
+      amount: entry?.amount ?? prefill?.amount ?? '',
+      currency: entry?.currency ?? prefill?.currency ?? currency.code,
+      quantity: entry?.quantity ?? replacement?.quantity ?? 1,
+      expected_lifespan_km: entry?.expected_lifespan_km ?? replacement?.expected_lifespan_km ?? '',
+      expected_lifespan_months: entry?.expected_lifespan_months ?? replacement?.expected_lifespan_months ?? '',
+      warranty_months: entry?.warranty_months ?? '',
+      notes: entry?.notes || '',
     },
   })
   const entryCurrencySymbol = symbolFor(watch('currency'))
+  const positiveCount = receipt ? {
+    validate: value => value === '' || (/^\d+$/.test(value) && +value > 0 && +value <= 2147483647)
+      || t('validation.invalidNumber'),
+  } : undefined
+  const fieldError = name => receipt && errors[name] && (
+    <p role="alert" className="text-xs text-red-500 mt-1">{errors[name].message}</p>
+  )
 
-  useEffect(() => {
-    const fetchData = async () => {
-      try {
-        const response = await vehicleApi.getById(vehicleId)
-        setVehicle(response.data)
-
-        if (isEditMode) {
-          const entryRes = await consumableApi.get(editId)
-          const entry = entryRes.data
-          mutation.capture(entry)
-          reset({
-            consumable_type: entry.consumable_type || 'tire',
-            brand: entry.brand || '',
-            date: entry.date ? entry.date.split('T')[0] : localDate(),
-            odometer: entry.install_odometer ?? entry.odometer ?? '',
-            amount: entry.amount || '',
-            currency: entry.currency || currency.code,
-            quantity: entry.quantity || 1,
-            expected_lifespan_km: entry.expected_lifespan_km ?? '',
-            expected_lifespan_months: entry.expected_lifespan_months ?? '',
-            warranty_months: entry.warranty_months ?? '',
-            notes: entry.notes || '',
-          })
-        } else {
-          // Create mode. Pre-fill the odometer with the vehicle's current
-          // reading for convenience, and — F43 "Replace now" — carry over the
-          // worn part's type/brand/lifespans from router state so replacing is
-          // two taps (the new entry then supersedes the old one, F43 due.py).
-          const prefill = readPrivateNavigationState(location.state)?.prefill
-          reset((prev) => ({
-            ...prev,
-            ...(response.data?.current_mileage ? { odometer: response.data.current_mileage } : {}),
-            ...(prefill ? {
-              consumable_type: prefill.consumable_type ?? prev.consumable_type,
-              brand: prefill.brand ?? '',
-              date: prefill.date ?? prev.date,
-              amount: prefill.amount ?? prev.amount,
-              currency: prefill.currency ?? prev.currency,
-              quantity: prefill.quantity ?? 1,
-              expected_lifespan_km: prefill.expected_lifespan_km ?? '',
-              expected_lifespan_months: prefill.expected_lifespan_months ?? '',
-              warranty_months: prefill.warranty_months ?? '',
-            } : {}),
-          }))
-        }
-      } catch (err) {
-        console.error('Failed to fetch data:', err)
-        navigate('/vehicles')
-      } finally {
-        setIsLoading(false)
-      }
-    }
-    fetchData()
-  }, [vehicleId, editId, isEditMode, navigate, reset, mutation, location.state, currency.code])
-
-  const markSaved = useUnsavedChanges(isDirty || receiptFile)
+  const markSaved = useUnsavedChanges(isDirty || receiptFile || receipt)
 
   const onSubmit = async (data) => {
+    if (!review.beginSave()) return
     setIsSubmitting(true)
     setError('')
     try {
       const payload = {
+        ...review.link,
+        ...((receipt || hasDescription) && { description: data.description.trim() }),
         vehicle_id: parseInt(vehicleId),
         consumable_type: data.consumable_type,
         brand: data.brand || null,
@@ -145,10 +110,9 @@ export default function AddVehicleConsumable() {
         notes: data.notes || null,
       }
 
-      if (receiptFile) {
-        const result = await saveExpenseWithReceipt({ resource: 'consumables', editId,
-          payload, config: mutation.options(), file: receiptFile, attachmentId: null })
-        if (result.receiptPending) toast(t('pwa.sync.receipts.savedPending'), { duration: 8000 })
+      if (receiptFile || receipt) {
+        await saveExpenseWithReceipt({ resource: 'consumables', editId,
+          payload, config: mutation.options(), file: receiptFile, attachmentId: receipt?.attachmentId ?? null })
       } else if (isEditMode) {
         await consumableApi.update(editId, payload, mutation.options())
       } else {
@@ -167,7 +131,9 @@ export default function AddVehicleConsumable() {
       // Prefer the server's message_key so the reason (malformed date,
       // non-numeric cost, odometer or lifespan) is shown in the user's own language.
       const data = err.response?.data
-      setError((data?.message_key && t(data.message_key))
+      review.unlock()
+      setError((err.message === 'RECEIPT_ALREADY_QUEUED' && t('receiptReview.pending'))
+        || (data?.message_key && t(data.message_key))
         || data?.error
         || err.message
         || t('addConsumable.error')
@@ -177,67 +143,88 @@ export default function AddVehicleConsumable() {
     }
   }
 
-  if (isLoading) {
-    return (
-      <div className="flex items-center justify-center min-h-[60vh]" role="status" aria-label={t('common.loading') || 'Loading...'}>
-        <div className="animate-spin rounded-full h-8 w-8 border-2 border-(--color-accent) border-t-transparent" />
-      </div>
-    )
-  }
-
   const distanceUnit = vehicle?.distance_unit === 'miles' ? (t('common.miles') || 'mi') : (t('common.km') || 'km')
 
   return (
     <div className="max-w-xl mx-auto px-4 py-6">
-      <div className="flex items-center justify-between mb-6">
-        <h1 className="text-lg font-semibold">
-          {isEditMode ? (t('addConsumable.editTitle') || 'Edit Consumable') : (t('addConsumable.title') || 'Add Consumable')}
-        </h1>
-        <button onClick={() => navigate(`/vehicles/${vehicleId}/consumables`)} className="btn-icon" aria-label={t('common.close') || 'Close'}>
+      <div className="flex items-center justify-between gap-3 mb-6">
+        <div className="min-w-0">
+          <h1 className="text-lg font-semibold">
+            {isEditMode ? (t('addConsumable.editTitle') || 'Edit Consumable') : (t('addConsumable.title') || 'Add Consumable')}
+          </h1>
+          <p className="text-sm text-(--color-text-secondary) wrap-anywhere">{vehicle.name}</p>
+        </div>
+        <button onClick={receipt ? review.close : () => navigate(`/vehicles/${vehicleId}/consumables`)}
+          disabled={!!receipt && isSubmitting} className="btn-icon" aria-label={t('common.close') || 'Close'}>
           {Icons.close}
         </button>
       </div>
 
-      {error && (
+      {error && !receipt && (
         <div className="mb-4 p-3 rounded-lg bg-red-500/10 border border-red-500/20 text-sm text-red-600 dark:text-red-400" role="alert">
           {error}
         </div>
       )}
 
-      <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
+      <form onSubmit={handleSubmit(onSubmit)} onChange={review.onChange} className="space-y-4">
+        {receipt && <InvoiceSource prefill={prefill} />}
+        <fieldset className="min-w-0 space-y-4" disabled={!!receipt && isSubmitting}>
         {/* Type */}
         <div>
-          <label className="label" htmlFor="consumable_type">{t('addConsumable.type') || 'Type'}</label>
-          <select id="consumable_type" className="input" {...register('consumable_type', { required: true })}>
+          <label className="label" htmlFor="consumable_type">{t('addConsumable.type') || 'Type'}{receipt && ' *'}</label>
+          <select id="consumable_type" className="input" {...register('consumable_type', {
+            required: receipt ? t('receiptReview.consumableTypeRequired') : true,
+          })}>
+            {receipt && <option value="">{t('receiptReview.chooseConsumableType')}</option>}
             {CONSUMABLE_TYPES.map((typeKey) => (
               <option key={typeKey} value={typeKey}>
                 {t(`consumableTypes.${typeKey}`) || typeKey}
               </option>
             ))}
           </select>
+          {fieldError('consumable_type')}
         </div>
+
+        {(receipt || hasDescription) && <div>
+          <label htmlFor="description" className="label">{t('receiptReview.consumableDescription')}{receipt && ' *'}</label>
+          <textarea id="description" rows={2} className="input" {...register('description', receipt ? {
+            validate: value => !!value.trim() || t('receiptReview.descriptionRequired'),
+          } : undefined)} />
+          {fieldError('description')}
+        </div>}
 
         {/* Brand + Quantity */}
         <div className="grid grid-cols-2 gap-3">
           <div>
             <label className="label" htmlFor="brand">{t('addConsumable.brand') || 'Brand'}</label>
-            <input id="brand" type="text" className="input" placeholder={t('common.optional') || 'Optional'} {...register('brand')} />
+            <input id="brand" type="text" maxLength={receipt ? 100 : undefined} className="input" placeholder={t('common.optional') || 'Optional'} {...register('brand')} />
           </div>
           <div>
             <label className="label" htmlFor="quantity">{t('addConsumable.quantity') || 'Quantity'}</label>
-            <input id="quantity" type="number" inputMode="numeric" min="1" className="input" {...register('quantity')} />
+            <input id="quantity" type="number" inputMode="numeric" min="1" className="input" {...register('quantity', positiveCount)} />
+            {fieldError('quantity')}
           </div>
         </div>
 
         {/* Date + Cost */}
         <div className="grid grid-cols-2 gap-3">
           <div>
-            <label className="label" htmlFor="date">{t('addConsumable.installDate') || 'Install Date'}</label>
-            <input id="date" type="date" className="input" {...register('date', { required: true })} />
+            <label className="label" htmlFor="date">
+              {receipt ? t('receiptReview.consumableDate') + ' *' : (t('addConsumable.installDate') || 'Install Date')}
+            </label>
+            <input id="date" type="date" className="input" {...register('date', {
+              required: receipt ? t('validation.required') : true,
+              validate: receipt ? value => validPurchaseDate(value) || t('validation.invalidDate') : undefined,
+            })} />
+            {fieldError('date')}
           </div>
           <div>
-            <label className="label" htmlFor="amount">{t('addConsumable.cost') || 'Cost'} ({entryCurrencySymbol})</label>
-            <input id="amount" type="number" inputMode="decimal" step="0.01" min={Number(readPrivateNavigationState(location.state)?.prefill?.amount) < 0 ? undefined : 0} className="input" placeholder="0.00" {...register('amount')} />
+            <label className="label" htmlFor="amount">
+              {receipt ? t('receiptReview.consumableAmount') : (t('addConsumable.cost') || 'Cost')} ({entryCurrencySymbol}){receipt && ' *'}
+            </label>
+            <input id="amount" type="number" inputMode="decimal" step="0.01" min={receipt ? 0.01 : Number(prefill?.amount) < 0 ? undefined : 0}
+              className="input" placeholder="0.00" {...register('amount', review.rules.total_cost)} />
+            {fieldError('amount')}
           </div>
         </div>
 
@@ -246,7 +233,8 @@ export default function AddVehicleConsumable() {
           <label className="label" htmlFor="odometer">
             {t('addConsumable.installOdometer') || 'Odometer at install'} ({distanceUnit})
           </label>
-          <input id="odometer" type="number" inputMode="numeric" min="0" className="input" {...register('odometer')} />
+          <input id="odometer" type="number" inputMode="numeric" min="0" className="input" {...register('odometer', review.rules.mileage)} />
+          {fieldError('odometer')}
         </div>
 
         {/* Expected lifespan — drives the wear estimate */}
@@ -255,11 +243,13 @@ export default function AddVehicleConsumable() {
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="label" htmlFor="expected_lifespan_km">{t('addConsumable.lifespanKm') || 'Distance'} ({distanceUnit})</label>
-              <input id="expected_lifespan_km" type="number" inputMode="numeric" min="0" className="input" placeholder={t('common.optional') || 'Optional'} {...register('expected_lifespan_km')} />
+              <input id="expected_lifespan_km" type="number" inputMode="numeric" min={receipt ? 1 : 0} className="input" placeholder={t('common.optional') || 'Optional'} {...register('expected_lifespan_km', positiveCount)} />
+              {fieldError('expected_lifespan_km')}
             </div>
             <div>
               <label className="label" htmlFor="expected_lifespan_months">{t('addConsumable.lifespanMonths') || 'Months'}</label>
-              <input id="expected_lifespan_months" type="number" inputMode="numeric" min="0" className="input" placeholder={t('common.optional') || 'Optional'} {...register('expected_lifespan_months')} />
+              <input id="expected_lifespan_months" type="number" inputMode="numeric" min={receipt ? 1 : 0} className="input" placeholder={t('common.optional') || 'Optional'} {...register('expected_lifespan_months', positiveCount)} />
+              {fieldError('expected_lifespan_months')}
             </div>
           </div>
           <p className="text-2xs text-(--color-text-muted) mt-2">
@@ -270,7 +260,8 @@ export default function AddVehicleConsumable() {
         {/* Warranty */}
         <div>
           <label className="label" htmlFor="warranty_months">{t('addConsumable.warrantyMonths') || 'Warranty (months)'}</label>
-          <input id="warranty_months" type="number" inputMode="numeric" min="0" className="input" placeholder={t('common.optional') || 'Optional'} {...register('warranty_months')} />
+          <input id="warranty_months" type="number" inputMode="numeric" min="0" className="input" placeholder={t('common.optional') || 'Optional'} {...register('warranty_months', review.rules.warranty_months)} />
+          {fieldError('warranty_months')}
         </div>
 
         {/* Notes */}
@@ -279,19 +270,24 @@ export default function AddVehicleConsumable() {
           <textarea id="notes" rows="2" className="input" placeholder={t('common.optional') || 'Optional'} {...register('notes')} />
         </div>
 
+        {receipt && <InvoiceConfirmation kind={receipt.kind} review={review} error={error}
+          busy={isSubmitting} spinner={Icons.spinner} />}
+        </fieldset>
+
         {/* Receipt */}
-        {!isEditMode && (
+        {!receipt && !isEditMode && (
           <ReceiptUpload
             durableDraft
+            selectedFile={receiptFile}
             onFileSelect={setReceiptFile}
             onFileRemove={() => setReceiptFile(null)}
           />
         )}
 
-        <button type="submit" disabled={isSubmitting} className="btn-primary w-full flex items-center justify-center gap-2">
+        {!receipt && <button type="submit" disabled={isSubmitting} className="btn-primary w-full flex items-center justify-center gap-2">
           {isSubmitting && Icons.spinner}
           <span>{isEditMode ? (t('common.save') || 'Save') : (t('addConsumable.submit') || 'Add Consumable')}</span>
-        </button>
+        </button>}
       </form>
     </div>
   )

@@ -1,3 +1,5 @@
+import { chargingTarget } from './mutationProtocol'
+
 // Only ordinary JSON record writes are replayable. Actions, uploads, account,
 // security, admin, backup/restore/export and query-string variants stay online.
 export const QUEUE_NAME = 'gearcargo-account-queue-v1'
@@ -8,6 +10,7 @@ const RECORD = /^\/api\/(vehicles|fuel|services|repairs|taxes|parking|insurance|
 
 export function isOfflineWrite(url, method, origin) {
   if (url.origin !== origin || url.search) return false
+  if (chargingTarget(url, method, origin)) return true
   if (url.pathname === '/api/appointments') return method === 'POST'
   // Readings are independent observations on an existing, revision-checked set.
   // Fitments/corrections remain online because they change the vehicle timeline.

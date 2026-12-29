@@ -30,7 +30,7 @@ def preview_metrics(connection, lock=False):
     snapshots, changes, reviews = [], [], []
     for vehicle in connection.execute(vehicles.order_by(Vehicle.id)):
         statement = select(FuelEntry.id, cast(FuelEntry.date, String).label('date'), FuelEntry.odometer,
-                           cast(FuelEntry.liters, String).label('liters'), FuelEntry.full_tank,
+                           cast(FuelEntry.liters, String).label('liters'), FuelEntry.full_tank, FuelEntry.fuel_type,
                            FuelEntry.trip_distance, FuelEntry.fuel_efficiency).where(
                                FuelEntry.vehicle_id == vehicle.id, FuelEntry.user_id == vehicle.user_id).order_by(FuelEntry.date, FuelEntry.id)
         if lock and connection.dialect.name == 'postgresql':

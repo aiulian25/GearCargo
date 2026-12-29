@@ -1,0 +1,9 @@
+build,garage,device,seasonal_ms,search1_ms,search2_ms,search3_ms,search4_ms,search5_ms,lcp_ms,cls,interactions,inp_ms,first_price_y,last_price_y,first_heading_y,last_heading_y
+before,small,desktop,98.2,342,352.8,341.3,323.7,325.3,412,0.0418036,55,32,209,81,257,253
+after,small,desktop,81.2,323.7,338,328.7,335.4,323.2,396,0.0418036,55,40,209,81,257,253
+after,small,mobile,208,396,381.7,394.6,397.2,408.6,1700,0.131638,55,48,201,73,249,379
+before,small,mobile,379.8,384.2,385.6,386.7,387.4,381.5,2000,0.131638,55,56,201,73,249,379
+before,large,desktop,413.6,336.6,359,355.6,340.7,344.4,448,0.0393288,55,40,209,81,257,253
+after,large,desktop,48.7,330.7,343.4,345.4,338.6,344,380,0.0393288,55,32,209,81,257,253
+after,large,mobile,163.3,400.7,394.1,397.2,400.3,385.1,1512,0.131638,55,48,201,73,249,379
+before,large,mobile,1214,391.4,399.8,411,402.5,422.8,1588,0.1561102,55,48,201,73,249,379

@@ -8,14 +8,28 @@
  */
 
 import { useState, useEffect } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Navigate, useNavigate, useSearchParams } from 'react-router-dom'
 import { vehicleApi } from '../services/api'
+import { receiptReviewPath, validReceiptParam } from '../utils/receiptReview'
 import { useTranslation } from '../contexts/LanguageContext'
 import ScanReceiptBanner from '../components/ui/ScanReceiptBanner'
 
 import { workerMessage } from '../utils/offlineIdentity'
 
 export default function ShareTarget() {
+  const [params] = useSearchParams()
+  // The worker hands over the original file only once. A reload after saving
+  // must open that saved file, without consuming another incoming share.
+  const [savedPath] = useState(() => {
+    const id = params.get('vehicle')
+    const attachmentId = params.get('receipt')
+    return validReceiptParam(id) && validReceiptParam(attachmentId)
+      ? `/vehicles/${id}/search?open=${attachmentId}` : null
+  })
+  return savedPath ? <Navigate to={savedPath} replace /> : <SharedReceipt />
+}
+
+function SharedReceipt() {
   const { t } = useTranslation()
   const navigate = useNavigate()
 
@@ -24,8 +38,11 @@ export default function ShareTarget() {
   const [vehicles, setVehicles] = useState([])
   const [vehicleId, setVehicleId] = useState('')
   const [started, setStarted] = useState(false)
-  const [uploadedId, setUploadedId] = useState(null)
+  // Recognition stays on this account's mounted page. Only the ID goes to Documents.
+  const [draft, setDraft] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [attempt, setAttempt] = useState(0)
 
   // Read the shared file the SW stashed, then remove it from cache (privacy).
   useEffect(() => {
@@ -33,6 +50,10 @@ export default function ShareTarget() {
     let cancelled = false
     ;(async () => {
       try {
+        // The worker consumes this handoff once. Let StrictMode's first cleanup
+        // run before the surviving mount asks for the shared file.
+        await Promise.resolve()
+        if (cancelled) return
         const result = await workerMessage('TAKE_SHARED_RECEIPT')
         const receipt = result?.receipt
         if (!cancelled && receipt?.blob?.size) {
@@ -56,19 +77,19 @@ export default function ShareTarget() {
     ;(async () => {
       try {
         const res = await vehicleApi.getAll()
-        const list = res.data.vehicles || []
+        const list = res.data.vehicles.filter(v => !v.archived)
         if (!cancelled) {
           setVehicles(list)
           if (list.length === 1) setVehicleId(String(list[0].id))
         }
       } catch {
-        // Ignore — handled by the "add a vehicle first" notice.
+        if (!cancelled) setLoadFailed(true)
       } finally {
         if (!cancelled) setLoading(false)
       }
     })()
     return () => { cancelled = true }
-  }, [])
+  }, [attempt])
 
   const selectedVehicle = vehicles.find((v) => String(v.id) === String(vehicleId))
 
@@ -106,7 +127,17 @@ export default function ShareTarget() {
       )}
 
       {/* No vehicles yet */}
-      {!loading && vehicles.length === 0 && (
+      {loadFailed && (
+        <div role="alert" className="card flex flex-wrap items-center justify-between gap-2">
+          <p>{t('common.failedToLoad')}</p>
+          <button type="button" className="btn btn-secondary min-h-11" onClick={() => {
+            setLoadFailed(false)
+            setLoading(true)
+            setAttempt(n => n + 1)
+          }}>{t('common.retry')}</button>
+        </div>
+      )}
+      {!loading && !loadFailed && vehicles.length === 0 && (
         <div className="bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 px-4 py-3 rounded-xl text-sm mb-4">
           {t('validation.addVehicleFirst') || 'You need to add a vehicle first.'}
         </div>
@@ -146,23 +177,31 @@ export default function ShareTarget() {
             <ScanReceiptBanner
               receiptFile={file}
               vehicleId={parseInt(vehicleId, 10)}
-              onUploadComplete={setUploadedId}
+              onUploadComplete={attachmentId => {
+                setDraft({ attachmentId })
+                navigate(`/share-target?vehicle=${vehicleId}&receipt=${attachmentId}`, { replace: true })
+              }}
+              onScanChange={setDraft}
             />
           )}
 
           {/* Saved confirmation */}
-          {uploadedId && (
+          {draft?.attachmentId && (
             <div className="border-t border-(--color-border) pt-4 space-y-3">
-              <p className="text-sm text-green-600 dark:text-green-400">
+              <p role="status" className="text-sm text-green-700 dark:text-green-400">
                 {selectedVehicle
                   ? (t('shareTarget.savedFor') || 'Receipt saved to {vehicle}.').replace('{vehicle}', selectedVehicle.name)
                   : t('shareTarget.saved')}
               </p>
 
+              <button type="button" className="btn btn-primary w-full min-h-11"
+                onClick={() => navigate(receiptReviewPath(vehicleId, draft.attachmentId))}>
+                {t('receiptReview.createExpense')}
+              </button>
               <button
                 type="button"
-                onClick={() => navigate(`/vehicles/${vehicleId}/search`)}
-                className="btn btn-secondary w-full"
+                onClick={() => navigate(`/vehicles/${vehicleId}/search?open=${draft.attachmentId}`)}
+                className="btn btn-secondary w-full min-h-11"
               >
                 {t('shareTarget.viewDocuments')}
               </button>

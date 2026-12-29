@@ -31,7 +31,7 @@ from app.services.administrators import lock_administrators
 from app.services.proxy_trust import TRUSTED_PROXY_KEY
 from app.services.offline_identity import offline_identity, offline_headers_match
 from app.services.session_availability import SessionStoreUnavailable
-from app.services import passkey_service
+from app.services import dashboard_layout, passkey_service
 from app.utils.entryparse import (
     INVALID_NUMBER_KEY,
     InvalidFieldError,
@@ -1693,7 +1693,7 @@ def register():
     # Tokens delivered via httpOnly cookies only (S05).
     resp = jsonify({
         'message': 'Registration successful',
-        'user': user.to_dict(),
+        'user': user.to_profile_dict(),
     })
     resp.status_code = 201
     _set_auth_cookies(resp, access_token, refresh_token)
@@ -2130,7 +2130,7 @@ def login():
     # never accessible to JavaScript on the page origin.
     resp = jsonify({
         'message': 'Login successful',
-        'user': user.to_dict(),
+        'user': user.to_profile_dict(),
         'new_device': new_device,
         'suspicious_location': suspicious_location,
     })
@@ -2424,7 +2424,7 @@ def delete_account(current_user):
 @token_required
 def get_current_user(current_user):
     """Get current user profile."""
-    return jsonify(current_user.to_dict())
+    return jsonify(current_user.to_profile_dict())
 
 
 @auth_bp.route('/offline-identity', methods=['GET'])
@@ -2501,6 +2501,7 @@ def update_profile(current_user):
     # Email notification preference fields
     email_notification_fields = [
         'notifications_enabled',
+        'alerts_paused',
         'email_insurance_alerts',
         'email_tax_alerts',
         'email_service_alerts',
@@ -2511,6 +2512,9 @@ def update_profile(current_user):
         # alert_days_before is parsed separately — see _parse_numeric_preferences
         'login_alerts_enabled',  # S18: suspicious login/device detection opt-out
     ]
+    # The column takes no null: refuse anything but a plain true or false before writing.
+    if 'alerts_paused' in data and not isinstance(data['alerts_paused'], bool):
+        return jsonify({'error': 'Invalid value', 'message_key': 'validation.invalidValue', 'field': 'alerts_paused'}), 400
     
     # R2: validate every identity value this request would write, before any of
     # them is applied — same length-limited columns as register.
@@ -2535,6 +2539,23 @@ def update_profile(current_user):
     except InvalidFieldError as invalid:
         payload, status = invalid_field_response(invalid)
         return jsonify(payload), status
+
+    if 'dashboard_layout' in data:
+        expected = None
+        if 'expected_dashboard_layout' in data:
+            try:
+                expected = dashboard_layout.validate_layout(data['expected_dashboard_layout'])
+            except ValueError as exc:
+                return jsonify({'error': str(exc), 'field': 'expected_dashboard_layout',
+                                'message_key': 'validation.invalidValue'}), 400
+        try:
+            layout = dashboard_layout.prepare_update(current_user, data['dashboard_layout'], expected=expected)
+        except dashboard_layout.LayoutConflict:
+            return jsonify({'error': 'The dashboard changed. Reload it before saving.',
+                            'code': 'DASHBOARD_LAYOUT_CONFLICT'}), 409
+        except ValueError as exc:
+            return jsonify({'error': str(exc), 'field': 'dashboard_layout',
+                            'message_key': 'validation.invalidValue'}), 400
 
     # Handle 'name' field (split into first/last)
     if 'name' in data:
@@ -2608,12 +2629,14 @@ def update_profile(current_user):
 
     for field, value in parsed_preferences.items():
         setattr(current_user, field, value)
+    if 'dashboard_layout' in data:
+        dashboard_layout.set_layout(current_user, layout)
     
     db.session.commit()
     
     return jsonify({
         'message': 'Profile updated',
-        'user': current_user.to_dict(include_private=True)
+        'user': current_user.to_profile_dict(include_private=True)
     })
 
 
@@ -3187,7 +3210,7 @@ def request_password_reset():
             current_app.logger.warning('Password reset e-mail not sent: the task queue is unavailable')
 
     return jsonify({
-        'message': 'If that email exists, a reset link has been sent'
+        'message': 'Request received. If that address has an account and e-mail is set up here, a reset link is sent.'
     })
 
 
@@ -3365,6 +3388,7 @@ def get_email_settings(current_user):
     return jsonify({
         'email_enabled_on_server': current_app.config.get('MAIL_ENABLED', False),
         'notifications_enabled': current_user.notifications_enabled if current_user.notifications_enabled is not None else True,
+        'alerts_paused': bool(current_user.alerts_paused),
         'email_insurance_alerts': current_user.email_insurance_alerts if current_user.email_insurance_alerts is not None else True,
         'email_tax_alerts': current_user.email_tax_alerts if current_user.email_tax_alerts is not None else True,
         'email_service_alerts': current_user.email_service_alerts if current_user.email_service_alerts is not None else True,
@@ -3727,7 +3751,7 @@ def unsubscribe_email_confirmed():
     user_agent = request.headers.get('User-Agent', '')[:500]
     email_hash = user.notification_email_hash or ''
 
-    # Disable notifications
+    # E-mail only: the link came from an e-mail, and push has its own switch on each device.
     user.notifications_enabled = False
     user.notification_email_verified = False
 
@@ -4347,7 +4371,7 @@ def passkey_sign_in():
 
     resp = jsonify({
         'message': 'Login successful',
-        'user': user.to_dict(),
+        'user': user.to_profile_dict(),
         'new_device': new_device,
         'suspicious_location': False,
     })

@@ -5,6 +5,11 @@ GearCargo stores odometers and distance thresholds in each vehicle's declared
 is stored in **litres**, price in **currency per litre**, and consumption in
 **L/100km**. A user preference changes display/input units, never stored history.
 
+The [charging specification](CHARGING.md) defines separate kWh measurements
+and plug-in hybrid distances for F05. Existing electric-labelled fuel rows
+still use the fuel fields. Their original energy unit needs
+[explicit review](CHARGING.md#historical-review-and-one-expense).
+
 ## Distance contract
 
 - Vehicle current mileage, entry odometers, full-to-full `trip_distance`, service
@@ -37,9 +42,10 @@ Every entry from `GET /api/fuel`, `GET /api/fuel/<id>` and the fuel
 `expense-records` page, and the entry in create/update responses, carries
 `measurement_status`: `measured`, `partial`, `first_full_fill`,
 `odometer_regression` (a full fill not above the previous full-tank reading),
-`odometer_missing`, `odometer_invalid`, `volume_invalid` or
-`distance_unit_unknown`. It is derived on read from the same full-to-full walk
-as `fuel_efficiency`; nothing is stored. Create and update also return
+`odometer_missing`, `odometer_invalid`, `volume_invalid`, `pending_electric`
+(an unresolved electric entry resets the measurement window) or
+`distance_unit_unknown`. The API [derives status on read](performance/p04c/README.md)
+using the same full-to-full rules as `fuel_efficiency`. Create and update also return
 `warnings`, always a list, currently either empty or
 `[{code: 'odometer_regression', previous: <reading in the vehicle unit>, message: <English text>}]`.
 Clients localize by `code`; `message` is readable text for other API users. A
@@ -102,8 +108,10 @@ Personal backup and LubeLogger merges reject attaching a history to an existing
 matching vehicle with a different distance unit. Fuel imports (personal
 JSON/ZIP, LubeLogger and CSV) recalculate derived metrics. Personal backups retain
 source quantities, costs and timestamps; imported stale derived fuel values
-are rebuilt. CSV odometers already use the target vehicle unit, while volume
-and unit prices use litres. CSV is not a source-unit inference mechanism.
+are rebuilt. Fuel CSV uses litres and prices per litre. Charging CSV uses
+kWh and prices per kWh. Both use the destination vehicle's odometer unit.
+LubeLogger electric flags put gas records into review without converting
+their quantity. See [supported formats and charging fields](CHARGING.md#export-and-report-charging).
 
 ## Existing data: preview before applying
 

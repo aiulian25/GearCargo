@@ -12,7 +12,11 @@ class Reminder(db.Model):
     """Reminder model for maintenance tasks and notifications."""
     
     __tablename__ = 'reminders'
-    __table_args__ = (db.UniqueConstraint('completed_from_id', name='uq_reminders_completed_from'),)
+    __table_args__ = (
+        db.UniqueConstraint('completed_from_id', name='uq_reminders_completed_from'),
+        db.CheckConstraint('due_date IS NOT NULL OR (maintenance_component IS NOT NULL AND due_mileage IS NOT NULL)',
+                           name='ck_reminders_due_trigger'),
+    )
     
     id = db.Column(db.Integer, primary_key=True)
     revision = db.Column(db.BigInteger, nullable=False, default=1, server_default="1")
@@ -23,7 +27,7 @@ class Reminder(db.Model):
     description = db.Column(db.Text)
     
     # Scheduling
-    due_date = db.Column(db.Date, nullable=False)
+    due_date = db.Column(db.Date, nullable=True)  # A mileage-only maintenance reminder has no calendar date.
     due_mileage = db.Column(db.Integer)
     reminder_type = db.Column(db.String(30))  # maintenance, insurance, inspection, custom
     priority = db.Column(db.String(10), default='medium')  # low, medium, high
@@ -56,7 +60,8 @@ class Reminder(db.Model):
     remote_version_data = db.Column(db.JSON)
     last_synced_at = db.Column(db.DateTime)
     
-    # Translation support
+    # Retired: nothing writes or reads these. Values stored by earlier releases are
+    # kept and still travel in backups; reminder text is shown as it was typed.
     title_translations = db.Column(db.JSON)
     description_translations = db.Column(db.JSON)
     
@@ -76,6 +81,12 @@ class Reminder(db.Model):
     # next_due_date/next_due_mileage. Links back to that service AND dedups the
     # generator (one auto-reminder per source service).
     source_service_id = db.Column(db.Integer, db.ForeignKey('service_entries.id'), nullable=True, index=True)
+    # Selected maintenance occurrences keep their basis independently of
+    # the scheduler link above. One service can cover several components.
+    maintenance_component = db.Column(db.String(32))
+    maintenance_service_id = db.Column(db.Integer, db.ForeignKey(
+        'service_entries.id', name='fk_reminders_maintenance_service', ondelete='SET NULL'), index=True)
+    maintenance_basis = db.Column(db.JSON(none_as_null=True))
     # Compatibility flag, set only after accepted delivery while mileage is due.
     # notification_state controls shared date/mileage deduplication and retries.
     mileage_notified = db.Column(db.Boolean, default=False)
@@ -84,6 +95,10 @@ class Reminder(db.Model):
     created_at = db.Column(db.DateTime, default=utc_naive_now)
     updated_at = db.Column(db.DateTime, default=utc_naive_now, onupdate=utc_naive_now)
     
+    # Deleting the task without its documents detaches them; they stay with the vehicle.
+    documents = db.relationship('Attachment', backref='reminder', foreign_keys='Attachment.reminder_id',
+                                order_by='Attachment.id')
+
     def __repr__(self):
         return f'<Reminder {self.title}>'
     
@@ -104,7 +119,7 @@ class Reminder(db.Model):
     @property
     def is_overdue(self):
         """Check if reminder is overdue."""
-        if self.completed or self.dismissed:
+        if self.completed or self.dismissed or self.due_date is None:
             return False
         return self.due_date < datetime.now(timezone.utc).date()
     
@@ -161,5 +176,8 @@ class Reminder(db.Model):
             'calendar_sync': self.calendar_sync,
             'sync_conflict': self.sync_conflict,
             'source_service_id': self.source_service_id,
+            'maintenance_component': self.maintenance_component,
+            'maintenance_service_id': self.maintenance_service_id,
+            'maintenance_basis': self.maintenance_basis,
             'created_at': isoformat_utc(self.created_at) if self.created_at else None,
         }

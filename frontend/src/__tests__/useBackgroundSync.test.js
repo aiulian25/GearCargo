@@ -1,6 +1,7 @@
 import { it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
 import { useBackgroundSync } from '../hooks/useBackgroundSync'
+import * as identity from '../utils/offlineIdentity'
 vi.mock('../utils/pwaSync', () => ({ registerPeriodicReminderSync: vi.fn().mockResolvedValue(false) }))
 const replies = {}
 let postMessage, close
@@ -92,4 +93,39 @@ it('refreshes persisted status as soon as the local sign-in is restored', async 
   replies.GET_PENDING_SYNC_COUNT = { ...state, pausedCount: 2 }
   await act(async () => window.dispatchEvent(new Event('offline-identity-changed')))
   expect(result.current.pausedCount).toBe(2)
+})
+
+it('ignores delayed receipt lists and counts after an account change', async () => {
+  const binding = vi.spyOn(identity, 'getBoundIdentity').mockReturnValue({ owner_id: 1 })
+  const { result } = renderHook(() => useBackgroundSync())
+  await act(async () => {})
+  const ports = {}
+  postMessage.mockImplementation((message, [port]) => { ports[message.type] = port.peer })
+  const stale = result.current.updatePendingCount()
+  const list = result.current.reviewReceipts({ type: 'list' })
+  const exportWork = result.current.reviewPaused('export')
+  binding.mockReturnValue({ owner_id: 2 })
+  postMessage.mockImplementation((message, [port]) => port.peer.onmessage({ data: state }))
+  await act(async () => {
+    window.dispatchEvent(new Event('offline-identity-changed'))
+    ports.GET_PENDING_SYNC_COUNT.onmessage({ data: { ...state, receiptCount: 3, receiptVersion: 'old' } })
+    ports.REVIEW_RECEIPTS.onmessage({ data: { entries: [{ name: 'first-account.pdf' }] } })
+    ports.REVIEW_OFFLINE_QUEUE.onmessage({ data: { entries: [{ path: '/api/vehicles/7/charging' }] } })
+    await expect(exportWork).rejects.toThrow('Sign-in changed')
+    await stale
+    await expect(list).rejects.toThrow('Sign-in changed')
+  })
+  expect(result.current.receiptCount).toBe(0)
+  expect(result.current.receiptVersion).toBe('')
+})
+
+it('clears an earlier replay error after a successful background retry', async () => {
+  const { result } = renderHook(() => useBackgroundSync())
+  replies.GET_PENDING_SYNC_COUNT = { ...state, receiptCount: 1 }
+  replies.FORCE_SYNC = { success: false }
+  await act(async () => { await result.current.triggerSync() })
+  expect(result.current.syncError).toBeTruthy()
+  replies.GET_PENDING_SYNC_COUNT = state
+  await act(async () => { await result.current.updatePendingCount() })
+  expect(result.current.syncError).toBeNull()
 })

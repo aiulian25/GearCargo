@@ -6,6 +6,7 @@ use exact=True: a value needing rounding or normalization must be reviewed. An
 empty optional choice is not a value to review: it reads as not set, in stored
 data too, because releases before 1.8.0 saved an unset choice as ''.
 Negative ledger amounts/costs are refunds or credits; quantities are not signed.
+Task estimates must fit the displayed two decimals without rounding.
 """
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -23,9 +24,14 @@ from app.utils.entryparse import (
 )
 
 INVALID_VALUE_KEY = 'validation.invalidValue'
-CURRENCY_FIELDS = ('currency', 'purchase_currency')
+CURRENCY_FIELDS = ('currency', 'purchase_currency', 'estimate_currency')
 # Includes UI options and documented legacy model values.
 ENUMS = {
+    'energy_basis': {'metered', 'estimated', 'unknown'},
+    'cost_basis': {'billed', 'calculated', 'unknown'},
+    'measurement_point': {'supply', 'charger', 'unknown'},
+    'location_type': {'home', 'public'},
+    'charger_type': {'ac', 'dc', 'unknown'},
     'fuel_type': set('petrol gasoline regular premium diesel e85 lpg cng electric hybrid plugin_hybrid other'.split()),
     'distance_unit': {'km', 'miles', 'mi'},
     'transmission': {'manual', 'automatic', 'cvt', 'semi_automatic', 'other'},
@@ -33,7 +39,7 @@ ENUMS = {
     'severity': {'minor', 'moderate', 'major', 'critical', 'low', 'medium', 'high'},
     'tax_type': {'road_tax', 'registration', 'inspection', 'emissions', 'toll', 'insurance', 'other'},
     'tax_period': {'annual', 'semi_annual', 'quarterly', 'monthly', 'one_time'},
-    'parking_type': {'street', 'garage', 'lot', 'permit', 'fine', 'hourly', 'daily', 'monthly', 'airport', 'other'},
+    'parking_type': {'street', 'garage', 'lot', 'permit', 'fine', 'hourly', 'daily', 'monthly', 'airport', 'valet', 'other'},
     'fine_status': {'pending', 'paid', 'contested'},
     'policy_type': {'comprehensive', 'third_party', 'collision', 'liability', 'casco', 'rca', 'other'},
     'payment_frequency': {'monthly', 'quarterly', 'semi_annual', 'semi-annual', 'annual', 'yearly', 'one_time'},
@@ -43,8 +49,8 @@ ENUMS = {
     'reminder_type': set('maintenance insurance inspection custom oil_change tire_rotation brake_inspection air_filter timing_belt mot_inspection road_tax service workshop_preparation'.split()),
 }
 REPAIR_TYPES = set('engine transmission brakes suspension electrical exhaust cooling fuel_system steering body interior ac_heating tires_wheels clutch drivetrain windshield lights oil_change filters battery turbo timing_belt differential other'.split())
-REFUND_FIELDS = {'amount', 'total_price', 'price_per_liter', 'labor_cost', 'parts_cost', 'premium'}
-POSITIVE_FIELDS = {'quantity', 'frequency_value', 'expected_lifespan_km', 'expected_lifespan_months', 'repeat_mileage'}
+REFUND_FIELDS = {'amount', 'total_price', 'price_per_liter', 'labor_cost', 'parts_cost', 'premium', 'billed_total'}
+POSITIVE_FIELDS = {'quantity', 'frequency_value', 'expected_lifespan_km', 'expected_lifespan_months', 'repeat_mileage', 'session_order'}
 ALIASES = {
     'entry_date': 'date', 'mileage': 'odometer', 'volume': 'liters',
     'price_per_unit': 'price_per_liter', 'total_cost': 'amount', 'cost': 'amount',
@@ -61,9 +67,9 @@ ALIASES = {
 
 
 def models():
-    from app.models import (Vehicle, FuelEntry, ServiceEntry, RepairEntry, TaxEntry,
+    from app.models import (Vehicle, FuelEntry, ChargingEntry, ServiceEntry, RepairEntry, TaxEntry,
                             ParkingEntry, ConsumableEntry, InsurancePolicy, Reminder, Todo)
-    return (Vehicle, FuelEntry, ServiceEntry, RepairEntry, TaxEntry, ParkingEntry,
+    return (Vehicle, FuelEntry, ChargingEntry, ServiceEntry, RepairEntry, TaxEntry, ParkingEntry,
             ConsumableEntry, InsurancePolicy, Reminder, Todo)
 
 
@@ -111,7 +117,9 @@ def validate_field(model, field, value, *, exact=False):
             if abs(value) >= limit or (field not in REFUND_FIELDS and value < 0):
                 _fail(field, INVALID_NUMBER_KEY, 'Value is outside the allowed range')
             rounded = value.quantize(Decimal(1).scaleb(-typ.scale), rounding=ROUND_HALF_UP)
-            if abs(rounded) >= limit or (exact and rounded != value):
+            if (field == 'energy_kwh' and rounded <= 0) or (field == 'end_charge_percent' and value > 100):
+                _fail(field, INVALID_NUMBER_KEY, 'Value is outside the allowed range')
+            if abs(rounded) >= limit or ((exact or field == 'estimate_amount') and rounded != value):
                 _fail(field, INVALID_NUMBER_KEY, 'Value exceeds the stored precision')
             value = rounded
         elif isinstance(typ, DateTime):
@@ -132,15 +140,10 @@ def validate_field(model, field, value, *, exact=False):
                 for item in value:
                     validate_field(model, field[:-1], item, exact=exact)
             if field == 'maintenance_intervals':
-                from app.routes.vehicles import MAINTENANCE_INTERVALS
-                if not isinstance(value, dict):
-                    _fail(field)
-                normalized = {}
-                for key, interval in value.items():
-                    parsed = parse_optional_int(interval)
-                    if key not in MAINTENANCE_INTERVALS or parsed is None or not 0 < parsed <= 500000:
-                        _fail(field, INVALID_NUMBER_KEY, 'Invalid maintenance interval')
-                    normalized[key] = parsed
+                from app.services.maintenance import validate_intervals
+                normalized = validate_intervals(value)
+                if exact and value != normalized:
+                    _fail(field, INVALID_NUMBER_KEY, 'Stored maintenance intervals must be numbers or "disabled".')
                 if not exact:
                     value = normalized
         elif isinstance(typ, String):
@@ -159,6 +162,13 @@ def validate_field(model, field, value, *, exact=False):
             if not column.nullable and not value.strip():
                 _fail(field, REQUIRED_FIELD_KEY, 'This field cannot be empty')
             options = ENUMS.get(field)
+            # Only restored review decisions can retain an unrecorded historical location.
+            if field == 'location_type' and exact and model.__tablename__ == 'charging_entries':
+                options = options | {'unknown'}
+            if field == 'fuel_type' and exact and model.__tablename__ == 'fuel_entries':
+                from app.models.fuel import is_pending_electric
+                if is_pending_electric(value):
+                    return value
             if field == 'service_type':
                 from app.models.service import VALID_SERVICE_TYPES
                 options = VALID_SERVICE_TYPES
@@ -168,8 +178,12 @@ def validate_field(model, field, value, *, exact=False):
                 from app.models.consumable import CONSUMABLE_TYPES
                 options = CONSUMABLE_TYPES
             elif field == 'status':
-                options = ({'requested', 'confirmed', 'completed', 'cancelled'} if model.__tablename__ == 'appointments'
-                           else {'paid', 'pending', 'overdue'} if model.__tablename__ == 'tax_entries' else {'active', 'expired', 'cancelled'})
+                if model.__tablename__ == 'inspection_results':
+                    from app.models.inspection import VALID_STATUSES
+                    options = VALID_STATUSES
+                else:
+                    options = ({'requested', 'confirmed', 'completed', 'cancelled'} if model.__tablename__ == 'appointments'
+                               else {'paid', 'pending', 'overdue'} if model.__tablename__ == 'tax_entries' else {'active', 'expired', 'cancelled'})
             if options is not None and value not in options:
                 if value == '' and column.nullable:
                     return None

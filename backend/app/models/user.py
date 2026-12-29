@@ -76,6 +76,21 @@ _SHA256_HEX = re.compile(r'[0-9a-f]{64}')
 DEFAULT_CURRENCY = 'GBP'
 
 
+ACCOUNT_THEMES = ('dark', 'light')
+FALLBACK_THEME = 'dark'
+
+
+def configured_theme():
+    """Column default: an account created without a theme takes the deployment's DEFAULT_THEME.
+
+    A value that is not a theme falls back to dark. Accounts that exist keep theirs.
+    """
+    from flask import current_app, has_app_context
+    configured = current_app.config.get('DEFAULT_THEME') if has_app_context() else None
+    theme = str(configured or '').strip().lower()
+    return theme if theme in ACCOUNT_THEMES else FALLBACK_THEME
+
+
 def owner_currency(context):
     """Column default: a money record saved without a currency is in its owner's chosen one.
 
@@ -108,7 +123,7 @@ class User(UserMixin, db.Model):
     # Preferences
     language = db.Column(db.String(10), default='en')
     timezone = db.Column(db.String(50), default='UTC')
-    theme = db.Column(db.String(10), default='dark')
+    theme = db.Column(db.String(10), default=configured_theme)
     currency = db.Column(db.String(5), default=DEFAULT_CURRENCY)  # Currency code (GBP, EUR, RON, USD)
     distance_unit = db.Column(db.String(10), default='km')  # km or miles
     volume_unit = db.Column(db.String(10), default='liters')  # liters or gallons
@@ -145,7 +160,11 @@ class User(UserMixin, db.Model):
     api_key_prefix = db.Column(db.String(12), nullable=True)  # First 8 chars for display only (S07)
     
     # Email Notifications
-    notifications_enabled = db.Column(db.Boolean, default=True)  # Master switch
+    # E-mail alerts only. Push follows each device's own subscription.
+    notifications_enabled = db.Column(db.Boolean, default=True)
+    # The one switch over both channels: no reminder, due-date, report or backup alert while set.
+    # Sign-in security and account e-mails are not alerts and still go out.
+    alerts_paused = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     notification_email = db.Column(db.Text)  # Encrypted (Fernet) custom notification email
     notification_email_hash = db.Column(db.String(64), index=True)  # SHA-256 for lookups
     notification_email_verified = db.Column(db.Boolean, default=False)
@@ -476,6 +495,25 @@ class User(UserMixin, db.Model):
         from app.utils import sign_upload_url
         return sign_upload_url(self.avatar)
 
+    def to_profile_dict(self, include_private=False):
+        """Only the account owner receives the resolved dashboard preference."""
+        from app.services.dashboard_layout import profile_layout
+
+        layout, count = profile_layout(self)
+        data = self.to_dict(include_private=include_private, vehicle_count=count)
+        data['dashboard_layout'] = layout
+        # Never return a second, unresolved copy with a stale favourite.
+        if isinstance(data.get('preferences'), dict):
+            data['preferences'] = dict(data['preferences'])
+            data['preferences'].pop('dashboard_layout', None)
+            # Keep the online-only home tariff out of cached profiles.
+            data['preferences'].pop('home_charging_tariff', None)
+        return data
+
+    @property
+    def receives_email_alerts(self):
+        return bool(self.notifications_enabled) and not self.alerts_paused
+
     def to_dict(self, include_private=False, vehicle_count=None):
         """Convert to dictionary."""
         data = {
@@ -488,7 +526,7 @@ class User(UserMixin, db.Model):
             # User preferences - always included for frontend sync
             'language': self.language or 'en',
             'timezone': self.timezone or 'UTC',
-            'theme': self.theme or 'dark',
+            'theme': self.theme or FALLBACK_THEME,
             'currency': self.currency or DEFAULT_CURRENCY,
             'distance_unit': self.distance_unit or 'km',
             'volume_unit': self.volume_unit or 'liters',
@@ -517,6 +555,7 @@ class User(UserMixin, db.Model):
             data['preferences'] = self.preferences
             # Email notification settings
             data['notifications_enabled'] = self.notifications_enabled if self.notifications_enabled is not None else True
+            data['alerts_paused'] = bool(self.alerts_paused)
             data['notification_email'] = self.get_decrypted_notification_email()
             data['notification_email_verified'] = self.notification_email_verified or False
             data['email_insurance_alerts'] = self.email_insurance_alerts if self.email_insurance_alerts is not None else True

@@ -94,7 +94,7 @@ function ReminderRecord({ id }) {
         <p role="status">{t(`reminderDetail.${reminder.completed ? 'completed' : reminder.dismissed ? 'dismissed' : 'pending'}`)}</p>
         {reminder.description && <p className="whitespace-pre-wrap break-words">{reminder.description}</p>}
         <dl className="space-y-2">
-          <div><dt className="text-sm text-(--color-text-muted)">{t('reminderDetail.dueDate')}</dt><dd>{reminder.due_date}</dd></div>
+          {reminder.due_date && <div><dt className="text-sm text-(--color-text-muted)">{t('reminderDetail.dueDate')}</dt><dd>{reminder.due_date}</dd></div>}
           {reminder.due_mileage != null && <div><dt className="text-sm text-(--color-text-muted)">{t('reminderDetail.dueMileage')}</dt><dd>{reminder.due_mileage.toLocaleString()} {reminder.vehicle_distance_unit || 'km'}</dd></div>}
           {reminder.snoozed_until && <div><dt className="text-sm text-(--color-text-muted)">{t(reminder.reminder_type === 'workshop_preparation' ? 'appointments.preparationAt' : 'reminderDetail.snoozedUntil')}</dt><dd>{new Date(/[zZ]|[+-]\d\d:\d\d$/.test(reminder.snoozed_until) ? reminder.snoozed_until : `${reminder.snoozed_until}Z`).toLocaleString()}</dd></div>}
         </dl>

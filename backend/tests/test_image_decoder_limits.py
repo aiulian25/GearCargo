@@ -107,6 +107,60 @@ def test_normal_animated_gif_keeps_original_frames(app, client, user, auth_heade
         assert image.n_frames == 2
 
 
+def test_vehicle_thumbnails_rotate_pixels_and_strip_metadata(tmp_path):
+    source = tmp_path / 'landscape.jpg'
+    image = Image.new('RGB', (1200, 600), 'blue')
+    image.paste('red', (0, 0, 600, 600))
+    exif = Image.Exif()
+    exif[274] = 6  # Rotate clockwise. The red half should end up on top.
+    exif[270] = 'private description'
+    image.save(source, exif=exif, icc_profile=b'private profile', xmp=b'private XMP')
+    before = source.read_bytes()
+    stage = tmp_path / 'thumbnails'
+    stage.mkdir()
+
+    decoder.vehicle_thumbnails(source, stage)
+
+    assert source.read_bytes() == before
+    for edge in (128, 640):
+        with Image.open(stage / f'{edge}.webp') as thumb:
+            assert thumb.format == 'WEBP' and thumb.size == (edge // 2, edge)
+            assert not {'icc_profile', 'exif', 'xmp'} & thumb.info.keys()
+            assert thumb.getpixel((edge // 4, edge // 4))[0] > 220
+            assert thumb.getpixel((edge // 4, 3 * edge // 4))[2] > 220
+
+
+@pytest.mark.parametrize('format', ['PNG', 'WEBP', 'GIF'])
+def test_vehicle_thumbnails_keep_alpha_and_first_frame_without_upscaling(tmp_path, format):
+    source = tmp_path / 'source'
+    image = Image.new('RGBA', (60, 40))
+    image.paste('red', (0, 0, 30, 40))
+    options = {}
+    if format == 'GIF':
+        options = dict(save_all=True, append_images=[Image.new('RGB', image.size, 'blue')])
+    image.save(source, format=format, **options)
+    stage = tmp_path / 'thumbnails'
+    stage.mkdir()
+
+    decoder.vehicle_thumbnails(source, stage)
+
+    for edge in (128, 640):
+        with Image.open(stage / f'{edge}.webp') as thumb:
+            assert thumb.size == image.size and thumb.n_frames == 1
+            assert thumb.getpixel((10, 10))[0] > 220
+            assert thumb.getpixel((50, 10))[3] == 0
+
+
+def test_vehicle_thumbnails_apply_shared_dimension_limit(tmp_path):
+    source = tmp_path / 'source'
+    source.write_bytes(huge_dimension_header())
+    stage = tmp_path / 'thumbnails'
+    stage.mkdir()
+    with pytest.raises(decoder.ImageDecodeError, match='megapixel'):
+        decoder.vehicle_thumbnails(source, stage)
+    assert not list(stage.iterdir())
+
+
 def test_narrow_image_cannot_expand_into_unbounded_ocr_buffer(tmp_path):
     path = tmp_path / 'narrow.png'; path.write_bytes(image_bytes(size=(1, 8000)))
     with decoder.image_for_ocr(path) as image:

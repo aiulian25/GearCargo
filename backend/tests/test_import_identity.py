@@ -223,6 +223,42 @@ def test_zip_replay_receipt_bytes_distinct_links_and_photo_are_stable(app, user,
     assert Attachment.query.filter_by(user_id=target.id).count() == 2
 
 
+def test_zip_replay_retires_missing_photos_thumbnails_only_after_commit(app, user, tmp_path, monkeypatch):
+    from app.services.deletion import cleanup_pending
+    from app.services.vehicle_photos import thumbnail_references
+
+    archive, _ = zip_graph(user, tmp_path, monkeypatch)
+    target = other_user()
+    assert restore_zip(app, target, archive)[1] == 200
+    car = Vehicle.query.filter_by(user_id=target.id).filter(Vehicle.photo.is_not(None)).one()
+    old = car.photo
+    uploads = Path(backup.get_uploads_folder())
+    variants = [uploads / ref.removeprefix('/uploads/') for ref in thumbnail_references(old).values()]
+    for path in variants:
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b'old thumbnail')
+    (uploads / old.removeprefix('/uploads/')).unlink()
+
+    def interrupt(name, journal):
+        if name == 'before_commit':
+            raise OSError('Synthetic interruption')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backup.restore_tx, 'checkpoint', interrupt)
+        response, status = restore_zip(app, target, archive)
+    assert status == 500 and response.json['recovery']['state'] == 'rolled_back'
+    assert car.photo == old
+    assert cleanup_pending() == {'completed': 0, 'pending': 0}
+    assert all(path.exists() for path in variants)
+
+    response, status = restore_zip(app, target, archive)
+    assert status == 200, response.json
+    assert car.photo != old
+    assert cleanup_pending() == {'completed': 2, 'pending': 0}
+    assert all(not path.exists() for path in variants)
+    assert (uploads / car.photo.removeprefix('/uploads/')).read_bytes() == b'photo'
+
+
 def test_json_then_zip_materializes_existing_documents(app, user, tmp_path, monkeypatch):
     archive, payload = zip_graph(user, tmp_path, monkeypatch)
     target = other_user()

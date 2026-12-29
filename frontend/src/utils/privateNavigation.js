@@ -16,6 +16,9 @@ export function readPrivateNavigationState(state) {
   const handoff = handoffs.get(state?.privateRef)
   return handoff && sameIdentity(handoff.identity, getBoundIdentity()) ? handoff.value : null
 }
+export function discardPrivateNavigationState(state) {
+  handoffs.delete(state?.privateRef)
+}
 if (typeof window !== 'undefined') window.addEventListener('offline-identity-changed', () => {
   for (const [key, handoff] of handoffs) if (!sameIdentity(handoff.identity, getBoundIdentity())) handoffs.delete(key)
 })

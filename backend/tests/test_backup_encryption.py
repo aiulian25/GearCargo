@@ -203,7 +203,10 @@ def test_manual_storage_and_external_copy_use_identical_ciphertext(client, user,
 def test_scheduled_policy_and_external_copy_are_encrypted(app, user, crypto, monkeypatch):
     import app.services as services
     now = datetime.now(timezone.utc)
-    schedule = BackupSchedule(user_id=user.id, enabled=True, frequency='weekly', day_of_week=now.weekday(), hour=now.hour)
+    schedule = BackupSchedule(user_id=user.id, enabled=True, frequency='weekly', day_of_week=now.weekday(), hour=now.hour,
+                              external_enabled=True)
+    # FIX-006: only a schedule with an enabled destination sends an external copy.
+    schedule.set_external_destinations([{'id': 'nas', 'name': 'NAS', 'enabled': True, 'external_url': 'https://nas.example.invalid/dav'}])
     crypto.update_schedule_protection(schedule, {'encryption_enabled': True, 'passphrase': PASSPHRASE})
     db.session.add(schedule); db.session.commit()
     sent = []

@@ -42,6 +42,20 @@ def enqueue(user, kind, entry, action='update', *, session=None, force=False):
     vehicle = getattr(entry, 'vehicle', None)
     if vehicle and vehicle.user_id != user.id:
         return 0
+    sources = get_user_calendar_sources(user)
+    if not sources:
+        return 0
+    # A selected reminder now owns this follow-up. Retire an earlier
+    # service UID, including on full resync, without changing the service.
+    covered = False
+    if kind == 'service' and entry.next_due_date and action != 'delete':
+        from app.models import Reminder
+        covered = session.scalar(select(Reminder.id).where(
+            Reminder.user_id == user.id, Reminder.vehicle_id == entry.vehicle_id,
+            Reminder.source_service_id == entry.id, Reminder.maintenance_component.isnot(None),
+        ).limit(1)) is not None
+        if covered:
+            action = 'delete'
     operation = 'delete' if action == 'delete' or (kind == 'appointment' and entry.status == 'cancelled') or (kind == 'reminder' and (entry.completed or entry.dismissed)) else 'upsert'
     data = None if operation == 'delete' else get_event_data_for_entry(kind, entry, vehicle.full_name if vehicle else '')
     if operation == 'upsert' and not data:
@@ -55,10 +69,14 @@ def enqueue(user, kind, entry, action='update', *, session=None, force=False):
     else:
         from sqlalchemy.dialects.sqlite import insert
     count = 0
-    for source in get_user_calendar_sources(user):
+    for source in sources:
         key = source_key(source)
         existing = connection.execute(select(table.c.id).where(table.c.user_id == user.id,
             table.c.source_key == key, table.c.entry_type == kind, table.c.entry_id == entry.id)).first()
+        # Mileage alone never had an event. If a date was removed from a
+        # previously queued reminder, keep the delete for its existing UID.
+        if not existing and (covered or (kind == 'reminder' and entry.due_date is None)):
+            continue
         if operation != 'delete' and not existing and (not user.calendar_enabled or not source['enabled'] or (vehicle and vehicle.archived)):
             continue
         now = utc_naive_now()
@@ -94,6 +112,10 @@ def track_entries(session, context, instances):
     kinds = models()
     pending = session.info.setdefault('calendar_entries', {})
     for record in session.new | session.dirty | session.deleted:
+        if (isinstance(record, kinds['reminder']) and record.maintenance_component
+                and record.source_service_id and record not in session.deleted
+                and inspect(record).attrs.source_service_id.history.has_changes()):
+            session.info.setdefault('calendar_followups', set()).add((record.user_id, record.source_service_id))
         for kind, model in kinds.items():
             if isinstance(record, model) and (record in session.new or record in session.deleted or session.is_modified(record, include_collections=False)):
                 pending[id(record)] = (kind, record, 'delete' if record in session.deleted else 'update')
@@ -106,8 +128,12 @@ def track_entries(session, context, instances):
 
 @event.listens_for(Session, 'after_flush_postexec')
 def persist_entries(session, context):
-    from app.models import User, Vehicle
+    from app.models import User, Vehicle, ServiceEntry
     pending = session.info.pop('calendar_entries', {})
+    for owner, service_id in session.info.pop('calendar_followups', set()):
+        service = session.get(ServiceEntry, service_id)
+        if service and service.user_id == owner and service.next_due_date:
+            pending[id(service)] = ('service', service, 'update')
     for vehicle_id in session.info.pop('calendar_vehicles', set()):
         vehicle = session.get(Vehicle, vehicle_id)
         if vehicle and not vehicle.archived:
@@ -122,6 +148,7 @@ def persist_entries(session, context):
 
 @event.listens_for(Session, 'after_soft_rollback')
 def clear_entries(session, transaction):
+    session.info.pop('calendar_followups', None)
     session.info.pop('calendar_entries', None)
     session.info.pop('calendar_vehicles', None)
 

@@ -1,7 +1,7 @@
 """Tests for F5 — auto-generate a maintenance reminder from a service's
 next_due_date / next_due_mileage."""
 
-from datetime import timedelta
+from datetime import date, timedelta
 
 from app import db
 from app.models import User, Vehicle, ServiceEntry, Reminder
@@ -91,6 +91,42 @@ def test_mileage_past_next_due_triggers(app):
         assert rems[0].due_date == utc_today()
         assert rems[0].due_mileage == 20000
         assert rems[0].title == 'Brake fluid'   # humanized service_type
+
+
+def test_grouped_read_tracks_mileage_reminder_and_its_completion(
+        app, client, user, auth_headers, monkeypatch):
+    today = date(2026, 12, 30)
+    monkeypatch.setattr('app.services.utc_today', lambda: today)
+    monkeypatch.setattr('app.routes.checklists.utc_today', lambda: today)
+    headers = auth_headers(user.id)
+    car = _mk_vehicle(user.id, mileage=22000)
+    owner = dict(user_id=user.id, vehicle_id=car.id)
+    brakes = ServiceEntry(**owner, date=today - timedelta(days=180),
+                          service_type='brake_fluid', next_due_mileage=20000)
+    db.session.add_all([
+        brakes,
+        Reminder(**owner, title='Overdue', due_date=today - timedelta(days=1)),
+        Reminder(**owner, title='Oil', due_date=today + timedelta(days=3)),
+    ])
+    db.session.commit()
+
+    def next_service():
+        response = client.get('/api/checklists/recommendations', headers=headers)
+        assert response.status_code == 200
+        row, = response.json['vehicles']
+        return row['next_service_title'], row['next_service_days']
+
+    # This surface selects the next service from today onwards. The overdue
+    # reminder stays in the due feed and must not hide the upcoming one.
+    assert next_service() == ('Oil', 3)
+    process_due_services(app)
+    assert next_service() == ('Brake fluid', 0)
+    generated = Reminder.query.filter_by(source_service_id=brakes.id).one()
+    result = client.post(f'/api/reminders/{generated.id}/complete', headers=headers)
+    assert result.status_code == 200
+    process_due_services(app)
+    assert next_service() == ('Oil', 3)
+    assert Reminder.query.filter_by(source_service_id=brakes.id).one().completed
 
 
 def test_mileage_below_next_due_does_not_trigger(app):
