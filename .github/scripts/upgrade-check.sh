@@ -17,13 +17,16 @@ readonly HEALTH_TIMEOUT_SECONDS=300
 readonly HEALTH_POLL_SECONDS=4
 readonly FAILURE_LOG_LINES=60
 readonly MARKER_TABLE=upgrade_check_marker
+# The user the app runs as. The installer writes secrets/ as whoever runs it and tells
+# anyone else to hand the folder to this user; a CI runner is such an "anyone else".
+readonly APP_USER=1000:1000
 
 work_folder="$(mktemp -d)"
 
 cleanup() {
     (cd "$work_folder" && docker compose down --remove-orphans) >/dev/null 2>&1 || true
     # The data folders belong to the container's service users, so a container removes them.
-    docker run --rm --entrypoint rm -v "$work_folder":/work "$candidate_image" -rf /work/volumes >/dev/null 2>&1 || true
+    docker run --rm --entrypoint rm -v "$work_folder":/work "$candidate_image" -rf /work/volumes /work/secrets >/dev/null 2>&1 || true
     rm -rf "$work_folder"
 }
 trap cleanup EXIT
@@ -61,6 +64,9 @@ sh gearcargo-install.sh >/dev/null
 use_image "$previous_image"
 # Answers to the installer: address, port, and "a reverse proxy runs here" (binds to loopback).
 printf 'http://localhost:%s\n%s\ny\n' "$CHECK_PORT" "$CHECK_PORT" | ./setup.sh >/dev/null
+# The installer's own instruction for a host user that is not the app's. Without it a release
+# with migrations cannot encrypt its pre-migration dump and refuses to change the schema.
+docker run --rm --entrypoint chown -v "$work_folder/secrets":/secrets "$previous_image" -R "$APP_USER" /secrets
 wait_until_healthy "The previous release ($previous_image)"
 database "CREATE TABLE $MARKER_TABLE AS SELECT 1 AS present" >/dev/null
 

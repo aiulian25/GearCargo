@@ -46,7 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
-      CI_WAIT_SECONDS: 7200   # 2 h; the SQLite and Postgres passes take about an hour
+      CI_WAIT_SECONDS: 12600   # 3.5 h; the SQLite and Postgres passes took 2 h 9 min for 1.15.0
     steps:
       - name: Wait for CI on this commit and require success
         run: |
