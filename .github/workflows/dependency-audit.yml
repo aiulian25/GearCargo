@@ -50,7 +50,10 @@ jobs:
         # the exact versions the image build uses and fails (exit 1) on any known CVE.
         # For an accepted/unfixable advisory, add a documented ignore here, e.g.:
         #   --ignore-vuln GHSA-xxxx-xxxx-xxxx  # reason + tracking link
-        run: pip-audit -r backend/requirements.txt -r backend/requirements-pip.txt --desc
+        # CVE-2026-137940 (Pillow ImageMath, INT32_MIN / -1): no fixed release exists (13.0.0 is the
+        # newest, checked 2026-12-29) and the app never uses PIL.ImageMath. Remove this ignore once a
+        # fixed Pillow is in the lock.
+        run: pip-audit -r backend/requirements.txt -r backend/requirements-pip.txt --desc --ignore-vuln CVE-2026-137940
 
   npm-audit:
     name: Frontend (npm audit)

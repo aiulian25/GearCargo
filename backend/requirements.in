@@ -66,7 +66,7 @@ numpy~=2.0          # local-illumination normalisation in the OCR preprocessing 
 
 # PDF Generation
 reportlab~=4.0
-pypdf~=6.15
+pypdf~=7.2      # 7.2.0 bounds cmap entries (CVE-2026-150312)
 
 # Scheduling
 APScheduler~=3.10
