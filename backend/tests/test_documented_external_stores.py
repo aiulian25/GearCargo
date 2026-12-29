@@ -1,5 +1,6 @@
 """FIX-005 (authentication review): the documented way to use an external PostgreSQL or Redis reaches the container."""
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -41,8 +42,10 @@ def render(compose_file, tmp_path, selected, settings):
     command = ['docker', 'compose', '--env-file', str(env_file)]
     for path in files:
         command += ['-f', path]
+    # A value in the surrounding shell would win over the environment file, as CI's own database URL did.
+    clean = {name: value for name, value in os.environ.items() if name not in STORE_URLS}
     result = subprocess.run([*command, 'config', '--format', 'json'], capture_output=True, text=True,
-                            timeout=RENDER_TIMEOUT_SECONDS, cwd=tmp_path)
+                            timeout=RENDER_TIMEOUT_SECONDS, cwd=tmp_path, env=clean)
     if result.returncode != 0:
         return None
     environment = json.loads(result.stdout)['services'][SERVICE]['environment']
