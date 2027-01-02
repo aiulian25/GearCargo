@@ -19,6 +19,7 @@ from tests.test_mutation_retries import operation
 
 @pytest.fixture(autouse=True)
 def no_background(monkeypatch):
+    # Generic background tasks only; OCR is queued in the database and runs through run_one (FIX-089).
     monkeypatch.setattr('app.services.task_queue.enqueue_task', lambda *a, **kw: None)
 
 

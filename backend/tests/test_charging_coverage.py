@@ -91,3 +91,47 @@ def test_deletion_with_unknown_order_invalidates_all_possible_successors_only(cl
         assert read(client, garage, affected)['history_complete'] is None
     for untouched in (gap, later):
         assert read(client, garage, untouched) == untouched
+
+
+# FIX-192: a session cleared from its place and put somewhere else does not keep the old confirmations.
+def test_clearing_an_order_and_setting_another_asks_for_confirmation_again(client, garage):
+    opening = session(client, garage, 1, session_order=1)
+    middle = session(client, garage, 1, session_order=2)
+    closing = session(client, garage, 1, session_order=3)
+    another_day = session(client, garage, 9)
+
+    cleared = edit(client, garage, middle, session_order=None)
+
+    after_clearing = read(client, garage, closing)
+    assert cleared['history_complete'] is None
+    assert after_clearing['history_complete'] is None and after_clearing['revision'] == closing['revision'] + 1
+    assert read(client, garage, opening) == opening and read(client, garage, another_day) == another_day
+
+    moved = edit(client, garage, cleared, session_order=4)
+
+    assert moved['history_complete'] is None
+    assert read(client, garage, closing) == after_clearing and read(client, garage, opening) == opening
+
+
+def test_moving_directly_and_moving_in_two_steps_leave_the_same_confirmations(client, garage):
+    def confirmations(two_steps, day):
+        opening = session(client, garage, day, session_order=1)
+        middle = session(client, garage, day, session_order=2)
+        closing = session(client, garage, day, session_order=3)
+        if two_steps:
+            middle = edit(client, garage, middle, session_order=None)
+        moved = edit(client, garage, middle, session_order=4)
+        return [read(client, garage, entry)['history_complete'] for entry in (opening, moved, closing)]
+
+    assert confirmations(two_steps=True, day=11) == confirmations(two_steps=False, day=12) == [True, None, None]
+
+
+def test_giving_an_order_for_the_first_time_still_keeps_confirmations(client, garage):
+    opening = session(client, garage, 1, session_order=1)
+    unplaced = session(client, garage, 1)
+    closing = session(client, garage, 1, session_order=3)
+
+    placed = edit(client, garage, unplaced, session_order=2)
+
+    assert placed['history_complete'] is True and read(client, garage, closing) == closing
+    assert read(client, garage, opening) == opening

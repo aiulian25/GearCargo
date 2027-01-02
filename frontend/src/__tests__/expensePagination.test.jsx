@@ -389,3 +389,34 @@ it('masks unverified quantities and links an old electric fill to review, includ
   expect(record.textContent).not.toContain('£0.06')
   expect(screen.getByRole('link', { name: translations.en.electricReview.title }).getAttribute('href')).toBe('/vehicles/1/fuel/review')
 })
+
+// FIX-087: the reminder and parking tabs read the fields the API sends.
+const records = (category, rows) => ({ category, records: rows, current_page: 1, pages: 1, total: rows.length, per_page: 20,
+  display_currency: 'GBP', page_total: 0, converted: true })
+
+it('shows each reminder state from the answer, in order of precedence', async () => {
+  const reminder = (id, fields) => ({ id, revision: 1, title: `Reminder ${id}`, due_date: `${year}-03-01`, attachments: [],
+    completed: false, dismissed: false, is_overdue: false, ...fields })
+  vehicleApi.getExpenseRecords.mockResolvedValue({ data: records('reminder', [
+    reminder(1, { completed: true, is_overdue: true }), reminder(2, { dismissed: true, is_overdue: true }),
+    reminder(3, { is_overdue: true }), reminder(4, {}),
+  ]) })
+  renderPage(`/vehicles/1/expenses?year=${year}&tab=reminder`)
+  await screen.findByText('Reminder 4')
+  const shown = [1, 2, 3, 4].map(id => screen.getByText(`Reminder ${id}`).closest('tr').querySelector('span').textContent)
+  expect(shown).toEqual([translations.en.reminderDetail.completed, translations.en.reminderDetail.dismissed,
+    translations.en.reminders.overdue, translations.en.reminderDetail.pending])
+})
+
+it('shows parking durations in minutes, a zero included, and a dash only when missing', async () => {
+  const parking = (id, minutes) => ({ id, revision: 1, date: `${year}-03-01`, amount: 5, currency: 'GBP', location: `Car park ${id}`,
+    parking_type: 'paid', duration_minutes: minutes, attachments: [] })
+  vehicleApi.getExpenseRecords.mockResolvedValue({ data: records('parking', [parking(1, 90), parking(2, 0), parking(3, null)]) })
+  renderPage(`/vehicles/1/expenses?year=${year}&tab=parking`)
+  await screen.findAllByText('Car park 3')
+  const rowOf = id => screen.getAllByText(`Car park ${id}`).map(cell => cell.closest('tr')).find(Boolean)
+  const durations = [1, 2, 3].map(id => rowOf(id).textContent)
+  expect(durations[0]).toContain('90 min')
+  expect(durations[1]).toContain('0 min')
+  expect(durations[2]).not.toContain('min')
+})

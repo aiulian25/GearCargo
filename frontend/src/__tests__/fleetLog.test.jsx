@@ -206,3 +206,60 @@ it('the station comparison names each currency and ranks only within it', async 
   expect(text.find(line => line.includes('Old import'))).toMatch(/0\.90\/L/)
   expect(text.find(line => line.includes('Old import'))).not.toContain(en.stations.cheapest)
 })
+
+// FIX-170: a row of an archived car keeps its name and unit, from the row itself.
+it.each(Object.keys(PAGES))('/%s shows an archived car\'s row with its own name and miles', async name => {
+  const config = PAGES[name]
+  vehicleApi.getAll.mockResolvedValue({ data: { vehicles: [VEHICLES[0]] } })
+  config.api.getAll.mockResolvedValue({ data: { entries: [
+    { ...config.row(7), vehicle_id: 9, odometer: 1000, vehicle_name: 'OldMiles', distance_unit: 'miles', vehicle_archived: true },
+    { ...config.row(8), vehicle_id: 1, odometer: 2000, vehicle_name: 'Golf', distance_unit: 'km', vehicle_archived: false },
+    { ...config.row(9), vehicle_id: 10, odometer: 3000 },
+  ], total: 3, pages: 1, current_page: 1 } })
+  const view = mount(config.Page, `/${name}`)
+
+  const archived = await rowFor(view, 7)
+  expect(archived.getByText(/1,000 miles/)).toBeTruthy()
+  expect(archived.getByText(/OldMiles/)).toBeTruthy()
+  const active = await rowFor(view, 8)
+  expect(active.getByText(/2,000 km/)).toBeTruthy()
+  expect(active.queryByText(/Golf/)).toBeNull()
+  const unknown = await rowFor(view, 9)
+  expect(unknown.getByText(/3,000/).textContent).not.toMatch(/3,000 (km|miles)/)
+})
+
+// FIX-172: a page left past the end by removed records goes to the last page instead of reading as empty.
+it.each(Object.keys(PAGES))('/%s goes back to the last page when records were removed meanwhile', async name => {
+  const config = PAGES[name]
+  const twentyOne = range(1, 21)
+  let removed = false
+  config.api.getAll.mockImplementation(async (vehicleId, page = 1) => {
+    const ids = removed ? twentyOne.slice(1) : twentyOne
+    const pages = Math.ceil(ids.length / PAGE_SIZE)
+    const rows = ids.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE).map(config.row)
+    return { data: { entries: rows, total: ids.length, pages, current_page: page } }
+  })
+  const view = mount(config.Page, `/${name}`)
+  await rowFor(view, 1)
+
+  removed = true
+  press(en.common.next)
+
+  await rowFor(view, 21)
+  expect(screen.queryByText(new RegExp(en.fleetLog.empty ?? 'No .* records yet'))).toBeNull()
+})
+
+// FIX-073: the full-tank badge reads the field the API sends, and a pending electric purchase shows none.
+it('marks full liquid fills, not partial fills or pending electric purchases', async () => {
+  const config = PAGES.fuel
+  config.api.getAll.mockResolvedValue({ data: { entries: [
+    { ...config.row(1), full_tank: true },
+    { ...config.row(2), full_tank: false },
+    { ...config.row(3), full_tank: true, pending_electric: true, measurement_status: 'pending_electric' },
+  ], total: 3, pages: 1, current_page: 1 } })
+  const view = mount(config.Page, '/fuel')
+  await rowFor(view, 1)
+
+  expect(screen.getAllByText(en.fleetLog.fullTank)).toHaveLength(1)
+  expect(screen.getByText(en.electricReview.review)).toBeTruthy()
+})

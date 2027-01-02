@@ -108,3 +108,29 @@ def test_another_owner_s_records_stay_out(client, user, auth_headers, kind):
     foreign = car(stranger)
     (charge if kind == 'charging' else consumable)(stranger, foreign)
     assert entries(client, auth_headers(user.id)).json['entries'] == []
+
+
+# FIX-259: amounts keep their sign and currency; an unknown amount and a non-financial event carry no price.
+def test_amounts_keep_their_sign_and_currency_and_events_carry_no_price(client, user, auth_headers):
+    from app.models import Reminder
+    auth = auth_headers(user.id)
+    vehicle = car(user)
+    pounds = ServiceEntry(user_id=user.id, vehicle_id=vehicle.id, date=DAY, amount=50, currency='GBP', title='Pounds')
+    refund = ServiceEntry(user_id=user.id, vehicle_id=vehicle.id, date=DAY, amount=-35, currency='GBP', title='Refund')
+    dollars = ServiceEntry(user_id=user.id, vehicle_id=vehicle.id, date=DAY, amount=50, currency='USD', title='Dollars')
+    fill = FuelEntry(user_id=user.id, vehicle_id=vehicle.id, date=DAY, amount=40, total_price=40, liters=20, currency='EUR')
+    reminder = Reminder(user_id=user.id, vehicle_id=vehicle.id, title='Check', due_date=DAY, reminder_type='custom')
+    db.session.add_all([pounds, refund, dollars, fill, reminder])
+    db.session.commit()
+    free = charge(user, vehicle, amount='0')
+    unknown = charge(user, vehicle, amount=None)
+
+    rows = by_id(entries(client, auth))
+
+    assert [(rows[f'service-{row.id}']['cost'], rows[f'service-{row.id}']['currency']) for row in (pounds, refund, dollars)] == [
+        (50.0, 'GBP'), (-35.0, 'GBP'), (50.0, 'USD')]
+    assert (rows[f'charging-{free.id}']['cost'], rows[f'charging-{unknown.id}']['cost']) == (0.0, None)
+    assert rows[f'fuel-{fill.id}']['cost'] == 40.0 and rows[f'fuel-{fill.id}']['currency'] == 'EUR'
+    assert '40' not in rows[f'fuel-{fill.id}']['title']
+    reminder_rows = [item for item in rows.values() if item['type'] == 'reminder']
+    assert reminder_rows and all(item['cost'] is None for item in reminder_rows)

@@ -98,3 +98,146 @@ def test_external_restore_dedups_on_repeat_and_chmods(app, client, user, auth_he
         assert len(atts) == 1, [(a.id, a.filepath) for a in atts]  # dedup: not multiplied
         mode = oct(os.stat(atts[0].filepath).st_mode)[-3:]
         assert mode == "640", mode  # chmod applied (the old inline copy never did)
+
+
+# ---------------------------------------------------------------------------
+# FIX-037: a restore that is refused or rolled back used to have replaced the
+# stored backup of the same name already, and the mirror then copied that file.
+# ---------------------------------------------------------------------------
+
+import zipfile
+from io import BytesIO
+from pathlib import Path
+
+import pytest
+
+from app.models import ImportBatch
+from app.routes import backup
+from app.services import restore_transaction
+from tests.test_import_identity import zip_graph
+
+STORED_NAME = 'stored.zip'
+STORED_BYTES = b'the stored backup that restores'
+RESTORE_URL = '/api/backup/external/restore'
+
+
+def _not_a_backup():
+    archive = BytesIO()
+    with zipfile.ZipFile(archive, 'w') as members:
+        members.writestr('notes.txt', 'no backup_data.json here')
+    return archive.getvalue()
+
+
+def _serve(monkeypatch, content):
+    monkeypatch.setattr(backup, '_is_allowed_webdav_url', lambda *a: True)
+    monkeypatch.setattr(backup, '_resolve_webdav_auth', lambda *a: (('fixture', 'fixture'), None))
+    monkeypatch.setattr(backup, '_safe_webdav_request', lambda *a, **k: remote_file(content))
+
+
+@pytest.fixture()
+def stored_backup(app, user):
+    folder = Path(backup.get_backup_folder()) / str(user.id)
+    folder.mkdir(parents=True, exist_ok=True)
+    stored = folder / STORED_NAME
+    stored.write_bytes(STORED_BYTES)
+    return stored
+
+
+def _restore(client, auth_headers, target, **options):
+    return client.post(RESTORE_URL, headers=auth_headers(target.id),
+                       json={'filename': STORED_NAME, 'url': 'https://fixture.invalid', **options})
+
+
+def test_a_stale_review_keeps_the_stored_backup_and_a_fresh_one_replaces_it(
+        app, user, client, auth_headers, tmp_path, monkeypatch):
+    target = _make_user('external-target@example.com')
+    reviewed, _ = zip_graph(user, tmp_path, monkeypatch)
+    folder = Path(backup.get_backup_folder()) / str(target.id)
+    folder.mkdir(parents=True, exist_ok=True)
+    stored = folder / STORED_NAME
+    stored.write_bytes(STORED_BYTES)
+    _serve(monkeypatch, reviewed)
+    token = _restore(client, auth_headers, target, preview=True).json['preview']['preview_token']
+    (tmp_path / 'receipt.jpg').write_bytes(b'changed after the review')
+    changed = backup.create_backup_zip(user)[0].getvalue()
+    _serve(monkeypatch, changed)
+
+    stale = _restore(client, auth_headers, target, preview_token=token)
+
+    assert stale.status_code == 409, stale.json
+    assert stored.read_bytes() == STORED_BYTES
+    assert Vehicle.query.filter_by(user_id=target.id).count() == ImportBatch.query.count() == 0
+
+    fresh = _restore(client, auth_headers, target, preview=True).json['preview']['preview_token']
+    applied = _restore(client, auth_headers, target, preview_token=fresh)
+
+    assert applied.status_code == 200, applied.json
+    assert stored.read_bytes() == changed
+    assert Vehicle.query.filter_by(user_id=target.id).count() == Vehicle.query.filter_by(user_id=user.id).count() > 0
+
+
+def test_a_file_that_is_no_backup_keeps_the_stored_backup_and_its_second_copy(
+        app, user, client, auth_headers, monkeypatch, stored_backup, tmp_path):
+    """The next mirror run used to copy the refused bytes over the good second copy."""
+    from app.services.backup_mirror import MIRROR_MARKER_NAME, mirror_backups
+    mirror = tmp_path / 'mirror'
+    mirror.mkdir()
+    (mirror / MIRROR_MARKER_NAME).touch()
+    app.config['BACKUP_MIRROR_FOLDER'] = str(mirror)
+    mirror_backups(app)
+    _serve(monkeypatch, _not_a_backup())
+
+    response = _restore(client, auth_headers, user)
+    mirror_backups(app)
+
+    assert response.status_code == 400, response.json
+    assert stored_backup.read_bytes() == STORED_BYTES
+    assert (mirror / str(user.id) / STORED_NAME).read_bytes() == STORED_BYTES
+    assert not list(restore_transaction.state_root().glob('stored-*'))
+
+
+def test_a_restore_that_is_rolled_back_keeps_the_stored_backup(
+        app, user, client, auth_headers, tmp_path, monkeypatch):
+    target = _make_user('external-rollback@example.com')
+    archive, _ = zip_graph(user, tmp_path, monkeypatch)
+    folder = Path(backup.get_backup_folder()) / str(target.id)
+    folder.mkdir(parents=True, exist_ok=True)
+    stored = folder / STORED_NAME
+    stored.write_bytes(STORED_BYTES)
+    _serve(monkeypatch, archive)
+
+    def fail_after_the_records(name, journal):
+        if name == 'after_db_write':
+            raise OSError(5, 'synthetic input/output error')
+
+    with monkeypatch.context() as broken:
+        broken.setattr(restore_transaction, 'checkpoint', fail_after_the_records)
+        failed = _restore(client, auth_headers, target)
+
+    assert failed.status_code == 500 and failed.json['recovery']['state'] == 'rolled_back'
+    assert stored.read_bytes() == STORED_BYTES
+    assert Vehicle.query.filter_by(user_id=target.id).count() == 0
+
+    replayed = _restore(client, auth_headers, target)
+
+    assert replayed.status_code == 200, replayed.json
+    assert stored.read_bytes() == archive
+    assert not list(restore_transaction.state_root().glob('stored-*'))
+
+
+def test_a_restore_refused_for_room_keeps_the_stored_backup(app, user, client, auth_headers, tmp_path, monkeypatch):
+    """The downloaded file fits in place of the stored one; the documents inside it do not."""
+    target = _make_user('external-full@example.com')
+    archive, _ = zip_graph(user, tmp_path, monkeypatch)
+    folder = Path(backup.get_backup_folder()) / str(target.id)
+    folder.mkdir(parents=True, exist_ok=True)
+    stored = folder / STORED_NAME
+    stored.write_bytes(b'x' * len(archive))
+    monkeypatch.setattr('app.services.account_storage.limit_for', lambda account: len(archive) + 1)
+    _serve(monkeypatch, archive)
+
+    response = _restore(client, auth_headers, target)
+
+    assert response.status_code == 413, response.json
+    assert stored.read_bytes() == b'x' * len(archive)
+    assert Vehicle.query.filter_by(user_id=target.id).count() == 0

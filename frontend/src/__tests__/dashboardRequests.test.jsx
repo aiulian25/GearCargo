@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
+import toast from 'react-hot-toast'
 import { useAuth } from '../contexts/AuthContext'
 import { DateFormatProvider } from '../contexts/DateFormatContext'
 import { LanguageProvider } from '../contexts/LanguageContext'
@@ -347,6 +348,8 @@ it('keeps the first vehicle usable through delayed prices, an outage and retry',
 it('keeps a feeds-only dashboard busy until the vehicle list is known', async () => {
   const held = Promise.withResolvers()
   vi.spyOn(vehicleApi, 'getAll').mockReturnValueOnce(held.promise)
+  // An account without vehicles has no vehicle-bound work to list.
+  answerWith({ [alerts]: { items: [] } })
   await open(['due_soon', 'recent_transactions'])
   expect(screen.getByText(common.loading)).toBeTruthy()
   expect(screen.queryByText(labels.noContent)).toBeNull()
@@ -413,4 +416,110 @@ it('links a charging transaction to its timeline and distinguishes unknown cost 
   const link = await screen.findByRole('link', { name: /Charging · Small car · Cost unknown/ })
   expect(link.getAttribute('href')).toBe('/vehicles/1/timeline?type=charging&focus=5')
   expect(screen.getByRole('link', { name: /Charging · Small car · £0.00/ })).toBeTruthy()
+})
+
+// FIX-175: a dismissal names the occurrence that was shown, and the list is read again afterwards.
+const dueReads = () => api.get.mock.calls.filter(([url]) => String(url).startsWith(alerts)).length
+const dismissShown = () => fireEvent.click(screen.getByRole('button', { name: due.dismissItem.replace('{title}', reminder.title) }))
+
+it('sends the occurrence it showed with a dismissal and reads the list again', async () => {
+  vi.spyOn(api, 'post').mockResolvedValue({ data: { message: 'Dismissed' } })
+  await open(['due_soon'])
+  const readsBefore = dueReads()
+
+  dismissShown()
+  await act(async () => {})
+
+  expect(api.post).toHaveBeenCalledWith('/due/dismiss', { kind: reminder.kind, ref_id: reminder.ref_id, due_date: null })
+  expect(dueReads()).toBe(readsBefore + 1)
+})
+
+it('reads the list again and says so when the item changed before the dismissal arrived', async () => {
+  vi.spyOn(api, 'post').mockRejectedValue({ response: { status: 409, data: { code: 'DUE_ITEM_CHANGED' } } })
+  const said = vi.spyOn(toast, 'error')
+  await open(['due_soon'])
+  const readsBefore = dueReads()
+
+  dismissShown()
+  await act(async () => {})
+
+  expect(said).toHaveBeenCalledWith(due.changed)
+  expect(dueReads()).toBe(readsBefore + 1)
+})
+
+// FIX-176: reminders and tasks that belong to no vehicle are due with an empty garage too.
+function answerWith(overrides) {
+  api.get.mockImplementation(async url => ({ data: { ...data, ...overrides }[url.split('?')[0]] }))
+}
+const standaloneTask = { kind: 'todo', ref_id: 9, title: 'Renew licence', vehicle_id: null, link: '/vehicles', days_left: 2 }
+
+it('shows due work that belongs to no vehicle when the garage is empty', async () => {
+  answerWith({ [vehicles]: { vehicles: [] }, [alerts]: { items: [standaloneTask] } })
+
+  await open(['due_soon'])
+
+  expect(await screen.findByText(standaloneTask.title)).toBeTruthy()
+  expect(screen.queryByText(labels.noContent)).toBeNull()
+})
+
+it('shows no due panel for an empty garage with nothing due', async () => {
+  answerWith({ [vehicles]: { vehicles: [] }, [alerts]: { items: [] } })
+
+  await open(['due_soon'])
+  await act(async () => {})
+
+  expect(screen.getByText(labels.noContent)).toBeTruthy()
+  expect(screen.queryByText(standaloneTask.title)).toBeNull()
+})
+
+// FIX-064: a grade the source did not publish is shown as an estimate, without a trend.
+it('labels an estimated grade and gives it no trend', async () => {
+  answerWith({
+    [prices[0]]: { country: 'UK', currency_code: 'GBP', prices: { diesel: 1.45, petrol: 1.35, lpg: 0.65 }, estimated: ['lpg', 'premium'] },
+    [prices[1]]: { points: [{ price_date: '2026-11-01', diesel: 1.4, petrol: 1.3, lpg: 0.65 }, { price_date: '2026-12-01', diesel: 1.45, petrol: 1.35, lpg: 0.65 }] },
+  })
+
+  await open(['fuel_prices'])
+  await act(async () => {})
+
+  expect(screen.getAllByText(translations.en.fuelPrices.estimate)).toHaveLength(1)
+  expect(screen.getAllByText(new RegExp(translations.en.fuelPrices.trendVsMonth))).toHaveLength(2)
+})
+
+// FIX-173: removing a car permanently takes its rows out of the feeds and reads them again.
+it('drops the removed car from the due and recent feeds and reads both again', async () => {
+  const twoCars = { vehicles: [{ id: 1, name: 'Small car' }, { id: 2, name: 'Second car' }] }
+  const removedCarItem = { ...reminder, ref_id: 9, title: 'Removed car task', vehicle_id: 1 }
+  const otherCarItem = { ...reminder, ref_id: 10, title: 'Other car task', vehicle_id: 2 }
+  const removedCarRow = { id: 5, type: 'fuel', vehicle_id: 1, vehicle_name: 'Small car', description: 'Removed car fill', date: '2026-12-01', cost: 10, currency: 'GBP' }
+  answerWith({ [vehicles]: twoCars, [alerts]: { items: [removedCarItem, otherCarItem] }, [recent]: { transactions: [removedCarRow] } })
+  vi.spyOn(window, 'confirm').mockReturnValue(true)
+  const remove = vi.spyOn(vehicleApi, 'hardDelete').mockResolvedValue({ data: {} })
+  await open(['garage', 'due_soon', 'recent_transactions'])
+  expect(await screen.findByText('Removed car task')).toBeTruthy()
+  api.get.mockClear()
+  answerWith({ [vehicles]: { vehicles: [twoCars.vehicles[1]] }, [alerts]: { items: [otherCarItem] }, [recent]: { transactions: [] } })
+
+  await act(async () => { fireEvent.click(screen.getAllByTitle(translations.en.common.delete)[0]) })
+
+  expect(remove).toHaveBeenCalledWith(1)
+  expect(screen.queryByText('Removed car task')).toBeNull()
+  expect(screen.getByText('Other car task')).toBeTruthy()
+  expect(api.get.mock.calls.map(([url]) => url.split('?')[0]).sort()).toEqual([alerts, recent].sort())
+})
+
+// FIX-174: a failed recent feed says so and offers Retry, which reads it again.
+it('offers Retry when the recent transactions cannot be read', async () => {
+  api.get.mockImplementation(async url => {
+    if (url.split('?')[0] === recent) throw new Error('Server error')
+    return { data: data[url.split('?')[0]] }
+  })
+  await open(['recent_transactions'])
+  expect(await screen.findByText(translations.en.recentTransactions.error)).toBeTruthy()
+  expect(screen.queryByText(translations.en.recentTransactions.empty)).toBeNull()
+  answerWith({ [recent]: { transactions: [] } })
+
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: translations.en.common.retry })) })
+
+  expect(await screen.findByText(translations.en.recentTransactions.empty)).toBeTruthy()
 })

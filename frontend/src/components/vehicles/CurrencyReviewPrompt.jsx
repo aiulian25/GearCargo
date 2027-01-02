@@ -42,12 +42,14 @@ export default function CurrencyReviewPrompt({ onRelabelled }) {
 
     setResolvingCurrency(group.currency)
     try {
-      const { data } = await vehicleApi.resolveCurrencyReview(group.currency, action)
+      const { data } = await vehicleApi.resolveCurrencyReview(group.currency, action, group.review_token)
       setReview(data)
       if (action !== RELABEL_ACTION) return
       toast.success(t('currencyReview.relabelled', { account: data.account_currency, count: data.relabelled }))
       onRelabelled()
     } catch (requestError) {
+      // The group or the account's currency changed since it was shown: show what there is now.
+      if (requestError.response?.data?.groups) setReview(requestError.response.data)
       toast.error(serverMessage(requestError, t))
     } finally {
       setResolvingCurrency(null)

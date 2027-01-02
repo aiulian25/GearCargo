@@ -22,3 +22,9 @@ export function forecastSummary(forecast) {
   const overCount = buckets.filter(bucket => bucket.over_budget).length
   return { buckets, budget, total, overCount, complete }
 }
+
+// The "~/month" beside a vehicle's 12-month projection is that projection's own average. The past
+// months' mean was shown there, so a falling cost projected at zero still read as about £20 a month (FIX-061).
+export function projectedMonthlyAverage(forecast) {
+  return forecast.monthly?.length ? forecast.projected_next_12_total / forecast.monthly.length : forecast.avg_monthly
+}

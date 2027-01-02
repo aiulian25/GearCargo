@@ -7,7 +7,8 @@ from app.services.mutations import mutation_endpoint, commit_mutation
 from datetime import datetime, timezone
 from flask import Blueprint, request, jsonify, current_app
 from sqlalchemy import func, case
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import contains_eager, selectinload
+from app.services.fleet_rows import with_parent_vehicle
 
 from app import db
 from app.models import Vehicle, RepairEntry
@@ -76,13 +77,13 @@ def get_repair_entries(current_user):
     
     # R4-15: batch the attachments the rows serialize — one query for the
     # page instead of one per entry.
-    entries = query.options(selectinload(RepairEntry.attachments)) \
+    entries = query.options(selectinload(RepairEntry.attachments), contains_eager(RepairEntry.vehicle)) \
         .order_by(RepairEntry.date.desc(), RepairEntry.id.desc()).paginate(
         page=page, per_page=per_page, error_out=False
     )
     
     return jsonify({
-        'entries': [e.to_dict() for e in entries.items],
+        'entries': [with_parent_vehicle(e, e.to_dict()) for e in entries.items],
         'total': entries.total,
         'pages': entries.pages,
         'current_page': page,

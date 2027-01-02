@@ -32,6 +32,12 @@ correction; it does not migrate or shift stored records.
   preferences fall back to UTC. Calendar dates render identically in every zone.
   Date-only values passed to the datetime formatter stay dates: no midnight is
   invented. Malformed dates render `-` rather than rolling into another month.
+- **Administrator log filters** (`GET /api/admin/logs`): a date-only `start_date` or
+  `end_date` is a whole UTC day, the zone the log is stored in, so an end date includes
+  all of that day; a timestamp is used as given (`end_date` inclusive); `end_before` is
+  an exclusive instant. The log panel shows times on the browser's clock and sends the
+  chosen days as that clock's midnights: `start_date` and `end_before` the day after
+  the last one, so a day with a clock change keeps its own length.
 
 Use the pure helpers in `frontend/src/utils/dateFormat.js` outside React and pass
 preferences explicitly. Do not parse formatted display text back into stored dates

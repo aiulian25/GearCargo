@@ -3,10 +3,9 @@ import { calendarDate, localDate } from '../../utils/dateFormat'
 import { useDateFormat } from '../../hooks/useDateFormat'
 import { useState, useEffect, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useTranslation } from '../../contexts/LanguageContext'
+import { useCurrency, useTranslation } from '../../contexts/LanguageContext'
 import { calendarApi, vehicleApi } from '../../services/api'
 import { Skeleton, SkeletonScreen } from '../../components/ui/Skeleton'
-import toast from 'react-hot-toast'
 import { calendarRecordId, recordPath } from '../../utils/recordLinks'
 
 // Entry type icons and colors
@@ -112,12 +111,15 @@ const getFirstDayOfMonth = (year, month) => new Date(`${calendarDate(year, month
 
 export default function Calendar() {
   const { t, language } = useTranslation()
+  const { formatCurrency } = useCurrency()
   const { formatDateWithWeekday } = useDateFormat()
   const navigate = useNavigate()
   
   const [currentDate, setCurrentDate] = useState(new Date())
-  const [entries, setEntries] = useState([])
-  const [loading, setLoading] = useState(true)
+  // Entries belong to the vehicle and months they were read for. Rows, counts and errors from another
+  // selection, or from an answer that arrived late, used to stay on screen and link to that vehicle (FIX-065).
+  const [loaded, setLoaded] = useState({ scope: null, entries: [], failed: false })
+  const [readAttempt, setReadAttempt] = useState(0)
   const [vehicles, setVehicles] = useState([])
   const [selectedVehicle, setSelectedVehicle] = useState(null)
   const [selectedDate, setSelectedDate] = useState(null)
@@ -140,26 +142,22 @@ export default function Calendar() {
     fetchVehicles()
   }, [])
   
-  // Fetch calendar entries
+  const scope = `${year}-${month}-${selectedVehicle ?? 'all'}`
+  const isCurrent = loaded.scope === scope
+  const entries = useMemo(() => (isCurrent ? loaded.entries : []), [isCurrent, loaded.entries])
+  const loading = !isCurrent
+  const loadFailed = isCurrent && loaded.failed
+
+  // Fetch calendar entries for the current month and the months around it
   useEffect(() => {
-    const fetchEntries = async () => {
-      setLoading(true)
-      try {
-        // Get entries for current month and surrounding months
-        const startDate = calendarDate(year, month - 1, 1)
-        const endDate = calendarDate(year, month + 2, 0)
-        
-        const response = await calendarApi.getEntries(startDate, endDate, selectedVehicle)
-        setEntries(response.data.entries || [])
-      } catch (error) {
-        console.error('Failed to load calendar entries:', error)
-        toast.error(t('calendar.loadError'))
-      } finally {
-        setLoading(false)
-      }
-    }
-    fetchEntries()
-  }, [year, month, selectedVehicle, t])
+    let active = true
+    const startDate = calendarDate(year, month - 1, 1)
+    const endDate = calendarDate(year, month + 2, 0)
+    calendarApi.getEntries(startDate, endDate, selectedVehicle)
+      .then(response => { if (active) setLoaded({ scope, entries: response.data.entries || [], failed: false }) })
+      .catch(() => { if (active) setLoaded({ scope, entries: [], failed: true }) })
+    return () => { active = false }
+  }, [year, month, selectedVehicle, scope, readAttempt])
   
   // Group entries by date
   const entriesByDate = useMemo(() => {
@@ -365,6 +363,15 @@ export default function Calendar() {
           ))}
         </div>
         
+        {loadFailed && (
+          <div role="alert" className="flex flex-wrap items-center justify-between gap-2 p-3 text-sm text-red-500">
+            <span>{t('calendar.loadError')}</span>
+            <button type="button" className="btn btn-secondary min-h-11" onClick={() => {
+              setLoaded(current => ({ ...current, scope: null }))
+              setReadAttempt(attempt => attempt + 1)
+            }}>{t('common.retry')}</button>
+          </div>
+        )}
         {/* Calendar Days */}
         <div className="grid grid-cols-7">
           {loading ? (
@@ -516,9 +523,10 @@ export default function Calendar() {
                             <h3 className="font-medium text-(--color-text-primary) truncate">
                               {entry.title}
                             </h3>
-                            {entry.cost > 0 && (
+                            {/* Credits show with their sign and every amount with its own currency (FIX-259). */}
+                            {entry.cost != null && (
                               <span className="text-sm font-semibold text-(--color-text-primary) whitespace-nowrap">
-                                {entry.cost.toFixed(2)}
+                                {formatCurrency(entry.cost, { currency: entry.currency })}
                               </span>
                             )}
                           </div>

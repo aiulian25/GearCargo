@@ -1,6 +1,6 @@
 /* eslint-disable no-undef */
 // Real Chromium + built service worker + Flask cookie-authentication acceptance.
-// See docs/OFFLINE_WRITES.md for the isolated fixture and invocation.
+// See docs/OFFLINE_RECOVERY.md (isolated browser checks) for the fixture and invocation.
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { readFile, mkdir } from 'node:fs/promises'
@@ -168,7 +168,10 @@ try {
   scope = await identity(page)
   review = await message(page, { type: 'REVIEW_OFFLINE_QUEUE', action: 'export', identity: scope })
   assert(review.entries.some(entry => entry.body.includes('GC007-A-OFFLINE')))
-  assert.equal((await message(page, { type: 'REVIEW_OFFLINE_QUEUE', action: 'discard', identity: scope })).success, true)
+  // The discard names the drafts and versions that were listed, as the screen does (FIX-266).
+  const shown = (await message(page, { type: 'REVIEW_OFFLINE_QUEUE', action: 'list', identity: scope })).entries
+    .map(({ id, version }) => ({ id, version }))
+  assert.equal((await message(page, { type: 'REVIEW_OFFLINE_QUEUE', action: { type: 'discard', rows: shown }, identity: scope })).success, true)
   results.push({ scenario: 'stale tab, server cookie race, owner-only export/discard', passed: true })
 
   // Same-session replay survives a worker restart and token rotation.

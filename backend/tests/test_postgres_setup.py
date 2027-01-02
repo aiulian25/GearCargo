@@ -18,6 +18,9 @@ LEGACY_RULES = 'local   all   all                 trust\nhost    all   all   127
 SWITCH_OVER = 'RENAME TO :"superuser"'
 PASSWORD_IN_ENVIRONMENT = 'password via environment'
 TIMEOUT_SECONDS = 20
+MARKER = 'gearcargo-setup-complete'
+CURRENT_RULES = 'local   all   all                 peer\n'
+FINISH_FIRST_SETUP = "SELECT format('CREATE ROLE %I', :'app_role')"
 
 STUBS = {
     's6-setuidgid': 'shift\nexec "$@"\n',
@@ -35,6 +38,8 @@ for argument in "$@"; do case "$argument" in role=*) role=${argument#role=} ;; e
 printf "psql %s\\n%s\\n" "$*" "$input" >> "$GC_TEST_EVENTS"
 if [ "${GC_APP_PASSWORD:-}" = "$GC_TEST_SECRET" ]; then echo "password via environment" >> "$GC_TEST_EVENTS"; fi
 case "$input" in
+    *"THEN 'unfinished'"*) [ "$GC_TEST_STATE" = unreachable ] && exit 2; echo "$GC_TEST_STATE" ;;
+    *"CREATE DATABASE"*) [ -z "${GC_TEST_CREATION_FAILS:-}" ] || exit 42 ;;
     *"rolname = current_user"*) echo "$GC_TEST_APP_SUPERUSER" ;;
     *"rolname = :'role'"*) case " $GC_TEST_ROLES " in *" $role "*) echo 1 ;; *) echo 0 ;; esac ;;
 esac
@@ -42,15 +47,23 @@ esac
 }
 
 
-def run_setup(tmp_path, *, rules=None, app_is_superuser='t', roles=APP_ROLE):
-    """Run the setup once; `rules` makes it an existing cluster with that pg_hba.conf."""
+def run_setup(tmp_path, *, rules=None, app_is_superuser='t', roles=APP_ROLE, state='complete', confirmed=False,
+              creation_fails=False, expected_exit=0):
+    """Run the setup once; `rules` makes it an existing cluster with that pg_hba.conf.
+
+    `state` is what the cluster answers when asked whether the app's role and database exist, and
+    `confirmed` gives it the marker of an earlier successful setup. A second run reuses the folders.
+    """
     data = tmp_path / 'data'
-    data.mkdir()
+    data.mkdir(parents=True, exist_ok=True)
     if rules is not None:
         (data / 'PG_VERSION').write_text('16\n')
         (data / 'pg_hba.conf').write_text(rules)
+        (data / 'postgresql.conf').touch()
+    if confirmed:
+        (data / MARKER).touch()
     bindir = tmp_path / 'bin'
-    bindir.mkdir()
+    bindir.mkdir(exist_ok=True)
     for name, body in STUBS.items():
         (bindir / name).write_text('#!/bin/sh\n' + body)
         (bindir / name).chmod(0o755)
@@ -62,10 +75,11 @@ def run_setup(tmp_path, *, rules=None, app_is_superuser='t', roles=APP_ROLE):
     events = tmp_path / 'events'
     events.write_text('')
     environment = {**os.environ, 'PATH': f'{bindir}{os.pathsep}{os.environ["PATH"]}', 'GC_TEST_EVENTS': str(events),
-                   'GC_TEST_SECRET': SECRET, 'GC_TEST_APP_SUPERUSER': app_is_superuser, 'GC_TEST_ROLES': roles}
+                   'GC_TEST_SECRET': SECRET, 'GC_TEST_APP_SUPERUSER': app_is_superuser, 'GC_TEST_ROLES': roles,
+                   'GC_TEST_STATE': state, 'GC_TEST_CREATION_FAILS': '1' if creation_fails else ''}
     result = subprocess.run(['bash', str(script)], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                             env=environment, timeout=TIMEOUT_SECONDS)
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == expected_exit, result.stderr
     return events.read_text(), (data / 'pg_hba.conf').read_text(), result
 
 
@@ -117,7 +131,68 @@ def test_an_existing_postgres_role_keeps_the_app_superuser_but_ends_password_fre
     assert 'trust' not in rules
 
 
-def test_a_switched_cluster_starts_without_touching_roles(tmp_path):
-    events, _, _ = run_setup(tmp_path, rules='local   all   all                 peer\n')
+def test_a_confirmed_cluster_starts_without_touching_roles(tmp_path):
+    events, _, _ = run_setup(tmp_path, rules=CURRENT_RULES, confirmed=True)
 
     assert command_lines(events) == []
+
+
+# FIX-106: a cluster is not a finished setup until the app's role and database are known to exist.
+def setup_is_confirmed(tmp_path):
+    return (tmp_path / 'data' / MARKER).exists()
+
+
+def test_new_and_converted_clusters_are_recorded_as_set_up(tmp_path):
+    run_setup(tmp_path / 'new')
+    run_setup(tmp_path / 'earlier', rules=LEGACY_RULES)
+
+    assert setup_is_confirmed(tmp_path / 'new') and setup_is_confirmed(tmp_path / 'earlier')
+
+
+def test_a_first_start_that_failed_while_creating_the_database_is_finished_on_the_next_start(tmp_path):
+    _, _, failed = run_setup(tmp_path, creation_fails=True, expected_exit=42)
+    assert not setup_is_confirmed(tmp_path)
+
+    events, rules, result = run_setup(tmp_path, state='unfinished')
+
+    assert not any(line.startswith('initdb ') for line in command_lines(events))
+    assert FINISH_FIRST_SETUP in events and 'CREATE DATABASE :"app_database" OWNER :"app_role";' in events
+    assert 'NOSUPERUSER NOCREATEROLE CREATEDB' in events and PASSWORD_IN_ENVIRONMENT in events
+    assert not any(SECRET in line for line in command_lines(events))
+    assert 'finishing it' in result.stdout and setup_is_confirmed(tmp_path)
+    assert [line.split()[-1] for line in command_lines(events) if line.startswith('pg_ctl ')] == ['start', 'stop']
+
+
+def test_a_bare_cluster_left_by_initdb_alone_gets_its_settings_role_and_database(tmp_path):
+    events, _, _ = run_setup(tmp_path, rules=CURRENT_RULES, state='unfinished')
+
+    settings = (tmp_path / 'data' / 'postgresql.conf').read_text()
+    assert "listen_addresses = '127.0.0.1'" in settings and "unix_socket_directories = '/tmp'" in settings
+    assert FINISH_FIRST_SETUP in events and setup_is_confirmed(tmp_path)
+
+
+def test_an_existing_complete_cluster_is_confirmed_once_and_left_alone(tmp_path):
+    events, _, _ = run_setup(tmp_path, rules=CURRENT_RULES, state='complete')
+    assert 'CREATE' not in events and setup_is_confirmed(tmp_path)
+    settings = (tmp_path / 'data' / 'postgresql.conf').read_text()
+
+    again, _, _ = run_setup(tmp_path)
+
+    assert command_lines(again) == []
+    assert (tmp_path / 'data' / 'postgresql.conf').read_text() == settings
+
+
+def test_a_cluster_with_other_data_stops_with_instructions_and_changes_nothing(tmp_path):
+    events, rules, result = run_setup(tmp_path, rules=CURRENT_RULES, state='ambiguous', expected_exit=1)
+
+    assert 'CREATE' not in events and 'ALTER' not in events
+    assert 'Nothing was changed' in result.stderr and 'DEPLOY.md' in result.stderr
+    assert not setup_is_confirmed(tmp_path) and rules == CURRENT_RULES
+    assert [line.split()[-1] for line in command_lines(events) if line.startswith('pg_ctl ')] == ['start', 'stop']
+
+
+def test_a_cluster_whose_superuser_cannot_be_reached_continues_as_before(tmp_path):
+    events, _, result = run_setup(tmp_path, rules=CURRENT_RULES, state='unreachable')
+
+    assert 'CREATE' not in events and 'continuing as before' in result.stderr
+    assert not setup_is_confirmed(tmp_path)

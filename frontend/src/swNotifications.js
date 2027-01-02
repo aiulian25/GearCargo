@@ -68,3 +68,23 @@ function pathnameOf(url) {
     return null
   }
 }
+
+/**
+ * Bring an open window to the notification's address. A window already on that page kept its old
+ * address when focused, so the document the notification named was not opened (FIX-066).
+ */
+export async function showTarget(client, urlToOpen) {
+  const focused = (await client.focus()) || client
+  const sameAddress = addressOf(client.url) === addressOf(urlToOpen)
+  if (sameAddress || typeof focused.navigate !== 'function') return focused
+  return focused.navigate(urlToOpen)
+}
+
+function addressOf(url) {
+  try {
+    const parsed = new URL(url, 'https://gearcargo.invalid')
+    return parsed.pathname + parsed.search
+  } catch {
+    return null
+  }
+}

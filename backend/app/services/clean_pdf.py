@@ -9,7 +9,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
-from tempfile import TemporaryFile
+from tempfile import TemporaryDirectory, TemporaryFile
 
 
 MAX_INPUT_BYTES = 10 * 1024 * 1024
@@ -45,11 +45,12 @@ def _run_worker(original, output):
     if not 0 < os.fstat(original.fileno()).st_size <= MAX_INPUT_BYTES:
         raise ValueError
     # The worker and renderer share a deadline and a process group.
-    # Neither needs the app environment or source path.
-    with subprocess.Popen(
+    # Neither needs the app environment or source path. Poppler does need somewhere to write its
+    # font cache: the application user has none, and its complaint about that reads as a render error.
+    with TemporaryDirectory(prefix='clean-pdf-cache-') as font_cache, subprocess.Popen(
         [sys.executable, '-I', __file__],
         stdin=original, stdout=output, stderr=subprocess.DEVNULL,
-        start_new_session=True, env={'PATH': os.defpath, 'LC_ALL': 'C'},
+        start_new_session=True, env={'PATH': os.defpath, 'LC_ALL': 'C', 'XDG_CACHE_HOME': font_cache},
     ) as process:
         try:
             result = process.wait(timeout=TIMEOUT_SECONDS)

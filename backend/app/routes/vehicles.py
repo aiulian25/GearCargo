@@ -27,7 +27,7 @@ from app.services.expense_ledger import (CATEGORIES, summarize_expenses, summari
                                          lifetime_cost_per_distance, load_entry_subtypes)
 from app.models.insurance import InsurancePolicy
 from app.models.todo import TASK_OPTIONS_VERSION
-from app.services.warranty import build_vehicle_warranties, warranty_summary
+from app.services.warranty import STATUS_UNKNOWN, build_vehicle_warranties, warranty_summary
 from app.routes.auth import token_required
 from app.utils.entryparse import (
     REQUIRED_FIELD_KEY,
@@ -72,10 +72,7 @@ def _get_max_recorded_odometer(user_id, vehicle_id):
 @token_required
 def get_vehicles(current_user):
     """Get all active (non-archived) vehicles for current user."""
-    vehicles = Vehicle.query.filter_by(
-        user_id=current_user.id,
-        archived=False
-    ).order_by(Vehicle.display_order.asc(), Vehicle.created_at.desc()).all()
+    vehicles = _active_vehicles(current_user.id).order_by(*_GARAGE_ORDER).all()
     
     return jsonify({
         'vehicles': [v.to_dict() for v in vehicles],
@@ -454,6 +451,14 @@ def delete_vehicle(current_user, vehicle_id):
     })
 
 
+ORDER_CHANGED_CODE = 'VEHICLE_ORDER_CHANGED'
+_GARAGE_ORDER = (Vehicle.display_order.asc(), Vehicle.created_at.desc())
+
+
+def _active_vehicles(user_id):
+    return Vehicle.query.filter_by(user_id=user_id, archived=False)
+
+
 @vehicles_bp.route('/reorder', methods=['POST'])
 @token_required
 def reorder_vehicles(current_user):
@@ -472,25 +477,24 @@ def reorder_vehicles(current_user):
     if not isinstance(order, list):
         return jsonify({'error': 'Order must be an array of vehicle IDs'}), 400
     
-    # Validate all IDs belong to current user
-    user_vehicle_ids = set(
-        v.id for v in Vehicle.query.filter_by(user_id=current_user.id).all()
-    )
-    
-    for vehicle_id in order:
-        if not isinstance(vehicle_id, int):
-            return jsonify({'error': 'All IDs must be integers'}), 400
-        if vehicle_id not in user_vehicle_ids:
-            return jsonify({'error': f'Vehicle {vehicle_id} not found or not owned by user'}), 404
-    
-    # Update display_order for each vehicle
-    for idx, vehicle_id in enumerate(order):
-        vehicle = db.session.get(Vehicle, vehicle_id)
-        if vehicle:
-            vehicle.display_order = idx
-    
+    if not all(type(vehicle_id) is int for vehicle_id in order):
+        return jsonify({'error': 'All IDs must be integers'}), 400
+
+    # Lock the active cars in one fixed order, so overlapping saves wait for each other instead of
+    # deadlocking, and accept only an arrangement of exactly those cars: a tab that missed an added,
+    # archived or removed car gets the current order back to start from (FIX-164).
+    active = _active_vehicles(current_user.id).order_by(Vehicle.id).with_for_update().all()
+    if sorted(order) != [vehicle.id for vehicle in active]:
+        current = [vehicle.id for vehicle in _active_vehicles(current_user.id).order_by(*_GARAGE_ORDER)]
+        db.session.rollback()
+        return jsonify({'error': 'Your vehicles changed since this order was made', 'code': ORDER_CHANGED_CODE,
+                        'order': current}), 409
+
+    positions = {vehicle_id: position for position, vehicle_id in enumerate(order)}
+    for vehicle in active:
+        vehicle.display_order = positions[vehicle.id]
     db.session.commit()
-    
+
     return jsonify({
         'message': 'Vehicles reordered successfully',
         'order': order
@@ -817,7 +821,9 @@ def get_cost_analytics(current_user, vehicle_id):
                 nm += 1
                 if nm == 13:
                     nm, ny = 1, ny + 1
-                val = intercept + slope * (n - 1 + k)
+                # The fitted months are 0 to n-1, the current month is n, and the k-th month after it
+                # is n + k. Evaluating n - 1 + k put each month's estimate on the month after (FIX-061).
+                val = intercept + slope * (n + k)
                 val = max(0.0, round(val, 2))
                 running_total += val
                 projected.append({'month': month_key(ny, nm), 'projected_cost': val})
@@ -977,7 +983,7 @@ def _build_forecast(user, vehicles, months=12, today=None):
             InsurancePolicy.vehicle_id.in_(vids),
             InsurancePolicy.status == 'active',
         ).all():
-            monthly = p.annualized_premium / 12.0
+            monthly = p.monthly_premium
             if not monthly or not p.start_date:
                 continue
             for (yy, mm) in keys:
@@ -1306,8 +1312,31 @@ def resolve_currency_review(current_user):
     if resolve is None or currency not in open_currencies:
         return jsonify({'error': 'There are no records to review in that currency.',
                         'message_key': 'currencyReview.nothingToReview'}), 400
-    relabelled = resolve(current_user, currency) or 0
+    try:
+        relabelled = resolve(current_user, currency, data.get('review_token')) or 0
+    except currency_review.ReviewChanged:
+        return jsonify({**_currency_review_payload(current_user),
+                        'error': 'These records changed since you looked. Nothing was relabelled. Check the group again.',
+                        'message_key': 'currencyReview.changed'}), 409
     return jsonify({**_currency_review_payload(current_user), 'relabelled': relabelled})
+
+
+LIMITED_HISTORY_KM = 10000
+
+
+def _past_limited_history_distance(vehicle):
+    """Whether the car has gone far enough to expect a service history: 10,000 km, or the same distance in
+    miles. The raw reading was compared with 10,000 whatever its unit (FIX-183). An unknown unit is not
+    measured, so it never counts as past the threshold."""
+    from app.utils.units import distance_to_km
+    driven_km = distance_to_km(vehicle.current_mileage, vehicle.distance_unit)
+    return driven_km is not None and driven_km > LIMITED_HISTORY_KM
+
+
+def _feed_order(day, created_at, kind, record_id):
+    """Newest first by day, then by when it was recorded (instants compared as values, missing last),
+    then by kind and number: the same order the queries limit by (FIX-181)."""
+    return (day, created_at or datetime.min, kind, record_id)
 
 
 @vehicles_bp.route('/recent-transactions', methods=['GET'])
@@ -1356,11 +1385,12 @@ def get_recent_transactions(current_user):
                   Entry.currency, Entry.date, Entry.created_at, Entry.vehicle_id)
         .where(Entry.user_id == current_user.id, Entry.vehicle_id.in_(vehicle_ids),
                Entry.type.in_(_TX_TYPES), Entry.date <= today)
-        .order_by(Entry.date.desc(), Entry.id.desc())
+        .order_by(Entry.date.desc(), Entry.created_at.desc().nullslast(), Entry.type.desc(), Entry.id.desc())
         .limit(limit)
     )
     for row in db.session.execute(entries):
         items.append({
+            '_order': _feed_order(row.date, row.created_at, row.type, row.id),
             'id': row.id,
             'type': row.type,
             'title': row.title,
@@ -1374,42 +1404,41 @@ def get_recent_transactions(current_user):
         })
 
     # --- Insurance (separate model) merged into the same feed ---
-    try:
-        from app.models.insurance import InsurancePolicy
-        policies = (
-            InsurancePolicy.query
-            .filter(InsurancePolicy.user_id == current_user.id,
-                    InsurancePolicy.vehicle_id.in_(vehicle_ids),
-                    InsurancePolicy.start_date <= today)
-            .order_by(InsurancePolicy.start_date.desc(), InsurancePolicy.id.desc())
-            .limit(limit)
-            .all()
-        )
-        for p in policies:
-            items.append({
-                'id':           p.id,
-                'type':         'insurance',
-                'title':        p.provider,
-                'description':  f"{p.provider} - {p.policy_number}" if p.policy_number else p.provider,
-                # F12: recent-transactions still shows the per-payment premium as
-                # booked; payment_frequency + annual_cost let the UI label it.
-                'cost':         float(p.premium) if p.premium is not None else None,
-                'payment_frequency': p.payment_frequency,
-                'annual_cost':  p.annualized_premium,
-                'currency':     p.currency,
-                'date':         _iso(p.start_date),
-                'created_at':   _iso(p.created_at),
-                'vehicle_id':   p.vehicle_id,
-                'vehicle_name': vehicle_names.get(p.vehicle_id, 'Vehicle'),
-            })
-    except Exception:
-        current_app.logger.exception('recent-transactions: insurance merge failed')
-
-    # Newest-first across both sources; break date ties with created_at then id.
-    items.sort(
-        key=lambda x: (x.get('date') or '', x.get('created_at') or '', x.get('id') or 0),
-        reverse=True,
+    # A failed policy read fails the request: answering without the policies looked like an empty
+    # or shorter history (FIX-174).
+    from app.models.insurance import InsurancePolicy
+    policies = (
+        InsurancePolicy.query
+        .filter(InsurancePolicy.user_id == current_user.id,
+                InsurancePolicy.vehicle_id.in_(vehicle_ids),
+                InsurancePolicy.start_date <= today)
+        .order_by(InsurancePolicy.start_date.desc(), InsurancePolicy.created_at.desc().nullslast(),
+                  InsurancePolicy.id.desc())
+        .limit(limit)
+        .all()
     )
+    for p in policies:
+        items.append({
+            '_order': _feed_order(p.start_date, p.created_at, 'insurance', p.id),
+            'id':           p.id,
+            'type':         'insurance',
+            'title':        p.provider,
+            'description':  f"{p.provider} - {p.policy_number}" if p.policy_number else p.provider,
+            # F12: recent-transactions still shows the per-payment premium as
+            # booked; payment_frequency + annual_cost let the UI label it.
+            'cost':         float(p.premium) if p.premium is not None else None,
+            'payment_frequency': p.payment_frequency,
+            'annual_cost':  p.annualized_premium,
+            'currency':     p.currency,
+            'date':         _iso(p.start_date),
+            'created_at':   isoformat_utc(p.created_at),
+            'vehicle_id':   p.vehicle_id,
+            'vehicle_name': vehicle_names.get(p.vehicle_id, 'Vehicle'),
+        })
+
+    # Newest first across both sources, in the order each source was limited by, so a smaller limit
+    # always gives the start of a larger one (FIX-181).
+    items.sort(key=lambda item: item.pop('_order'), reverse=True)
 
     transactions = items[:limit]
     return _history_response({'transactions': transactions},
@@ -1560,6 +1589,12 @@ def delete_vehicle_photo(current_user, vehicle_id):
 
 
 # CO2 emission factors (kg CO2 per liter of fuel)
+GRAMS_PER_KILOGRAM = 1000
+COMPONENT_DISTANCE_UNKNOWN = 'unknown'
+# Rows read at a time when a whole history is streamed.
+HISTORY_BATCH_ROWS = 500
+# Consumption is kept as litres per this many kilometres.
+EFFICIENCY_DISTANCE_KM = 100
 CO2_EMISSION_FACTORS = {
     'petrol': 2.31,      # kg CO2/liter
     'gasoline': 2.31,
@@ -1609,7 +1644,10 @@ def get_vehicle_health(current_user, vehicle_id):
     # ------------------------------------------------------------------
     # All-time scalar aggregates — zero rows fetched into Python memory
     # ------------------------------------------------------------------
-    fuel_scope = (FuelEntry.vehicle_id == vehicle_id, FuelEntry.user_id == current_user.id)
+    # Health describes what has happened up to today (FIX-165). A service booked for next week is
+    # not work done, and fuel entered for a date still to come has not been burned: counted in,
+    # they cleared an overdue oil change and doubled the year's emissions.
+    fuel_scope = (FuelEntry.vehicle_id == vehicle_id, FuelEntry.user_id == current_user.id, FuelEntry.date <= today)
     liquid_scope = (*fuel_scope, ~FuelEntry.pending_electric)
     total_liters_all_time = float(
         db.session.query(func.coalesce(func.sum(FuelEntry.liters), 0))
@@ -1636,16 +1674,6 @@ def get_vehicle_health(current_user, vehicle_id):
     from app.utils.units import distance_to_km
     avg_efficiency = weighted_efficiency_query(*fuel_scope)
 
-    total_distance = float(
-        db.session.query(func.coalesce(func.sum(FuelEntry.trip_distance), 0))
-        .filter(
-            *liquid_scope,
-            FuelEntry.trip_distance.isnot(None),
-        )
-        .scalar()
-    )
-    total_distance = float(distance_to_km(total_distance, vehicle.distance_unit) or 0)
-
     # ------------------------------------------------------------------
     # Per-entry data — bounded to relevant time windows or capped
     # ------------------------------------------------------------------
@@ -1667,10 +1695,21 @@ def get_vehicle_health(current_user, vehicle_id):
     # Service entries: most-recent 500 (years of annual services), ordered desc
     service_entries = (
         ServiceEntry.query
-        .filter_by(vehicle_id=vehicle_id)
+        .filter(ServiceEntry.vehicle_id == vehicle_id, ServiceEntry.date <= today)
         .order_by(ServiceEntry.date.desc())
         .limit(500)
         .all()
+    )
+    # Counts come from the database, not from the length of a capped list.
+    def completed_count(Model):
+        return Model.query.filter(Model.vehicle_id == vehicle_id, Model.date <= today).count()
+
+    # Work with a date still to come is reported on its own, never as done.
+    next_scheduled_service = (
+        ServiceEntry.query
+        .filter(ServiceEntry.vehicle_id == vehicle_id, ServiceEntry.date > today)
+        .order_by(ServiceEntry.date.asc())
+        .first()
     )
     # Recent repairs (last 6 months) for frequency check
     recent_repairs = (
@@ -1678,16 +1717,9 @@ def get_vehicle_health(current_user, vehicle_id):
         .filter(
             RepairEntry.vehicle_id == vehicle_id,
             RepairEntry.date >= six_months_ago.date(),
+            RepairEntry.date <= today,
         )
         .order_by(RepairEntry.date.desc())
-        .all()
-    )
-    # All repairs capped at 500 for component-wear keyword matching
-    repair_entries = (
-        RepairEntry.query
-        .filter_by(vehicle_id=vehicle_id)
-        .order_by(RepairEntry.date.desc())
-        .limit(500)
         .all()
     )
     
@@ -1723,8 +1755,12 @@ def get_vehicle_health(current_user, vehicle_id):
         ratio = benchmark / avg_efficiency  # Higher is better
         eco_score = min(100, max(0, int(ratio * 60 + 20)))
     
-    # CO2 per km  (total_distance is already a DB aggregate scalar)
-    co2_per_km = (total_co2_all_time / total_distance * 1000) if total_distance > 0 else None  # grams/km
+    # Grams per kilometre from the measured consumption: the fuel and the distance of the same
+    # completed fill-to-fill windows (FIX-191). Every litre ever bought over the measured distance
+    # alone counted the opening fill and unfinished trips, five times too much in the audit's case.
+    co2_per_km = None
+    if avg_efficiency is not None:
+        co2_per_km = float(avg_efficiency) * emission_factor * GRAMS_PER_KILOGRAM / EFFICIENCY_DISTANCE_KM
     
     # Carbon offset recommendations
     trees_needed_yearly = yearly_co2 / 21  # Average tree absorbs ~21kg CO2/year
@@ -1733,7 +1769,7 @@ def get_vehicle_health(current_user, vehicle_id):
         'total_co2_kg': round(total_co2_all_time, 1),
         'ytd_co2_kg': round(ytd_co2, 1),
         'yearly_co2_kg': round(yearly_co2, 1),
-        'co2_per_km_grams': round(co2_per_km, 1) if co2_per_km else None,
+        'co2_per_km_grams': round(co2_per_km, 1) if co2_per_km is not None else None,
         'emission_factor': emission_factor,
         'fuel_type': fuel_type,
         'monthly_emissions': monthly_emissions,
@@ -1804,7 +1840,7 @@ def get_vehicle_health(current_user, vehicle_id):
     maintenance_issues = []
     
     # Check service frequency
-    past_services = [s for s in service_entries if s.date and s.date <= today]
+    past_services = service_entries
     if len(past_services) >= 2:
         # Average days between services
         dates = sorted([s.date for s in past_services], reverse=True)
@@ -1819,7 +1855,7 @@ def get_vehicle_health(current_user, vehicle_id):
                 'title': 'Infrequent servicing',
                 'description': f'Average {int(avg_interval)} days between services. Recommended: at least yearly.',
             })
-    elif len(past_services) < 2 and vehicle.current_mileage and vehicle.current_mileage > 10000:
+    elif len(past_services) < 2 and _past_limited_history_distance(vehicle):
         maintenance_score -= 15
         maintenance_issues.append({
             'id': 'few_services',
@@ -1869,21 +1905,6 @@ def get_vehicle_health(current_user, vehicle_id):
     effective_intervals = _effective_intervals(vehicle)
     vehicle_unit = distance_unit(vehicle.distance_unit)
 
-    # Service keywords to detect
-    SERVICE_KEYWORDS = {
-        'oil_change': ['oil change', 'oil filter', 'motor oil', 'schimb ulei', 'cambio aceite'],
-        'air_filter': ['air filter', 'filtru aer', 'filtro aire'],
-        'cabin_filter': ['cabin filter', 'ac filter', 'hvac', 'filtru habitaclu', 'filtro habitáculo'],
-        'brake_pads': ['brake pad', 'disc brake', 'frana', 'pastillas de freno'],
-        'brake_fluid': ['brake fluid', 'lichid frana', 'líquido de frenos'],
-        'transmission_fluid': ['transmission', 'gearbox', 'cutie viteze', 'transmisión'],
-        'coolant': ['coolant', 'antifreeze', 'antigel', 'anticongelante'],
-        'spark_plugs': ['spark plug', 'ignition', 'bujie', 'bujía'],
-        'timing_belt': ['timing belt', 'timing chain', 'curea distributie', 'correa de distribución'],
-        'tires': ['tire', 'tyre', 'wheel', 'anvelope', 'cauciuc', 'neumático'],
-        'battery': ['battery', 'acumulator', 'baterie', 'batería'],
-    }
-    
     component_status = {}
     
     # Map repair types to component health keys
@@ -1914,57 +1935,45 @@ def get_vehicle_health(current_user, vehicle_id):
         'other': [],
     }
     
+    # The last work on a part can be older than the 500 rows kept for display (FIX-167): one more
+    # unrelated service used to push a valid oil change out of sight and mark the oil overdue.
+    # The whole history is read here, as narrow rows streamed in batches.
+    from app.services.maintenance_preview import latest_component_work
+    completed_services = db.select(
+        ServiceEntry.id, ServiceEntry.date, ServiceEntry.odometer, ServiceEntry.title,
+        ServiceEntry.service_type, ServiceEntry.service_types,
+    ).where(ServiceEntry.vehicle_id == vehicle_id, ServiceEntry.date <= today)
+    completed_repairs = db.select(
+        RepairEntry.id, RepairEntry.date, RepairEntry.odometer, RepairEntry.title,
+        RepairEntry.repair_type, RepairEntry.repair_types,
+    ).where(RepairEntry.vehicle_id == vehicle_id, RepairEntry.date <= today)
+    streamed = dict(yield_per=HISTORY_BATCH_ROWS)
+    last_work = latest_component_work(
+        db.session.execute(completed_services.execution_options(**streamed)),
+        db.session.execute(completed_repairs.execution_options(**streamed)),
+        REPAIR_TYPE_TO_COMPONENTS)
+
     for component, interval in effective_intervals.items():
-        keywords = SERVICE_KEYWORDS.get(component, [])
-        
-        # Find last service for this component
-        last_service_date = None
-        last_service_mileage = None
-        for s in service_entries:
-            # Direct match via service_types / service_type field
-            s_types = s.service_types or ([s.service_type] if s.service_type else [])
-            matched = False
-            for stype in s_types:
-                if component in maintenance.SERVICE_TYPE_TO_COMPONENTS.get(stype, []):
-                    matched = True
-                    break
-            
-            # Keyword match on title/notes (fallback for legacy entries)
-            if not matched:
-                title_lower = (s.title or '').lower()
-                notes_lower = (s.notes or '').lower()
-                if any(kw in title_lower or kw in notes_lower for kw in keywords):
-                    matched = True
-            
-            if matched:
-                if last_service_date is None or (s.date and s.date > last_service_date):
-                    last_service_date = s.date
-                    last_service_mileage = s.odometer
-        
-        # Also check repair entries for matching repair types
-        for r in repair_entries:
-            r_types = r.repair_types or ([r.repair_type] if r.repair_type else [])
-            for rtype in r_types:
-                if component in REPAIR_TYPE_TO_COMPONENTS.get(rtype, []):
-                    # Use this repair as evidence the component was serviced
-                    if last_service_date is None or (r.date and r.date > last_service_date):
-                        last_service_date = r.date
-                        last_service_mileage = r.odometer
-                    break
-            # Also check repair description/notes for service keywords
-            r_title = (r.title or '').lower()
-            r_desc = (r.description or '').lower()
-            r_notes = (r.notes or '').lower()
-            combined = f'{r_title} {r_desc} {r_notes}'
-            if any(kw in combined for kw in keywords):
-                if last_service_date is None or (r.date and r.date > last_service_date):
-                    last_service_date = r.date
-                    last_service_mileage = r.odometer
-        
-        # Calculate wear percentage
+        work = last_work.get(component)
+        last_service_date = work.date if work else None
+        last_service_mileage = work.odometer if work else None
+
+        # FIX-168: work recorded without a reading says when the part was done, not how far ago.
+        # Counting from zero instead made an oil change marked done today overdue at once.
+        distance_is_unknown = work is not None and last_service_mileage is None
+        if distance_is_unknown:
+            component_status[component] = {
+                'wear_percentage': None, 'status': COMPONENT_DISTANCE_UNKNOWN, 'interval': interval,
+                'interval_km': interval, 'distance_unit': vehicle_unit, 'km_since_last': None,
+                'last_service_date': last_service_date.isoformat() if last_service_date else None,
+                'last_service_mileage': None,
+            }
+            continue
+
+        # Calculate wear percentage. A part with no recorded work is counted from zero, as before.
         wear_pct = 0
-        km_since_service = current_mileage - (last_service_mileage or 0) if last_service_mileage else current_mileage
-        
+        km_since_service = current_mileage - (last_service_mileage or 0)
+
         if km_since_service > 0:
             wear_pct = min(100, int((km_since_service / interval) * 100))
         
@@ -2013,7 +2022,12 @@ def get_vehicle_health(current_user, vehicle_id):
         elif monthly_costs.get(key, 0) is not None:
             monthly_costs[key] = monthly_costs.get(key, 0) + value
 
-    for entries in (fuel_year_entries, service_entries, repair_entries):
+    # Every expense of the last twelve months, not only those among the 500 rows kept for display.
+    def within_the_year(Model):
+        return Model.query.filter(Model.vehicle_id == vehicle_id, Model.date >= one_year_ago.date(),
+                                  Model.date <= today).yield_per(HISTORY_BATCH_ROWS)
+
+    for entries in (fuel_year_entries, within_the_year(ServiceEntry), within_the_year(RepairEntry)):
         for e in entries:
             if not e.date or not one_year_ago.date() <= e.date <= today:
                 continue
@@ -2108,6 +2122,8 @@ def get_vehicle_health(current_user, vehicle_id):
             recommended_actions.append({
                 'priority': 'high',
                 'type': 'service',
+                # The client translates by this id; guessing it from the English title failed (FIX-182).
+                'issue_id': issue['id'],
                 'title': issue['title'],
                 'description': issue['description'],
             })
@@ -2115,6 +2131,8 @@ def get_vehicle_health(current_user, vehicle_id):
             recommended_actions.append({
                 'priority': 'medium',
                 'type': 'service',
+                # The client translates by this id; guessing it from the English title failed (FIX-182).
+                'issue_id': issue['id'],
                 'title': issue['title'],
                 'description': issue['description'],
             })
@@ -2175,8 +2193,9 @@ def get_vehicle_health(current_user, vehicle_id):
             'score': maintenance_score,
             'last_service_date': last_service.date.isoformat() if last_service and last_service.date else None,
             'days_since_service': days_since_service,
-            'total_services': len([s for s in service_entries if s.date and s.date <= today]),
-            'total_repairs': len(repair_entries),
+            'total_services': completed_count(ServiceEntry),
+            'next_scheduled_service_date': next_scheduled_service.date.isoformat() if next_scheduled_service else None,
+            'total_repairs': completed_count(RepairEntry),
             'issues': maintenance_issues,
         },
         'components': component_status,
@@ -2223,12 +2242,20 @@ def get_vehicle_warranties(current_user, vehicle_id):
         'items': items,
         'count': len(items),
         'nearest_days_left': min(days) if days else None,
+        # Coverage with a distance limit and no reading to measure it from: neither counted as active nor hidden.
+        'unconfirmed': build_vehicle_warranties(vehicle, status=STATUS_UNKNOWN),
         'distance_unit': vehicle.distance_unit or 'km',
     })
 
 
+COMPLETION_ODOMETER_LIMITS = (0, 9_999_999)
+
+
 @vehicles_bp.route('/<int:vehicle_id>/health/actions/complete', methods=['POST'])
 @token_required
+# FIX-169: with an operation key, a repeat of the same completion gets the first answer back
+# instead of a second service, as for a service saved through its own form.
+@mutation_endpoint(ServiceEntry)
 def complete_health_action(current_user, vehicle_id):
     """Log a recommended maintenance action as a service entry (Mark Done).
 
@@ -2280,17 +2307,14 @@ def complete_health_action(current_user, vehicle_id):
     service_type, title = _COMPONENT_MAP[component]
 
     # --- optional mileage -----------------------------------------------
-    # Cap at 9_999_999 to stay safely within DB INTEGER range (prevents overflow)
-    _MILEAGE_MAX = 9_999_999
-    odometer = None
-    mileage_raw = data.get('mileage')
-    if mileage_raw is not None:
-        try:
-            odometer = int(mileage_raw)
-            if odometer < 0 or odometer > _MILEAGE_MAX:
-                odometer = None
-        except (ValueError, TypeError):
-            odometer = None
+    # Zero is a reading; a fraction, a value out of range or true is refused, not truncated or
+    # dropped (FIX-085).
+    try:
+        odometer = parse_optional_int(data.get('mileage'), 'Mileage must be a whole number in range',
+                                      limits=COMPLETION_ODOMETER_LIMITS)
+    except InvalidFieldError as exc:
+        exc.field = 'mileage'
+        return invalid_field_response(exc)
 
     # --- optional notes (sanitised) -------------------------------------
     notes_raw = data.get('notes', '')
@@ -2319,7 +2343,7 @@ def complete_health_action(current_user, vehicle_id):
     try:
         db.session.flush()
         reconcile_vehicle(vehicle, today)
-        db.session.commit()
+        commit_mutation()
     except Exception:
         db.session.rollback()
         current_app.logger.error(

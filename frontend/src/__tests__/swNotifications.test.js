@@ -7,7 +7,7 @@
  */
 import { describe, it, expect, vi } from 'vitest'
 
-import { findClientToFocus, parsePushData, notificationTarget } from '../swNotifications'
+import { findClientToFocus, parsePushData, notificationTarget, showTarget } from '../swNotifications'
 
 it.each(['reminder', 'reminder_mileage'])('keeps the backend %s payload target', type => {
   const payload = { title: 'Oil', data: { type, reminder_id: 42, vehicle_id: 7, url: '/reminders/42' } }
@@ -103,5 +103,31 @@ describe('findClientToFocus', () => {
     const usable = focusable('https://gearcargo.example.com/reminders')
 
     expect(findClientToFocus([broken, usable], '/reminders')).toBe(usable)
+  })
+})
+
+
+// FIX-066: an open window on the vehicle's documents is moved to the document the notification names.
+describe('showTarget', () => {
+  const windowAt = url => {
+    const client = { url, focus: vi.fn(async () => client), navigate: vi.fn(async target => ({ ...client, url: target })) }
+    return client
+  }
+
+  it('moves an open window on the same page to the named document', async () => {
+    const client = windowAt('https://gearcargo.example/vehicles/1/search')
+
+    await showTarget(client, '/vehicles/1/search?open=5')
+
+    expect(client.focus).toHaveBeenCalledOnce()
+    expect(client.navigate).toHaveBeenCalledWith('/vehicles/1/search?open=5')
+  })
+
+  it('only focuses a window already at the address', async () => {
+    const client = windowAt('https://gearcargo.example/vehicles/1/search?open=5')
+
+    await showTarget(client, '/vehicles/1/search?open=5')
+
+    expect(client.navigate).not.toHaveBeenCalled()
   })
 })

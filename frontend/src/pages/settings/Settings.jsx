@@ -1,9 +1,11 @@
+import { CONSENT_ACTIONS } from '../../config/consent'
 import { incompleteCostLabel } from '../../utils/currencyFormat'
 import FinancialTotalsStatus from '../../components/ui/FinancialTotalsStatus'
 import { mutationOptions } from '../../utils/mutationProtocol'
 import { notifyPendingCleanup } from '../../utils/deletionFeedback'
 import { useState, useEffect, useRef } from 'react'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
+import { documentPath } from '../../utils/recordLinks'
 import { DISPLAY_VERSION } from '../../config/build'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAuth } from '../../contexts/AuthContext'
@@ -185,6 +187,75 @@ const SettingsIcons = {
   ),
 }
 
+// Reports cannot cover a month still to come (FIX-273). Until the server's date is known nothing is hidden.
+// Only the date fields the chosen period uses: a hidden month from an earlier choice named the file of
+// a report that covered another month (FIX-281).
+const PERIODS_WITH_YEAR = ['year', 'custom']
+const PERIODS_WITH_MONTH = ['custom']
+function reportPeriodFields({ period, year, month }) {
+  return {
+    ...(PERIODS_WITH_YEAR.includes(period) ? { year } : {}),
+    ...(PERIODS_WITH_MONTH.includes(period) ? { month } : {}),
+  }
+}
+
+function monthHasStarted(year, month, today) {
+  if (!today) return true
+  return year < today.year || (year === today.year && month <= today.month)
+}
+
+// An expiring document opens in its vehicle's documents (FIX-066). One not attached to a vehicle has no
+// page to open and says so in place of a link that led home.
+function DocumentRow({ attachment, className, linkClassName, children }) {
+  const { t } = useTranslation()
+  const path = documentPath(attachment)
+  if (!path) {
+    return (
+      <div className={className}>
+        {children}
+        <span className="text-2xs text-(--color-text-muted) shrink-0">{t('settings.documentUnassigned')}</span>
+      </div>
+    )
+  }
+  return (
+    <Link to={path} className={`${className} ${linkClassName}`}>
+      {children}
+      <span className="text-(--color-text-muted)" aria-hidden="true">{SettingsIcons.chevronRight}</span>
+    </Link>
+  )
+}
+
+const SHARE_LIST = { LOADING: 'loading', FAILED: 'failed', READY: 'ready' }
+const EMAIL_SETTINGS_READ = { LOADING: 'loading', FAILED: 'failed', READY: 'ready' }
+
+function emailSettingsDescription(read, enabledOnServer, t) {
+  if (read === EMAIL_SETTINGS_READ.LOADING) return t('settings.emailSettingsLoading')
+  if (read === EMAIL_SETTINGS_READ.FAILED) return t('settings.emailSettingsUnavailable')
+  return enabledOnServer ? t('settings.emailNotificationsDesc') : (t('settings.emailNotConfigured') || 'Email not configured on server')
+}
+
+// Stands where the email choices go until the server's values are known.
+function EmailSettingsUnconfirmed({ read, onRetry, t }) {
+  if (read === EMAIL_SETTINGS_READ.LOADING) {
+    return <p role="status" className="py-2 text-2xs text-(--color-text-muted)">{t('settings.emailSettingsLoading')}</p>
+  }
+  return (
+    <div role="alert" className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm text-red-500">
+      <span>{t('settings.emailSettingsUnavailable')}</span>
+      <button type="button" className="btn btn-secondary min-h-11" onClick={onRetry}>{t('common.retry')}</button>
+    </div>
+  )
+}
+
+const ALERT_DAY_PRESETS = [7, 14, 30]
+
+// A saved interval outside the presets (the server accepts 1-365 days) is offered as itself, so the selector
+// shows the interval in use instead of the first preset (FIX-140).
+function alertDayChoices(saved) {
+  const custom = Number.isInteger(saved) && !ALERT_DAY_PRESETS.includes(saved)
+  return custom ? [...ALERT_DAY_PRESETS, saved].sort((first, second) => first - second) : ALERT_DAY_PRESETS
+}
+
 export default function Settings() {
   const { formatDate, formatDateTime } = useDateFormat()
   const navigate = useNavigate()
@@ -213,6 +284,9 @@ export default function Settings() {
     isGranted: pushGranted,
     isDefault: pushDefault,
     sendTestNotification,
+    needsRegistration: pushNeedsRegistration,
+    registrationUnknown: pushRegistrationUnknown,
+    recheckRegistration: recheckPushRegistration,
   } = usePushNotifications()
 
   // Permission-priming modal — shown before the browser prompt the first time.
@@ -224,6 +298,12 @@ export default function Settings() {
   const [showEmailSettings, setShowEmailSettings] = useState(false)
   const [showCalendarSettings, setShowCalendarSettings] = useState(false)
   
+  // Whether the email settings shown are the server's. Until they are, the defaults below are only
+  // placeholders: a failed read used to show them as the account's choices (FIX-144).
+  const [emailSettingsRead, setEmailSettingsRead] = useState(EMAIL_SETTINGS_READ.LOADING)
+  // The last values the server confirmed, and the newest edit of each field (FIX-139).
+  const confirmedEmailSettings = useRef({})
+  const latestEmailEdit = useRef({})
   // Email notification settings
   const [emailSettings, setEmailSettings] = useState({
     notifications_enabled: true,
@@ -249,6 +329,7 @@ export default function Settings() {
   const [notifEmailResending, setNotifEmailResending] = useState(false)
   const [consentHistory, setConsentHistory] = useState([])
   const [showConsentHistory, setShowConsentHistory] = useState(false)
+  const [consentHistoryFailed, setConsentHistoryFailed] = useState(false)
   
   const [showAdminSection, setShowAdminSection] = useState(false)
   const [adminTab, setAdminTab] = useState('users')  // 'users', 'security', 'logs' or 'maintenance'
@@ -292,6 +373,7 @@ export default function Settings() {
   const [reportPeriods, setReportPeriods] = useState([])
   const [reportYears, setReportYears] = useState([])
   const [reportMonths, setReportMonths] = useState([])
+  const [reportToday, setReportToday] = useState(null)
   const [reportSettings, setReportSettings] = useState({
     vehicleId: 'all',
     period: 'current_month',
@@ -308,6 +390,7 @@ export default function Settings() {
   const [shareCreating, setShareCreating] = useState(false)
   const [shareExpiryDays, setShareExpiryDays] = useState(7)
   const [createdShare, setCreatedShare] = useState(null)
+  const [shareListState, setShareListState] = useState(SHARE_LIST.LOADING)
 
   // Expiring attachments state
   const [expiringAttachments, setExpiringAttachments] = useState({
@@ -318,6 +401,8 @@ export default function Settings() {
     total_count: 0,
   })
   const [expiringLoading, setExpiringLoading] = useState(true)
+  // A failed read is not an all-clear: it was shown as "No expiring documents" (FIX-279).
+  const [expiringFailed, setExpiringFailed] = useState(false)
   const [showExpiringSection, setShowExpiringSection] = useState(false)
   // F58 — notification-delivery history (lazy-loaded on first expand)
   const [showHistory, setShowHistory] = useState(false)
@@ -346,25 +431,25 @@ export default function Settings() {
   // Clean up sync poll on unmount
   useEffect(() => () => stopSyncPoll(), [])
 
-  // Load expiring attachments
-  useEffect(() => {
-    const fetchExpiringAttachments = async () => {
-      try {
-        setExpiringLoading(true)
-        const response = await attachmentApi.getExpiring(30, true)
-        setExpiringAttachments(response.data)
-        // Auto-expand if there are expiring/expired documents
-        if (response.data.total_count > 0) {
-          setShowExpiringSection(true)
-        }
-      } catch (error) {
-        console.error('Failed to fetch expiring attachments:', error)
-      } finally {
-        setExpiringLoading(false)
+  const loadExpiringAttachments = async () => {
+    setExpiringLoading(true)
+    setExpiringFailed(false)
+    try {
+      const response = await attachmentApi.getExpiring(30, true)
+      setExpiringAttachments(response.data)
+      // Auto-expand if there are expiring/expired documents
+      if (response.data.total_count > 0) {
+        setShowExpiringSection(true)
       }
+    } catch {
+      setExpiringFailed(true)
+    } finally {
+      setExpiringLoading(false)
     }
-    fetchExpiringAttachments()
-  }, [])
+  }
+
+  // Load expiring attachments
+  useEffect(() => { loadExpiringAttachments() }, [])
   
   // Load storage stats (admin only)
   useEffect(() => {
@@ -383,22 +468,30 @@ export default function Settings() {
     fetchStorageStats()
   }, [isAdmin])
   
+  const loadEmailSettings = async () => {
+    setEmailSettingsRead(EMAIL_SETTINGS_READ.LOADING)
+    try {
+      const response = await authApi.getEmailSettings()
+      confirmedEmailSettings.current = { ...response.data }
+      latestEmailEdit.current = {}
+      setEmailSettings(response.data)
+      // GDPR notification email fields
+      if (response.data.notification_email) {
+        setNotifEmail(response.data.notification_email)
+      }
+      setNotifEmailVerified(!!response.data.notification_email_verified)
+      setHasNotifEmail(!!response.data.has_notification_email)
+      setEmailSettingsRead(EMAIL_SETTINGS_READ.READY)
+    } catch {
+      setEmailSettingsRead(EMAIL_SETTINGS_READ.FAILED)
+    }
+  }
+
   // Load email settings
   useEffect(() => {
     const fetchEmailSettings = async () => {
-      try {
-        const response = await authApi.getEmailSettings()
-        setEmailSettings(response.data)
-        // GDPR notification email fields
-        if (response.data.notification_email) {
-          setNotifEmail(response.data.notification_email)
-        }
-        setNotifEmailVerified(!!response.data.notification_email_verified)
-        setHasNotifEmail(!!response.data.has_notification_email)
-      } catch (error) {
-        console.error('Failed to fetch email settings:', error)
-      }
-      
+      await loadEmailSettings()
+
       // Auto-verify from URL param AFTER settings loaded (double opt-in step 2)
       const params = new URLSearchParams(window.location.search)
       const verifyToken = params.get('verify_notification')
@@ -470,6 +563,7 @@ export default function Settings() {
           setReportPeriods(periodsRes.data.periods || [])
           setReportYears(periodsRes.data.years || [])
           setReportMonths(periodsRes.data.months || [])
+          setReportToday({ year: periodsRes.data.current_year, month: periodsRes.data.current_month })
           setReportSettings(prev => ({
             ...prev,
             year: periodsRes.data.current_year,
@@ -632,11 +726,17 @@ export default function Settings() {
   
   // Email notification handlers
   const handleEmailSettingChange = async (field, value) => {
-    const newSettings = { ...emailSettings, [field]: value }
-    setEmailSettings(newSettings)
-    
+    // Each field is settled on its own. Restoring a copy of every field taken before the edit put back
+    // a different field that another request had just saved (FIX-139).
+    const edit = {}
+    latestEmailEdit.current[field] = edit
+    const isLatestEdit = () => latestEmailEdit.current[field] === edit
+    setEmailSettings(previous => ({ ...previous, [field]: value }))
+
     try {
       await authApi.updateProfile({ [field]: value })
+      confirmedEmailSettings.current[field] = value
+      if (!isLatestEdit()) return
       // Don't show toast for every toggle, only for main switches
       if (field === 'notifications_enabled') {
         toast.success(value 
@@ -646,9 +746,14 @@ export default function Settings() {
       }
       if (field === 'alerts_paused') toast.success(t(value ? 'settings.alertsPaused' : 'settings.alertsResumed'))
     } catch (error) {
-      console.error('Failed to update email settings:', error)
-      // Revert on error
-      setEmailSettings(emailSettings)
+      // A newer edit of this field decides what it shows.
+      if (!isLatestEdit()) return
+      // With no answer at all the change may or may not have been saved: read what the server has.
+      if (!error.response) {
+        loadEmailSettings()
+      } else {
+        setEmailSettings(previous => ({ ...previous, [field]: confirmedEmailSettings.current[field] }))
+      }
       // Prefer the server's message_key so a rejected value (e.g. a non-numeric
       // alert window) says why, in the user's own language.
       const data = error.response?.data
@@ -680,14 +785,16 @@ export default function Settings() {
     if (!notifEmail || !notifEmailConsent) return
     setNotifEmailSaving(true)
     try {
-      await authApi.setNotificationEmail({
+      const { data } = await authApi.setNotificationEmail({
         email: notifEmail,
         consent: true,
         consent_text: 'I consent to receiving email notifications at this address. My email will be encrypted and I can withdraw consent at any time.',
       })
-      toast.success(t('settings.notifEmailSet') || 'Verification email sent! Check your inbox.')
       setHasNotifEmail(true)
       setNotifEmailVerified(false)
+      // The address is saved; the verification email may not have been sent. Resend is the retry.
+      if (data?.verification_sent === false) toast.error(t('settings.notifEmailNotSent'))
+      else toast.success(t('settings.notifEmailSet') || 'Verification email sent! Check your inbox.')
     } catch (error) {
       toast.error(error.response?.data?.error || t('settings.notifEmailSetFailed') || 'Failed to set notification email')
     } finally {
@@ -714,21 +821,27 @@ export default function Settings() {
       await authApi.resendNotificationVerification()
       toast.success(t('settings.notifEmailResent') || 'Verification email resent!')
     } catch (error) {
-      toast.error(error.response?.data?.error || t('settings.notifEmailResendFailed') || 'Failed to resend verification')
+      const data = error.response?.data
+      toast.error((data?.message_key && t(data.message_key)) || data?.error || t('settings.notifEmailResendFailed') || 'Failed to resend verification')
     } finally {
       setNotifEmailResending(false)
     }
   }
   
-  const handleLoadConsentHistory = async () => {
-    if (!showConsentHistory) {
-      try {
-        const res = await authApi.getConsentHistory()
-        setConsentHistory(res.data.history || [])
-      } catch (error) {
-        console.error('Failed to load consent history:', error)
-      }
+  // The server answers with `consent_history`; reading `history` showed every account an empty list (FIX-138).
+  const loadConsentHistory = async () => {
+    setConsentHistoryFailed(false)
+    try {
+      const res = await authApi.getConsentHistory()
+      setConsentHistory(res.data.consent_history || [])
+    } catch {
+      setConsentHistory([])
+      setConsentHistoryFailed(true)
     }
+  }
+
+  const handleLoadConsentHistory = async () => {
+    if (!showConsentHistory) await loadConsentHistory()
     setShowConsentHistory(!showConsentHistory)
   }
   
@@ -953,9 +1066,12 @@ export default function Settings() {
   // Report handlers
   const handleReportSettingChange = (field, value) => {
     reportPreviewRequest.current += 1
-    setReportSettings(prev => ({ ...prev, [field]: value }))
+    // A month that has not started cannot be reported on; moving to this year brings it back to this month.
+    setReportSettings(prev => {
+      const next = { ...prev, [field]: value }
+      return monthHasStarted(next.year, next.month, reportToday) ? next : { ...next, month: reportToday.month }
+    })
     setReportPreview(null) // Clear preview when settings change
-    setCreatedShare(null)
     setReportLoading(false)
   }
   
@@ -967,8 +1083,7 @@ export default function Settings() {
       const data = {
         vehicle_ids: reportSettings.vehicleId === 'all' ? 'all' : [parseInt(reportSettings.vehicleId)],
         period: reportSettings.period,
-        year: reportSettings.year,
-        month: reportSettings.month,
+        ...reportPeriodFields(reportSettings),
       }
       const response = await reportsApi.preview(data)
       if (requestId === reportPreviewRequest.current) setReportPreview(response.data)
@@ -989,8 +1104,7 @@ export default function Settings() {
       const data = {
         vehicle_ids: reportSettings.vehicleId === 'all' ? 'all' : [parseInt(reportSettings.vehicleId)],
         period: reportSettings.period,
-        year: reportSettings.year,
-        month: reportSettings.month,
+        ...reportPeriodFields(reportSettings),
       }
       
       const response = await reportsApi.generate(data)
@@ -1026,11 +1140,13 @@ export default function Settings() {
   
   // F05 — shareable report link handlers
   const loadShares = async () => {
+    setShareListState(SHARE_LIST.LOADING)
     try {
       const r = await reportsApi.listShares()
       setShareLinks(r.data?.shares || [])
-    } catch (error) {
-      console.error('Failed to load share links:', error)
+      setShareListState(SHARE_LIST.READY)
+    } catch {
+      setShareListState(SHARE_LIST.FAILED)
     }
   }
 
@@ -1038,16 +1154,17 @@ export default function Settings() {
     if (shareCreating || reportLoading || !reportPreview) return
     setShareCreating(true)
     setCreatedShare(null)
-    const previewRequestId = reportPreviewRequest.current
+    const submittedPeriod = reportPreview.period_label
     try {
       const res = await reportsApi.createShare({
         vehicle_ids: reportSettings.vehicleId === 'all' ? 'all' : [parseInt(reportSettings.vehicleId)],
         period: reportSettings.period,
-        year: reportSettings.year,
-        month: reportSettings.month,
+        ...reportPeriodFields(reportSettings),
         expires_in_days: shareExpiryDays,
       })
-      if (previewRequestId === reportPreviewRequest.current) setCreatedShare(res.data)
+      // The link exists once the server answers, whatever the selection shows now: its address is given
+      // only here, so it stays until copied, dismissed or revoked (FIX-271).
+      setCreatedShare({ ...res.data, periodLabel: submittedPeriod })
       await loadShares()
       toast.success(t('reportShare.created') || 'Share link created')
     } catch (error) {
@@ -1125,10 +1242,7 @@ export default function Settings() {
       <h1 className="text-lg font-semibold mb-4">{t('nav.settings')}</h1>
       
       {/* User Card */}
-      <div 
-        className="card flex items-center gap-4 mb-4 cursor-pointer"
-        onClick={() => navigate('/settings/profile')}
-      >
+      <Link to="/settings/profile" className="card flex items-center gap-4 mb-4">
         <div className="w-14 h-14 rounded-full bg-(--color-accent) flex items-center justify-center shrink-0">
           <span className="text-xl font-bold text-white">
             {user?.name?.charAt(0).toUpperCase() || 'U'}
@@ -1141,10 +1255,16 @@ export default function Settings() {
         <span className="text-(--color-text-muted)">
           {SettingsIcons.chevronRight}
         </span>
-      </div>
+      </Link>
       
       {/* Expiring Attachments Section */}
-      {!expiringLoading && (
+      {!expiringLoading && expiringFailed && (
+        <div role="alert" className="card mb-4 flex flex-wrap items-center justify-between gap-2 text-sm text-red-500">
+          <span>{t('settings.expiringLoadFailed')}</span>
+          <button type="button" className="btn btn-secondary min-h-11" onClick={loadExpiringAttachments}>{t('common.retry')}</button>
+        </div>
+      )}
+      {!expiringLoading && !expiringFailed && (
         <div className={`card mb-4 ${expiringAttachments.total_count > 0 ? `border-2 ${expiringAttachments.expired_count > 0 ? 'border-red-500 bg-red-50 dark:bg-red-900/20' : 'border-yellow-500 bg-yellow-50 dark:bg-yellow-900/20'}` : ''}`}>
           <button
             onClick={() => setShowExpiringSection(!showExpiringSection)}
@@ -1197,10 +1317,11 @@ export default function Settings() {
                   </p>
                   <div className="space-y-2">
                     {expiringAttachments.expired.map(attachment => (
-                      <div 
+                      <DocumentRow
                         key={attachment.id}
-                        className="flex items-center gap-3 p-2 rounded-lg bg-red-100 dark:bg-red-900/30 cursor-pointer hover:bg-red-200 dark:hover:bg-red-900/50 transition-colors"
-                        onClick={() => navigate(`/vehicles/${attachment.vehicle_id}/documents`)}
+                        attachment={attachment}
+                        className="flex items-center gap-3 p-2 rounded-lg bg-red-100 dark:bg-red-900/30 transition-colors"
+                        linkClassName="cursor-pointer hover:bg-red-200 dark:hover:bg-red-900/50"
                       >
                         <span className="text-red-500">
                           {SettingsIcons.document}
@@ -1211,10 +1332,7 @@ export default function Settings() {
                             {t('settings.expiredOn') || 'Expired on'} {formatDate(attachment.expires_at)}
                           </p>
                         </div>
-                        <span className="text-(--color-text-muted)">
-                          {SettingsIcons.chevronRight}
-                        </span>
-                      </div>
+                      </DocumentRow>
                     ))}
                   </div>
                 </div>
@@ -1231,10 +1349,11 @@ export default function Settings() {
                     {expiringAttachments.expiring_soon.map(attachment => {
                       const daysLeft = Math.ceil((new Date(attachment.expires_at) - new Date()) / (1000 * 60 * 60 * 24))
                       return (
-                        <div 
+                        <DocumentRow
                           key={attachment.id}
-                          className="flex items-center gap-3 p-2 rounded-lg bg-yellow-100 dark:bg-yellow-900/30 cursor-pointer hover:bg-yellow-200 dark:hover:bg-yellow-900/50 transition-colors"
-                          onClick={() => navigate(`/vehicles/${attachment.vehicle_id}/documents`)}
+                          attachment={attachment}
+                          className="flex items-center gap-3 p-2 rounded-lg bg-yellow-100 dark:bg-yellow-900/30 transition-colors"
+                          linkClassName="cursor-pointer hover:bg-yellow-200 dark:hover:bg-yellow-900/50"
                         >
                           <span className="text-yellow-500">
                             {SettingsIcons.document}
@@ -1250,10 +1369,7 @@ export default function Settings() {
                               }
                             </p>
                           </div>
-                          <span className="text-(--color-text-muted)">
-                            {SettingsIcons.chevronRight}
-                          </span>
-                        </div>
+                        </DocumentRow>
                       )
                     })}
                   </div>
@@ -1320,7 +1436,7 @@ export default function Settings() {
           <div className="flex items-center justify-between py-2 border-t border-(--color-border) mt-2 pt-3">
             <div className="flex items-center gap-3">
               <span className="text-lg w-5 h-5 flex items-center justify-center text-(--color-text-muted)">
-                {currency.symbol === 'lei' ? '₽' : currency.symbol}
+                {currency.symbol}
               </span>
               <div>
                 <span className="text-sm">{t('settings.currency')}</span>
@@ -1424,8 +1540,28 @@ export default function Settings() {
               </label>
             </div>
           </div>
-          <AlertPauseSwitch paused={!!emailSettings.alerts_paused}
-            onChange={paused => handleEmailSettingChange('alerts_paused', paused)} />
+          {pushNeedsRegistration && !pushLoading && (
+            <div role="alert" className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm text-amber-600 dark:text-amber-400">
+              <span>{t('settings.pushNotRegistered')}</span>
+              <button type="button" className="btn btn-secondary min-h-11" onClick={handlePushPrimingConfirm}>
+                {t('settings.pushRegisterAgain')}
+              </button>
+            </div>
+          )}
+          {pushRegistrationUnknown && !pushLoading && (
+            <div role="alert" className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm text-amber-600 dark:text-amber-400">
+              <span>{t('settings.pushRegistrationUnknown')}</span>
+              <button type="button" className="btn btn-secondary min-h-11" onClick={recheckPushRegistration}>
+                {t('common.retry')}
+              </button>
+            </div>
+          )}
+          {emailSettingsRead === EMAIL_SETTINGS_READ.READY ? (
+            <AlertPauseSwitch paused={!!emailSettings.alerts_paused}
+              onChange={paused => handleEmailSettingChange('alerts_paused', paused)} />
+          ) : (
+            <EmailSettingsUnconfirmed read={emailSettingsRead} onRetry={loadEmailSettings} t={t} />
+          )}
         </div>
       </div>
 
@@ -1517,10 +1653,7 @@ export default function Settings() {
             <div className="text-left">
               <h3 className="text-sm font-medium">{t('settings.emailNotifications')}</h3>
               <p className="text-2xs text-(--color-text-muted)">
-                {emailSettings.email_enabled_on_server 
-                  ? t('settings.emailNotificationsDesc')
-                  : (t('settings.emailNotConfigured') || 'Email not configured on server')
-                }
+                {emailSettingsDescription(emailSettingsRead, emailSettings.email_enabled_on_server, t)}
               </p>
             </div>
           </div>
@@ -1529,7 +1662,10 @@ export default function Settings() {
           </span>
         </button>
         
-        {showEmailSettings && (
+        {showEmailSettings && emailSettingsRead === EMAIL_SETTINGS_READ.FAILED && (
+          <EmailSettingsUnconfirmed read={emailSettingsRead} onRetry={loadEmailSettings} t={t} />
+        )}
+        {showEmailSettings && emailSettingsRead === EMAIL_SETTINGS_READ.READY && (
           <div className="mt-4 pt-4 border-t border-(--color-border)">
             {/* Master Toggle */}
             <div className="flex items-center justify-between py-2">
@@ -1669,13 +1805,19 @@ export default function Settings() {
                     <div className="mt-2 space-y-1 max-h-32 overflow-y-auto">
                       {consentHistory.map((entry, i) => (
                         <div key={i} className="text-2xs text-(--color-text-muted) flex justify-between">
-                          <span className="capitalize">{entry.action}</span>
+                          <span>{CONSENT_ACTIONS.includes(entry.action) ? t(`settings.consentAction.${entry.action}`) : entry.action}</span>
                           <span>{formatDateTime(entry.created_at)}</span>
                         </div>
                       ))}
                     </div>
                   )}
-                  {showConsentHistory && consentHistory.length === 0 && (
+                  {showConsentHistory && consentHistoryFailed && (
+                    <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-2xs text-red-500">
+                      <span>{t('settings.consentHistoryFailed')}</span>
+                      <button type="button" onClick={loadConsentHistory} className="underline min-h-11">{t('common.retry')}</button>
+                    </div>
+                  )}
+                  {showConsentHistory && !consentHistoryFailed && consentHistory.length === 0 && (
                     <p className="mt-2 text-2xs text-(--color-text-muted)">
                       {t('settings.notifEmailNoHistory') || 'No consent history yet.'}
                     </p>
@@ -1799,9 +1941,9 @@ export default function Settings() {
                     onChange={(e) => handleEmailSettingChange('alert_days_before', parseInt(e.target.value))}
                     className="bg-(--color-bg-tertiary) border border-(--color-border) rounded-sm px-2 py-1 text-sm"
                   >
-                    <option value={7}>7 {t('common.days') || 'days'}</option>
-                    <option value={14}>14 {t('common.days') || 'days'}</option>
-                    <option value={30}>30 {t('common.days') || 'days'}</option>
+                    {alertDayChoices(emailSettings.alert_days_before).map(days => (
+                      <option key={days} value={days}>{days} {t('common.days') || 'days'}</option>
+                    ))}
                   </select>
                 </div>
               </div>
@@ -2283,7 +2425,7 @@ export default function Settings() {
                       onChange={(e) => handleReportSettingChange('month', parseInt(e.target.value))}
                       className="w-full bg-(--color-bg-tertiary) border border-(--color-border) rounded-lg px-3 py-2 text-sm"
                     >
-                      {reportMonths.map(month => (
+                      {reportMonths.filter(month => monthHasStarted(reportSettings.year, month.id, reportToday)).map(month => (
                         <option key={month.id} value={month.id}>
                           {t(`calendar.months.${month.name.toLowerCase()}`) || month.name}
                         </option>
@@ -2445,66 +2587,84 @@ export default function Settings() {
                       </button>
                     </div>
 
-                    {/* Freshly-created link — shown ONCE */}
-                    {createdShare?.url && (
-                      <div className="p-3 rounded-lg bg-(--color-accent)/10 border border-(--color-accent)/20 space-y-2">
-                        <p className="text-2xs text-(--color-text-secondary)">
-                          {t('reportShare.copyNow') || 'Copy this link now — it will not be shown again.'}
-                        </p>
-                        <div className="flex items-center gap-2">
-                          <input
-                            aria-label={t('reportShare.title')}
-                            readOnly
-                            value={createdShare.url}
-                            onFocus={(e) => e.target.select()}
-                            className="flex-1 min-w-0 px-2 py-1.5 rounded-sm bg-(--color-bg-secondary) border border-(--color-border) text-2xs"
-                          />
-                          <button
-                            onClick={() => copyShareLink(createdShare.url)}
-                            className="px-3 py-1.5 rounded-sm bg-(--color-accent) text-white text-xs font-medium whitespace-nowrap"
-                          >
-                            {t('reportShare.copy') || 'Copy'}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Existing links */}
-                    {shareLinks.length > 0 && (
-                      <ul className="space-y-2">
-                        {shareLinks.map((s) => (
-                          <li key={s.id} className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-(--color-bg-secondary)">
-                            <div className="min-w-0">
-                              <p className="text-xs font-medium truncate">
-                                {s.label || `${s.token_prefix}…`}
-                                <span className={`ml-2 text-2xs px-1.5 py-0.5 rounded-full ${
-                                  s.status === 'active' ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                                  : s.status === 'expired' ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
-                                  : 'bg-red-500/10 text-red-600 dark:text-red-400'
-                                }`}>
-                                  {t(`reportShare.status_${s.status}`) || s.status}
-                                </span>
-                              </p>
-                              <p className="text-2xs text-(--color-text-muted) truncate">
-                                {(t('reportShare.views') || '{n} views').replace('{n}', String(s.access_count || 0))}
-                              </p>
-                            </div>
-                            {s.status !== 'revoked' && (
-                              <button
-                                onClick={() => handleRevokeShare(s.id)}
-                                className="px-2.5 py-1 rounded-sm text-xs text-red-500 hover:bg-red-500/10 whitespace-nowrap shrink-0"
-                              >
-                                {t('reportShare.revoke') || 'Revoke'}
-                              </button>
-                            )}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
                   </div>
                 )}
               </div>
             )}
+            <div className="mt-4 space-y-3">
+            {/* Freshly-created link — shown ONCE, for the selection it was made from (FIX-271) */}
+            {createdShare?.url && (
+              <div className="p-3 rounded-lg bg-(--color-accent)/10 border border-(--color-accent)/20 space-y-2">
+                <p className="text-2xs text-(--color-text-secondary)">
+                  {t('reportShare.createdFor', { period: createdShare.periodLabel || '' })}{' '}
+                  {t('reportShare.copyNow') || 'Copy this link now — it will not be shown again.'}
+                </p>
+                <div className="flex items-center gap-2">
+                  <input
+                    aria-label={t('reportShare.title')}
+                    readOnly
+                    value={createdShare.url}
+                    onFocus={(e) => e.target.select()}
+                    className="flex-1 min-w-0 px-2 py-1.5 rounded-sm bg-(--color-bg-secondary) border border-(--color-border) text-2xs"
+                  />
+                  <button
+                    onClick={() => copyShareLink(createdShare.url)}
+                    className="px-3 py-1.5 rounded-sm bg-(--color-accent) text-white text-xs font-medium whitespace-nowrap"
+                  >
+                    {t('reportShare.copy') || 'Copy'}
+                  </button>
+                  <button type="button" onClick={() => setCreatedShare(null)}
+                    className="px-3 py-1.5 rounded-sm text-xs whitespace-nowrap">
+                    {t('reportShare.dismiss')}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Existing links: managed whatever the current fleet, and read on their own (FIX-270) */}
+            {shareListState === SHARE_LIST.LOADING && (
+              <p role="status" className="text-2xs text-(--color-text-muted)">{t('reportShare.listLoading')}</p>
+            )}
+            {shareListState === SHARE_LIST.FAILED && (
+              <div role="alert" className="flex flex-wrap items-center justify-between gap-2 text-sm text-red-500">
+                <span>{t('reportShare.listFailed')}</span>
+                <button type="button" className="btn btn-secondary min-h-11" onClick={loadShares}>{t('common.retry')}</button>
+              </div>
+            )}
+
+            {/* Existing links */}
+            {shareListState === SHARE_LIST.READY && shareLinks.length > 0 && (
+              <ul className="space-y-2">
+                {shareLinks.map((s) => (
+                  <li key={s.id} className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-(--color-bg-secondary)">
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium truncate">
+                        {s.label || `${s.token_prefix}…`}
+                        <span className={`ml-2 text-2xs px-1.5 py-0.5 rounded-full ${
+                          s.status === 'active' ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                          : s.status === 'expired' ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                          : 'bg-red-500/10 text-red-600 dark:text-red-400'
+                        }`}>
+                          {t(`reportShare.status_${s.status}`) || s.status}
+                        </span>
+                      </p>
+                      <p className="text-2xs text-(--color-text-muted) truncate">
+                        {(t('reportShare.views') || '{n} views').replace('{n}', String(s.access_count || 0))}
+                      </p>
+                    </div>
+                    {s.status !== 'revoked' && (
+                      <button
+                        onClick={() => handleRevokeShare(s.id)}
+                        className="px-2.5 py-1 rounded-sm text-xs text-red-500 hover:bg-red-500/10 whitespace-nowrap shrink-0"
+                      >
+                        {t('reportShare.revoke') || 'Revoke'}
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+            </div>
           </div>
         )}
       </div>

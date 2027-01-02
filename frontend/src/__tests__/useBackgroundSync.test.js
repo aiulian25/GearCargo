@@ -83,7 +83,8 @@ it('times out a missing acknowledgement and closes the message port', async () =
   await act(async () => { work = result.current.triggerSync() })
   await act(async () => { await vi.advanceTimersByTimeAsync(15001) })
   expect(await work).toBe(false)
-  expect(result.current.syncError).toContain('acknowledge')
+  // The worker is still sending; the page reports no failure for that (FIX-268).
+  expect(result.current.syncError).toBeNull()
   expect(close).toHaveBeenCalled()
 })
 
@@ -128,4 +129,35 @@ it('clears an earlier replay error after a successful background retry', async (
   replies.GET_PENDING_SYNC_COUNT = state
   await act(async () => { await result.current.updatePendingCount() })
   expect(result.current.syncError).toBeNull()
+})
+
+// FIX-268: a worker that answers late is still sending; that is not a failed save.
+it('keeps showing a sync as running when the worker has not answered in time, until the worker reports', async () => {
+  const listeners = {}
+  navigator.serviceWorker.addEventListener = (type, listener) => { listeners[type] = listener }
+  const { result } = renderHook(() => useBackgroundSync())
+  await act(async () => {})
+  vi.useFakeTimers()
+  delete replies.FORCE_SYNC
+  let saved
+  await act(async () => {
+    const pending = result.current.triggerSync()
+    await vi.advanceTimersByTimeAsync(15000)
+    saved = await pending
+  })
+  expect(saved).toBe(false)
+  expect(result.current.syncError).toBeNull()
+  expect(result.current.isSyncing).toBe(true)
+
+  await act(async () => { listeners.message({ data: { type: 'SYNC_QUEUE_UPDATED' } }) })
+  expect(result.current.isSyncing).toBe(false)
+  expect(result.current.statusAvailable).toBe(true)
+})
+
+it('still reports a save the storage refused', async () => {
+  replies.FORCE_SYNC = { error: 'The draft could not be stored.' }
+  const { result } = renderHook(() => useBackgroundSync())
+  await act(async () => { await result.current.triggerSync() })
+  expect(result.current.syncError).toBe('The draft could not be stored.')
+  expect(result.current.isSyncing).toBe(false)
 })

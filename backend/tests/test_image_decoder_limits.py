@@ -1,6 +1,5 @@
 """Normal image compatibility and safe limit checks; no advisory exploit samples."""
 from io import BytesIO
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -18,7 +17,8 @@ from app.services import image_decoder as decoder
 
 
 @pytest.fixture(autouse=True)
-def no_background_ocr(monkeypatch):
+def no_background_tasks(monkeypatch):
+    # Generic background tasks only; OCR is queued in the database and runs through run_one (FIX-089).
     monkeypatch.setattr('app.services.task_queue.enqueue_task', lambda *a, **k: None)
 
 
@@ -222,25 +222,68 @@ ImageOps = SimpleNamespace()
     assert values['RLIMIT_CORE'] == [0, 0]
 
 
-@pytest.mark.skipif(importlib.util.find_spec('pytesseract') is None,
-                    reason='pytesseract is not installed in this environment; requirements.txt installs it')
-def test_legacy_oversized_image_is_not_sent_to_tesseract(app, user, tmp_path, monkeypatch):
+def _child_visible_tesseract(folder, monkeypatch):
+    """A pytesseract stand-in the OCR child process imports instead of the real one, leaving a marker file
+    for each call. Patching the module in this test process could never see the child's calls (FIX-089)."""
+    module = folder / 'child-library'
+    module.mkdir()
+    markers = folder / 'markers'
+    markers.mkdir()
+    (module / 'pytesseract.py').write_text(f"""import os
+from pathlib import Path
+MARKERS = Path({str(markers)!r})
+class Output:
+    DICT = 'dict'
+def _mark(name):
+    (MARKERS / f'{{name}}-{{os.getpid()}}').write_text('called')
+def image_to_osd(*args, **kwargs):
+    _mark('image_to_osd')
+    return {{'rotate': 0}}
+def image_to_data(*args, **kwargs):
+    _mark('image_to_data')
+    words = 'A B C D E'.split()
+    size = len(words)
+    return {{'text': words, 'conf': [95] * size, 'block_num': [1] * size, 'par_num': [1] * size,
+            'line_num': [1] * size, 'word_num': list(range(1, size + 1))}}
+""")
+    monkeypatch.setenv('PYTHONPATH', str(module) + os.pathsep + os.environ.get('PYTHONPATH', ''))
+    return markers
+
+
+def _run_ocr(app, user, path):
     from app.services.ocr_queue import enqueue_attachment, run_one
-    import pytesseract
-    path = tmp_path / 'legacy.png'; path.write_bytes(huge_dimension_header())
     row = Attachment(user_id=user.id, filename=path.name, filepath=str(path), file_type='image/png')
-    db.session.add(row); db.session.commit(); aid = row.id
-    def must_not_run(*args, **kwargs):
-        pytest.fail('Rejected image reached Tesseract')
-    monkeypatch.setattr(pytesseract, 'image_to_osd', must_not_run)
-    monkeypatch.setattr(pytesseract, 'image_to_data', must_not_run)
+    db.session.add(row); db.session.commit(); identity = row.id
     enqueue_attachment(row); db.session.commit()
     app.config['PROCESS_ROLE'] = 'worker'
     assert run_one(app, 1)
     db.session.expire_all()
-    assert db.session.get(Attachment, aid).ocr_state == 'retry'
-    assert not db.session.get(Attachment, aid).ocr_processed
-    assert db.session.get(Attachment, aid).ocr_text is None
+    return db.session.get(Attachment, identity)
+
+
+def test_a_supported_image_reaches_the_child_tesseract(app, user, tmp_path, monkeypatch):
+    """The positive control: the stand-in is the one the child process uses."""
+    markers = _child_visible_tesseract(tmp_path, monkeypatch)
+    path = tmp_path / 'receipt.png'
+    Image.new('RGB', (200, 140), 'white').save(path)
+
+    done = _run_ocr(app, user, path)
+
+    assert {marker.name.split('-')[0] for marker in markers.iterdir()} == {'image_to_osd', 'image_to_data'}
+    assert all(int(marker.name.split('-')[1]) != os.getpid() for marker in markers.iterdir())
+    assert done.ocr_state == 'done' and done.ocr_text == 'A B C D E'
+
+
+def test_legacy_oversized_image_is_not_sent_to_tesseract(app, user, tmp_path, monkeypatch):
+    markers = _child_visible_tesseract(tmp_path, monkeypatch)
+    path = tmp_path / 'legacy.png'; path.write_bytes(huge_dimension_header())
+
+    refused = _run_ocr(app, user, path)
+
+    assert list(markers.iterdir()) == []
+    assert refused.ocr_state == 'retry'
+    assert not refused.ocr_processed
+    assert refused.ocr_text is None
 
 
 @pytest.mark.skipif(shutil.which('tesseract') is None, reason='Native Tesseract integration requires runtime image')

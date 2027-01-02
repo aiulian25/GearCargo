@@ -6,12 +6,17 @@ from flask import Flask
 from sqlalchemy import Boolean, JSON, inspect, literal_column, select
 
 from app import db
+from app.models import Entry
 from app.services.domain_validation import CURRENCY_FIELDS, INVALID_VALUE_KEY, models, validate_field
+from app.services.expense_details import expenses_without_details
 from app.utils.entryparse import (
     CURRENCY_CODES_BEYOND_STORED_PRECISION, InvalidFieldError,
     UNSUPPORTED_CURRENCY_PRECISION_ERROR, UNSUPPORTED_CURRENCY_PRECISION_KEY,
 )
 
+MISSING_DETAILS_KEY = 'validation.missingExpenseDetails'
+MISSING_DETAILS_REASON = ('Expense of type "{type}" has no detail record. Totals count it; lists, the record scan '
+                          'of its type and personal backups do not see it')
 MANUAL_REVIEW_ACTION = 'Review the preserved source and correct explicitly; no automatic repair performed.'
 # These rows are listed so operators know they exist, not because the code is wrong.
 KEEP_RECORDED_CURRENCY_ACTION = (
@@ -69,6 +74,14 @@ def scan_records():
                             'reason': getattr(exc, 'error', 'Invalid stored representation'),
                             'action': KEEP_RECORDED_CURRENCY_ACTION if is_preserved_currency else MANUAL_REVIEW_ACTION,
                         })
+        if catalog.has_table(Entry.__tablename__):
+            for entry_id, entry_type in expenses_without_details(connection):
+                report['issues'].append({
+                    'table': Entry.__tablename__, 'id': entry_id, 'field': 'type',
+                    'message_key': MISSING_DETAILS_KEY,
+                    'reason': MISSING_DETAILS_REASON.format(type=entry_type),
+                    'action': MANUAL_REVIEW_ACTION,
+                })
     report['issue_count'] = len(report['issues'])
     return report
 

@@ -26,6 +26,22 @@ it('cannot accept a unit conflict, including one outside the visible row limit',
   expect(screen.getByRole('alert').textContent).toContain('distance units differ')
   expect(screen.getByRole('button', { name: 'Keep existing and import new records' }).disabled).toBe(true)
 })
+it('cannot accept a vehicle that matches more than one existing vehicle (FIX-233)', () => {
+  render(<ImportReview preview={{ conflicts: 1, blocked: true, vehicle_ambiguous: true, records: [
+    { kind: 'vehicles', archive_id: 4, source_id: '4', reason: 'vehicle_link_ambiguous', existing_id: null }] }} />)
+  expect(screen.getByRole('alert').textContent).toContain('matches more than one of your vehicles')
+  expect(screen.getByText(/Matches more than one vehicle/)).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Keep existing and import new records' }).disabled).toBe(true)
+})
+it('says in which unit distances without a unit will be read (FIX-235)', () => {
+  render(<ImportReview preview={{ new_records: 1, distance_units_assumed: ['km', 'miles'], records: [] }} />)
+  expect(screen.getByRole('status').textContent).toContain("They will be read in each vehicle's own unit")
+})
+it('explains a row whose distances are in another unit than the vehicle (FIX-235)', () => {
+  render(<ImportReview preview={{ error_count: 1, records: [], errors: [
+    { row: 2, field: 'distance_unit', message_key: 'csv.distanceUnitMismatch', error: 'server text' }] }} />)
+  expect(screen.getByText(/different unit from the vehicle's/)).toBeTruthy()
+})
 it('shows a refused row in the user language when the server sends a message key', () => {
   render(<ImportReview preview={{ error_count: 2, records: [], errors: [
     { row: 2, error: 'Server English', field: 'currency', message_key: 'validation.unsupportedCurrencyPrecision' },

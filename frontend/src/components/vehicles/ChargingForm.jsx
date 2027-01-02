@@ -7,6 +7,7 @@ import { chargingApi } from '../../services/chargingApi'
 import { chargeFieldError, decimalField, evidenceFields, initialCharge, sessionValues } from '../../utils/chargingForm'
 import { belowLatestReadingHint } from '../../utils/fuelMeasurement'
 import { mutationOptions } from '../../utils/mutationProtocol'
+import { ACKNOWLEDGEMENT_TIMEOUT_CODE } from '../../config/offlineStorage'
 import { getBoundIdentity } from '../../utils/offlineIdentity'
 import { sameIdentity } from '../../utils/offlinePolicy'
 import { supportsChargingQueue } from '../../utils/chargingQueue'
@@ -250,7 +251,7 @@ function Editor({ vehicle, vehicleId, entry, prefill, defaults, setDefaults, ide
       if (request?.local) {
         // If the acknowledgement was lost the worker may already have saved
         // both rows. Preserve the exact intent even if the controller changes.
-        if (err.code === 'OFFLINE_ACK_TIMEOUT') setRetry(request)
+        if (err.code === ACKNOWLEDGEMENT_TIMEOUT_CODE) setRetry(request)
         setError(err.message === 'RECEIPT_ALREADY_QUEUED' ? 'receiptReview.pending' : 'chargingForm.storageFailed')
         return
       }

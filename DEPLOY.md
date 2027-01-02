@@ -76,6 +76,19 @@ other devices can sign in only over HTTPS ([§9](#9-reverse-proxy-setup)); on th
 host itself, `http://localhost:<APP_PORT>` also works when that origin is trusted
 ([§4.2](#42-application-settings)).
 
+`setup.sh` writes `.env`, `secrets/vapid_private_key` and `secrets/backup_passphrase`
+once, all at the end of a first run, and never replaces them. A run that fails
+earlier leaves none of them. It stops before writing anything when the folder
+holds part of an installation:
+
+| What it finds | Why it stops | What to do |
+|---|---|---|
+| No `.env`, but `secrets/vapid_private_key`, `secrets/backup_passphrase` or a non-empty `volumes/pgdata` | A new `.env` has new keys: existing encrypted backups could not be restored with a new passphrase, push subscriptions end with a new push key, and the database rejects a new password | Put the installation's own `.env` back and run `./setup.sh` again. To start over instead, move the listed files and folders elsewhere first and keep them until the new installation is proven |
+| A `.env` identical to `.env.example` | An interrupted run of an earlier `setup.sh` left the template unfilled | `rm .env`, then run `./setup.sh` again |
+
+A file that an earlier version already overwrote can only come back from a copy
+you kept elsewhere.
+
 > **Synology / Portainer users:** You can paste the compose file directly into the Stacks UI instead. See [Platform-Specific Notes](#13-platform-specific-notes).
 
 ---
@@ -89,6 +102,8 @@ mkdir -p volumes/{pgdata,redis,attachments,backups,uploads,logs,geoip}
 ```
 
 No `chown` is needed, whatever your host UID. The container starts as root, re-owns the writable directories on every start, and then drops each service to its own user ([§4.4](#44-user--group-ids-important-for-synology--nas)). Do not `chown -R` `pgdata` or `redis` to your own user: only their top-level directory is re-owned.
+
+Re-owning is best effort: a file that cannot be re-owned (some network shares and NAS mounts refuse it) is skipped, and startup still logs `[init-perms] Done.` If a service then cannot write its folder, `docker compose logs` shows `Permission denied`; fix that folder's ownership on the host as the table below says.
 
 | Directory | Purpose | Owner inside the container |
 |-----------|---------|----------------------------|
@@ -305,17 +320,13 @@ npx web-push generate-vapid-keys
 pip install py-vapid
 python3 -c "
 from py_vapid import Vapid
-from cryptography.hazmat.primitives.serialization import (
-    Encoding, PublicFormat, PrivateFormat, NoEncryption
-)
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 import base64
 v = Vapid()
 v.generate_keys()
-# Private: raw 32-byte scalar in URL-safe base64 (accepted by pywebpush)
-priv = base64.urlsafe_b64encode(
-    v._private_key.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
-).rstrip(b'=').decode()
-# Public: uncompressed P-256 point (65 bytes) in URL-safe base64 (required by browser)
+# Private: the raw 32-byte scalar in URL-safe base64 (P-256 keys have no Raw private format)
+priv = base64.urlsafe_b64encode(v._private_key.private_numbers().private_value.to_bytes(32, 'big')).rstrip(b'=').decode()
+# Public: uncompressed P-256 point (65 bytes) in URL-safe base64 (required by browsers)
 pub = base64.urlsafe_b64encode(
     v._private_key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
 ).rstrip(b'=').decode()
@@ -324,12 +335,19 @@ print('VAPID_PRIVATE_KEY=' + priv)
 "
 ```
 
-Paste the keys into your `.env`:
+Put the public key and the subject in your `.env`, and the private key alone in the file
+`secrets/vapid_private_key` (owner UID 1000, mode 600, see [4.4](#44-user--group-ids-important-for-synology--nas)).
+Compose does not pass a `VAPID_PRIVATE_KEY` line from `.env` into the container; the variable
+works only when the app runs without Compose.
 
 ```env
 VAPID_PUBLIC_KEY=BNxG3...your-public-key
-VAPID_PRIVATE_KEY=abc123...your-private-key
 VAPID_SUBJECT=mailto:yourname@gmail.com
+```
+
+```bash
+( umask 077; printf '%s' 'abc123...your-private-key' > secrets/vapid_private_key )
+sudo chown 1000:1000 secrets/vapid_private_key
 ```
 
 > **Note:** If you don't need push notifications (reminders, service alerts), leave these empty. The app will work without them — push features will just be unavailable.
@@ -416,10 +434,10 @@ docker compose ps
 # gearcargo   ghcr.io/aiulian25/gearcargo:latest   Up 2 minutes (healthy)
 ```
 
-Test the health endpoint:
+Check that the app is ready to serve requests (database, Redis and migrations; `setup.sh` waits for this and stops with an error if it never comes). Docker's `(healthy)` only means the process answers:
 
 ```bash
-curl http://localhost:5000/health
+curl --fail --max-time 6 http://localhost:5000/health/ready
 ```
 
 Check the logs for any errors:
@@ -552,7 +570,7 @@ docker compose up -d --force-recreate
 docker compose logs -f gearcargo
 ```
 
-`:latest` is the newest release; pushes to the main branch publish `:main` instead. To stay on one version,
+`:latest` is the newest stable release (an older or a preview version published later does not move it); pushes to the main branch publish `:main` instead. To stay on one version,
 use its tag (for example `ghcr.io/aiulian25/gearcargo:1.11.1`) in `docker-compose.yml`.
 
 The entrypoint automatically applies database schema updates on every startup, so changes land seamlessly.
@@ -563,25 +581,85 @@ When updates are pending on an existing database, it first writes a dump of it t
 `volumes/backups/pre-migration/pre-migration-<UTC time>-<previous revision>.dump` (PostgreSQL custom
 format, owner-only) and keeps the newest three. With system-backup encryption on (`BACKUP_PASSPHRASE_FILE`,
 see [docs/BACKUP_ENCRYPTION.md](docs/BACKUP_ENCRYPTION.md)), it is kept only encrypted with that
-passphrase, as `….dump.tar.gz.gcb`. That dump is the way back from an update. Restore it while the new
-version is still running (the previous image refuses a database the update has changed), then put the
-previous release's version tag in `docker-compose.yml` and recreate the container.
+passphrase, as `….dump.tar.gz.gcb`. That dump is the way back from an update.
 
-An encrypted dump needs unpacking first. This writes the plain `.dump` next to it; delete that after the
-restore:
+### Going back to the previous version
 
+The dump holds the database as it was just before the update. Going back restores it into a
+**second database**, starts the previous version on that one and leaves the updated database
+as it is, so you can return to the new version at any point. Do not restore the dump over
+the updated database: PostgreSQL refuses it as soon as an update has added a table that
+refers to an existing one.
+
+Before you start:
+
+- Plan a quiet time. What was entered after the update is not in the dump and has to be
+  entered again by hand afterwards. Files uploaded since then stay in `volumes/attachments`,
+  but the previous version's records do not know them.
+- Check that the disk has room for a second copy of the database.
+- Have the previous release's version tag at hand, for example `1.14.0`.
+
+**1. Unpack an encrypted dump.** Skip this for a plain `.dump`. It writes the plain `.dump`
+next to the encrypted one; delete that when you are done:
+
+<!-- rollback-unpack -->
 ```bash
-docker compose exec -u gearcargo gearcargo sh -c 'cd /app/volumes/backups/pre-migration && python /app/backup_crypto.py decrypt --passphrase-file "$BACKUP_PASSPHRASE_FILE" --input "$1" --output restore.tar.gz && tar -xzf restore.tar.gz && rm restore.tar.gz' sh <dump file>.dump.tar.gz.gcb
+docker compose exec -T -u gearcargo gearcargo sh -c 'cd /app/volumes/backups/pre-migration && python /app/backup_crypto.py decrypt --passphrase-file "$BACKUP_PASSPHRASE_FILE" --input "$1" --output restore.tar.gz && tar -xzf restore.tar.gz && rm restore.tar.gz' sh <dump file>.dump.tar.gz.gcb
 ```
 
-Then restore the `.dump`:
+**2. Restore it into a second database**, with the new version still running:
 
+<!-- rollback-restore -->
 ```bash
-docker compose exec gearcargo sh -c 'pg_restore --single-transaction --clean --if-exists --dbname="$DATABASE_URL" /app/volumes/backups/pre-migration/<dump file>.dump'
+docker compose exec -T -u gearcargo gearcargo sh -c 'createdb --maintenance-db="$DATABASE_URL" gearcargo_rollback && pg_restore --exit-on-error --no-owner --dbname="${DATABASE_URL%/*}/gearcargo_rollback" "$1"' sh /app/volumes/backups/pre-migration/<dump file>.dump
 ```
 
-The restore replaces every table in the dump; a table the update added stays, so drop it before updating
-again. If the dump fails, for example on a full disk, the update stops before changing anything and the
+If this fails, nothing has changed: the new version keeps running on its own database. Remove
+a half-made second database with `dropdb` before trying again (step 5 has the command, with
+`gearcargo_rollback` as the name).
+
+**3. Save this as `docker-compose.rollback.yml`** next to `docker-compose.yml`, with the
+previous version's tag:
+
+<!-- rollback-override -->
+```yaml
+services:
+  gearcargo:
+    image: ghcr.io/aiulian25/gearcargo:<previous version>
+    environment:
+      DATABASE_URL: postgresql://gearcargo:${DB_PASSWORD}@127.0.0.1:5432/gearcargo_rollback
+```
+
+**4. Start the previous version on the second database** and check it before anyone uses it:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.rollback.yml up -d --wait
+docker compose exec gearcargo curl -fsS http://localhost:5000/health/ready
+```
+
+Sign in and look at the latest records from before the update. To return to the new version
+instead, run `docker compose up -d` without the second file: its database was not touched.
+
+**5. Staying on the previous version.** Start it with both files every time, or put
+`COMPOSE_FILE=docker-compose.yml:docker-compose.rollback.yml` in `.env`. System backups made
+from now on hold the second database. When you later update again, remove the `image:` line
+from `docker-compose.rollback.yml` and keep the `DATABASE_URL` line: the new version then
+updates the second database. Once you are sure the updated database is no longer needed,
+remove it:
+
+```bash
+docker compose exec -T -u gearcargo gearcargo sh -c 'dropdb --maintenance-db="$DATABASE_URL" gearcargo'
+```
+
+With an external database (§15.2) the steps are the same with your own tools: restore the
+dump into a new, empty database owned by the application's role and point `DATABASE_URL` at
+it together with the previous image.
+
+Every release is rehearsed this way before it is published: the previous release must start
+on the dump taken before the update, and the updated database must be unchanged afterwards
+(`.github/scripts/upgrade-check.sh`).
+
+If the dump fails, for example on a full disk, the update stops before changing anything and the
 new version does not start until there is room. `PRE_MIGRATION_DUMP=false` in `.env` skips it.
 
 ---
@@ -651,7 +729,7 @@ docker compose restart gearcargo
 ### Can't connect from browser
 
 1. Check the container is healthy: `docker compose ps`
-2. Check the port is open: `curl http://localhost:5000/health`
+2. Check the app is ready and the port is open: `curl --fail http://localhost:5000/health/ready`
 3. Check firewall allows the port: `sudo ufw status` or `sudo iptables -L`
 4. If behind a reverse proxy, check proxy logs and ensure `X-Forwarded-Host` is passed
 
@@ -742,7 +820,7 @@ automatically (no PUID/PGID juggling), and it carries no hard resource limits
 8. **Verify** (wait ~60 seconds for health checks):
     ```bash
     sudo docker compose ps
-    curl http://localhost:5050/health
+    curl --fail http://localhost:5050/health/ready
     ```
 
 #### Synology-Specific Gotchas
@@ -878,6 +956,13 @@ Data lives under `./volumes/`:
 4 gunicorn workers + cron). Tune with `PG_SHARED_BUFFERS`, `REDIS_MAXMEMORY`,
 `GUNICORN_WORKERS` in `.env`.
 
+`PG_SHARED_BUFFERS` and `PG_MAX_CONNECTIONS` are written into the database's
+configuration only when the embedded cluster is first created; changing them later
+has no effect on an existing `volumes/pgdata`. Check what is in force with
+`docker compose exec -u postgres gearcargo psql -h /tmp -c 'SHOW shared_buffers' -c 'SHOW max_connections'`.
+To change them afterwards, edit `volumes/pgdata/postgresql.conf` (the settings under
+`# --- GearCargo single-image overrides ---`) and restart; the file is kept across image updates.
+
 **Database roles:** the app signs in with the role from `DATABASE_URL`, an ordinary
 role that owns its database and may create databases (system restore checks an
 upload in a temporary one); it is not a superuser. The superuser is `postgres`; it
@@ -890,6 +975,23 @@ docker compose exec -u postgres gearcargo psql -h /tmp -d gearcargo
 A database created by an earlier version, where the app's role was the superuser,
 is switched over once at the first start of this version (`[postgres-setup]` lines
 in the log); `DATABASE_URL` stays as it is.
+
+#### The database does not match DATABASE_URL
+
+The first start that finds an existing data folder checks once that the role and the
+database named in `DATABASE_URL` exist, and then records that in the data folder
+(`gearcargo-setup-complete`). Three outcomes are possible:
+
+- **Both exist.** Nothing is changed.
+- **The folder holds a cluster with no database and no role of anyone's.** That is a
+  first start that was interrupted. The role and the database are created now; the log
+  says "finishing it".
+- **The folder holds other data, but not both the role and the database.** The start
+  stops with `[postgres-setup] ERROR … Nothing was changed`. This is what an edited user
+  or database name in `DATABASE_URL` looks like on an existing installation: put back
+  the names it was created with. To see what the cluster holds, start a shell in the
+  image with the data folder mounted and list roles and databases as the `postgres`
+  account; do not delete the folder, it is the only copy of the data.
 
 ### 15.2 Dual-mode (external database / Redis)
 
@@ -971,6 +1073,21 @@ While it runs, a backup needs free space in `./volumes/backups` for a copy of al
 attachments and uploads plus the finished archive; it uses no memory for them. When a
 scheduled backup still fails after its last retry, every administrator gets a push
 notice.
+
+An installation that sets `BACKUP_FOLDER` or `UPLOAD_FOLDER` itself gets its on-demand
+archives where the scheduled ones go, `$BACKUP_FOLDER/system/`, with the attachments of
+`$UPLOAD_FOLDER` in them. Earlier releases wrote on-demand archives to
+`./volumes/backups/system/` whatever those settings said, and without the attachments of
+a custom folder: look there for older on-demand archives, and do not rely on one of
+them for attachments. The stock compose files set neither variable.
+
+A backup fails, writes no archive and removes no earlier one when the attachments or
+the uploads folder is missing or cannot be read: an archive without one of them would
+still be labelled complete. A link or device file found in those folders is left out
+and named in the log, because a restore accepts files and folders only. The export on
+the administrator screen follows the same rules, and its `X-Backup-Unavailable-Files`
+header and the manifest's `media.unavailable_files` say how many files the records
+name that were not in storage.
 
 These archives are on the same disk as the data. To keep a second copy on a NAS
 share or another disk, mount it into the container and set `BACKUP_MIRROR_FOLDER`;

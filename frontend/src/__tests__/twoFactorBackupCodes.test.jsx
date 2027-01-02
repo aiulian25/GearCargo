@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import TwoFactorSetup from '../components/settings/TwoFactorSetup'
 import { translations } from '../i18n/translations'
 
 const { api, auth, loadJsPDF } = vi.hoisted(() => ({
   api: { post: vi.fn() },
-  auth: { refreshUser: vi.fn() },
+  auth: { refreshUser: vi.fn(), confirmTwoFactorEnabled: vi.fn() },
   loadJsPDF: vi.fn(),
 }))
 vi.mock('../services/api', () => ({ default: api }))
@@ -39,6 +39,8 @@ const CODE_REFUSAL = 'Invalid or missing 2FA code'
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
+  localStorage.clear()
+  delete auth.user
 })
 beforeEach(() => {
   vi.clearAllMocks()
@@ -160,7 +162,7 @@ it('loads the PDF only on demand, ignores repeated clicks and keeps Copy availab
   await act(async () => { pending.resolve(PDF) })
   expect(screen.queryByRole('status')).toBeNull()
   expect(download().getAttribute('aria-disabled')).toBe('false')
-  expect(save).toHaveBeenCalledExactlyOnceWith('GearCargo_user_backup_codes.pdf')
+  expect(save).toHaveBeenCalledExactlyOnceWith('GearCargo_backup_codes.pdf')
   const bytes = save.mock.contexts[0].output()
   for (const code of ISSUED_CODES) expect(bytes.match(new RegExp(code, 'g'))).toHaveLength(1)
 })
@@ -348,4 +350,49 @@ it('has the exit wording in every language', () => {
       expect(translations[language].twoFactor[key]).toBeTruthy()
     }
   }
+})
+
+// FIX-099: closing the warning after a failed account read keeps the activation shown as on, so
+// reopening manages two-factor instead of starting a second setup.
+it('closing the unconfirmed-status warning records the activation and reopening starts no setup', async () => {
+  const { onClose, view } = await activate()
+  auth.refreshUser.mockResolvedValueOnce(null)
+  await clickAndSettle(button(en.common.close))
+  await clickAndSettle(button(en.twoFactor.closeWithoutSaving))
+  const warning = screen.getByRole('alert')
+  expect(warning.textContent).toContain(en.twoFactor.statusUnconfirmed)
+
+  await clickAndSettle(within(warning).getByRole('button', { name: en.common.close }))
+
+  expect(auth.confirmTwoFactorEnabled).toHaveBeenCalledTimes(1)
+  expect(onClose).toHaveBeenCalledTimes(1)
+  const setupsBefore = api.post.mock.calls.filter(([url]) => url === '/auth/2fa/setup').length
+  await act(async () => { view.rerender(<TwoFactorSetup isOpen={false} isEnabled onClose={onClose} />) })
+  api.post.mockResolvedValue({ data: {} })
+  await act(async () => { view.rerender(<TwoFactorSetup isOpen isEnabled onClose={onClose} />) })
+  expect(api.post.mock.calls.filter(([url]) => url === '/auth/2fa/setup')).toHaveLength(setupsBefore)
+  expect(verifications()).toHaveLength(1)
+})
+
+// FIX-098: the PDF names the signed-in account, never a stored or example address.
+it.each([
+  ['the signed-in account', { email: 'first.owner@example.test' }, 'first.owner@example.test'],
+  ['another account despite stale stored values', { email: 'second.owner@example.test' }, 'second.owner@example.test'],
+  ['no account address', null, null],
+])('labels the PDF with %s', async (_case, user, shown) => {
+  localStorage.setItem('userEmail', 'stale.owner@example.test')
+  localStorage.setItem('username', 'stale')
+  auth.user = user
+  const { PDF, save } = await pdfRecorder()
+  loadJsPDF.mockResolvedValueOnce(PDF)
+  await submitWith(AUTHENTICATOR_CODE)
+  await clickAndSettle(download())
+
+  expect(save).toHaveBeenCalledExactlyOnceWith('GearCargo_backup_codes.pdf')
+  const bytes = save.mock.contexts[0].output()
+  expect(bytes).not.toContain('stale')
+  expect(bytes).not.toContain('user@example.com')
+  if (shown) expect(bytes).toContain(`Email: ${shown}`)
+  else expect(bytes).not.toContain('Email:')
+  for (const code of ISSUED_CODES) expect(bytes).toContain(code)
 })

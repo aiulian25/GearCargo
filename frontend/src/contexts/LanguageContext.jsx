@@ -1,3 +1,4 @@
+import { PROFILE_CONFIRMED_EVENT } from '../config/session'
 import { createContext, useContext, useState, useLayoutEffect, useRef, useCallback, useMemo } from 'react'
 import { defaultLanguage, supportedLanguages } from '../i18n/languages'
 import english from '../i18n/locale-en'
@@ -114,7 +115,10 @@ export function LanguageProvider({ children }) {
       await saved
       if (!sameSession()) return
       try {
-        await api.put('/auth/me', { language: lang })
+        const response = await api.put('/auth/me', { language: lang })
+        // The account keeps its own copy of the profile, also for offline use. Profile defaulted from
+        // that copy and wrote the old language back, and an offline reload showed it (FIX-067).
+        window.dispatchEvent(new CustomEvent(PROFILE_CONFIRMED_EVENT, { detail: response.data?.user }))
       } catch (error) {
         console.warn('Failed to sync language to server:', error)
       }

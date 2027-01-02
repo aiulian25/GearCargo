@@ -281,3 +281,144 @@ it('keeps free charging visible when only another category is missing a rate', a
   expect(label.parentElement.parentElement.textContent).toContain('£0.00')
   expect(screen.getByText(translations.en.financial.partial)).toBeTruthy()
 })
+
+// FIX-061: the vehicle forecast's monthly figure is the average of the months it projects.
+it('averages the projected months, not the past ones', async () => {
+  const { projectedMonthlyAverage } = await import('../utils/forecast')
+  const months = count => Array.from({ length: count }, () => ({}))
+  expect(projectedMonthlyAverage({ avg_monthly: 20, projected_next_12_total: 0, monthly: months(12) })).toBe(0)
+  expect(projectedMonthlyAverage({ avg_monthly: 20, projected_next_12_total: 1260, monthly: months(12) })).toBe(105)
+  expect(projectedMonthlyAverage({ avg_monthly: 20 })).toBe(20)
+})
+
+// FIX-074: emptiness follows the records counted, and Quick Stats never print an unknown cost as zero.
+const zeroYear = (counts, totals = {}, coverage = {}) => ({
+  ...summary, cost_complete: true, unpriced_count: 0, unpriced_fuel_count: 0, ...coverage,
+  entry_counts: counts,
+  totals: { fuel: 0, service: 0, repair: 0, tax: 0, parking: 0, consumable: 0, insurance: 0, grand_total: 0, ...totals },
+  monthly: [],
+})
+const noExpensesText = () => translations.en.charts.noDataForYear.replace('{year}', String(year))
+
+it.each([
+  ['a credit cancelling a repair', { repair: 2, total: 2 }],
+  ['one free fuel purchase', { fuel: 1, total: 1 }],
+])('does not call a year with %s empty', async (_name, counts) => {
+  vehicleApi.getExpenseSummary.mockResolvedValue({ data: zeroYear(counts) })
+  renderCharts()
+  expect(await screen.findByText(translations.en.charts.quickStats)).toBeTruthy()
+  expect(screen.queryByText(noExpensesText())).toBeNull()
+})
+
+it('calls a year with no records empty', async () => {
+  vehicleApi.getExpenseSummary.mockResolvedValue({ data: zeroYear({ total: 0 }) })
+  renderCharts()
+  expect(await screen.findByText(noExpensesText())).toBeTruthy()
+})
+
+it('shows an unknown fuel cost as unknown in Quick Stats', async () => {
+  vehicleApi.getExpenseSummary.mockResolvedValue({ data: zeroYear({ fuel: 1, total: 1 }, {},
+    { cost_complete: false, unpriced_count: 1, unpriced_fuel_count: 1 }) })
+  renderCharts()
+  const fuelCard = (await screen.findByText(translations.en.charts.fuelCost)).closest('div').parentElement
+  expect(fuelCard.querySelector('p').textContent).toBe(translations.en.financial.costUnknown)
+})
+
+// FIX-286: a projection made only of refunds is shown like any other; an all-zero one is not.
+const refundMonths = forecastMonths.map(month => ({ ...month, projected: -90, over_budget: false, breakdown: { tax: -90, parking: 0, insurance: 0 } }))
+
+it.each([
+  ['refunds only', refundMonths, '-£1,080.00'],
+  ['refunds and costs', [...refundMonths.slice(0, 6), ...forecastMonths.slice(6)], '-£390.00'],
+])('shows a vehicle forecast of %s', async (_name, buckets, total) => {
+  const chart = await vehicleForecast({ monthly_budget: null, buckets })
+  expect(chart).toBeTruthy()
+  expect(screen.getByText(total)).toBeTruthy()
+})
+
+it('shows no vehicle forecast when every month is zero', async () => {
+  vehicleApi.getExpenseSummary.mockResolvedValue({ data: summary })
+  vehicleApi.getForecast.mockResolvedValue({ data: {
+    display_currency: 'GBP', converted: true, monthly_budget: null,
+    buckets: forecastMonths.map(month => ({ ...month, projected: 0, over_budget: false, breakdown: { tax: 0, parking: 0, insurance: 0 } })),
+  } })
+  renderCharts()
+  await screen.findByText('Consumables')
+  expect(screen.queryByRole('img', { name: translations.en.forecast.title })).toBeNull()
+})
+
+// FIX-287: one known month shows as a dated value, two make a chart, and the headline says it is lifetime.
+const costPerDistance = (series, unit = 'km') => ({
+  display_currency: 'GBP', converted: true, cost_complete: true, distance_unit: unit,
+  cost_per_distance_lifetime: 0.75, series,
+})
+const chartsText = translations.en.charts
+
+it.each([['km', 'km'], ['miles', 'miles']])('shows the only known month as a value and labels the lifetime figure (%s)', async (unit, short) => {
+  vehicleApi.getCostAnalytics.mockResolvedValue({ data: costPerDistance([
+    { month: '2026-10', cost: 10, cost_per_distance: null }, { month: '2026-11', cost: 20, cost_per_distance: 0.5 },
+  ], unit) })
+  vehicleApi.getExpenseSummary.mockResolvedValue({ data: summary })
+  const { container } = renderCharts()
+  const single = chartsText.costPerDistanceOneMonth.replace('{month}', 'Nov').replace('{value}', '£0.50').replace('{unit}', short)
+  const shown = await screen.findByText(text => text.startsWith('Only Nov'))
+  expect(shown.textContent).toBe(single)
+  expect(screen.getByText(`/${short} ${chartsText.costPerDistanceLifetime}`)).toBeTruthy()
+  expect(container.querySelector('svg[aria-label^="Cost per"]')).toBeNull()
+})
+
+it('draws a chart for two known months and says when there are none', async () => {
+  vehicleApi.getExpenseSummary.mockResolvedValue({ data: summary })
+  vehicleApi.getCostAnalytics.mockResolvedValueOnce({ data: costPerDistance([
+    { month: '2026-10', cost: 10, cost_per_distance: 0.4 }, { month: '2026-11', cost: 20, cost_per_distance: 0.5 },
+  ]) })
+  const first = renderCharts()
+  await waitFor(() => expect(first.container.querySelector('svg[aria-label^="Cost per"]')).toBeTruthy())
+  first.unmount()
+
+  vehicleApi.getCostAnalytics.mockResolvedValueOnce({ data: costPerDistance([{ month: '2026-11', cost: 20, cost_per_distance: null }]) })
+  renderCharts()
+  expect(await screen.findByText(chartsText.costPerDistanceNoOdo)).toBeTruthy()
+})
+
+// FIX-199: the ownership panel follows the purchase, with or without running costs.
+const ownershipOnly = (ownership, series = []) => ({
+  display_currency: 'GBP', converted: true, cost_complete: true, distance_unit: 'km', series,
+  ownership: ownership && { purchase_currency: 'GBP', purchase_date: '2026-11-01', months_owned: 1, ...ownership },
+})
+
+it.each([
+  ['a priced purchase', { purchase_price: 100, total_with_purchase: 100, avg_monthly_ownership: 100 }, '£100.00'],
+  ['a free purchase', { purchase_price: 0, total_with_purchase: 0 }, '£0.00'],
+])('shows ownership for %s before any running cost', async (_name, ownership, amount) => {
+  vehicleApi.getCostAnalytics.mockResolvedValue({ data: ownershipOnly(ownership) })
+  vehicleApi.getExpenseSummary.mockResolvedValue({ data: summary })
+  renderCharts()
+  expect(await screen.findByText(translations.en.ownership.title)).toBeTruthy()
+  expect(screen.getAllByText(amount).length).toBeGreaterThan(0)
+})
+
+it('shows an unconverted purchase as unavailable, and no panel without a purchase or costs', async () => {
+  vehicleApi.getExpenseSummary.mockResolvedValue({ data: summary })
+  vehicleApi.getCostAnalytics.mockResolvedValueOnce({ data: { ...ownershipOnly({ purchase_price: 100, purchase_currency: 'JPY', total_with_purchase: null }), converted: false } })
+  const first = renderCharts()
+  expect(await screen.findByText(translations.en.ownership.title)).toBeTruthy()
+  expect(screen.getAllByText(translations.en.financial.unavailable).length).toBeGreaterThan(0)
+  first.unmount()
+
+  vehicleApi.getCostAnalytics.mockResolvedValueOnce({ data: ownershipOnly(null) })
+  renderCharts()
+  await screen.findByText('Consumables')
+  expect(screen.queryByText(translations.en.ownership.title)).toBeNull()
+})
+
+// FIX-088: the legacy `mi` spelling is labelled in miles on the charts too.
+it('labels cost per distance in miles for a vehicle stored as mi', async () => {
+  vehicleApi.getCostAnalytics.mockResolvedValue({ data: costPerDistance([
+    { month: '2026-10', cost: 10, cost_per_distance: null }, { month: '2026-11', cost: 20, cost_per_distance: 0.5 },
+  ], 'mi') })
+  vehicleApi.getExpenseSummary.mockResolvedValue({ data: summary })
+  renderCharts()
+  expect(await screen.findByText(`/miles ${chartsText.costPerDistanceLifetime}`)).toBeTruthy()
+  expect(screen.queryByText(`/km ${chartsText.costPerDistanceLifetime}`)).toBeNull()
+})

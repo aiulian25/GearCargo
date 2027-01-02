@@ -1,14 +1,16 @@
 import { useCurrency, useTranslation } from '../../contexts/LanguageContext'
 import { useDateFormat } from '../../hooks/useDateFormat'
 
-const DEFAULT_DISTANCE_UNIT = 'km'
-
-// The when, how far and which car line shared by the three fleet lists.
+// The when, how far and which car line shared by the three fleet lists. The row names its own
+// vehicle and unit, so an archived car keeps its name and miles (FIX-170); a reading whose unit is
+// not known is shown without one rather than as kilometres.
 export function RecordContext({ entry, vehicle, showVehicle }) {
   const { formatDate } = useDateFormat()
-  const distance = entry.odometer == null ? null
-    : `${entry.odometer.toLocaleString()} ${vehicle?.distance_unit || DEFAULT_DISTANCE_UNIT}`
-  const parts = [formatDate(entry.date), distance, showVehicle ? vehicle?.name : null].filter(Boolean)
+  const unit = entry.distance_unit || vehicle?.distance_unit
+  const distance = entry.odometer == null ? null : [entry.odometer.toLocaleString(), unit].filter(Boolean).join(' ')
+  const name = entry.vehicle_name || vehicle?.name
+  // An archived car's row is named even when only one car is active, as nothing else says whose it is.
+  const parts = [formatDate(entry.date), distance, showVehicle || entry.vehicle_archived ? name : null].filter(Boolean)
   return <p className="text-2xs text-(--color-text-muted)">{parts.join(' • ')}</p>
 }
 

@@ -56,7 +56,9 @@ def test_widget_rejects_query_param_key(client, user, auth_headers):
     assert client.get('/api/widget/v1/vehicles', headers={'X-API-Key': key}).status_code == 200
 
 
-def test_widget_v2_fields(app, client, user, auth_headers):
+def test_widget_v2_fields(app, client, user, auth_headers, monkeypatch):
+    # Rates are units per euro: £0.80 to the euro.
+    monkeypatch.setattr('app.services.currency.get_rates_cached', lambda app: {'GBP': 0.8})
     with app.app_context():
         v = Vehicle(user_id=user.id, name='Golf', make='VW', model='Golf')
         db.session.add(v)
@@ -68,7 +70,7 @@ def test_widget_v2_fields(app, client, user, auth_headers):
             end_date=utc_today() + timedelta(days=6)))
         # Outstanding fine: 60 pending.
         db.session.add(ParkingEntry(
-            user_id=user.id, vehicle_id=v.id, amount=60, date=utc_today(),
+            user_id=user.id, vehicle_id=v.id, amount=60, currency='GBP', date=utc_today(),
             parking_type='fine', fine_reason='Bus lane', fine_status='pending'))
         db.session.commit()
         u = db.session.get(type(user), user.id)
@@ -88,7 +90,8 @@ def test_widget_v2_fields(app, client, user, auth_headers):
     # F38 fields.
     assert body['due_soon'] >= 1
     assert 'Golf' in body['next_due'] and '(6d)' in body['next_due']
-    assert body['fines_owed'] == '60.00 EUR'
+    # The £60 fine, converted when the profile currency changed to euro (FIX-063).
+    assert body['fines_owed'] == '75.00 EUR'
     assert body['fuel_price'] == 'diesel 1.52 €/L'
 
 
@@ -266,3 +269,144 @@ def test_widget_vehicles_never_leaks_another_users_fleet(
     assert response.status_code == 200
     names = [item['name'] for item in response.get_json()]
     assert 'Not Mine' not in names
+
+
+# FIX-063: outstanding fines are converted to the profile currency, or reported as unknown.
+def _fine(user, vehicle, amount, currency, status):
+    db.session.add(ParkingEntry(user_id=user.id, vehicle_id=vehicle.id, amount=amount, currency=currency, date=utc_today(),
+                                parking_type='fine', fine_reason='Fine', fine_status=status))
+    db.session.commit()
+
+
+def test_widget_fines_follow_the_profile_currency_and_their_own(app, client, user, auth_headers, monkeypatch):
+    rates = {'GBP': 0.8}
+    monkeypatch.setattr('app.services.currency.get_rates_cached', lambda app: rates)
+    key = _api_key(client, user, auth_headers)
+    def owed():
+        return client.get('/api/widget/v1/homepage', headers={'X-API-Key': key}).get_json()['fines_owed']
+    with app.app_context():
+        car = Vehicle(user_id=user.id, name='Fined car')
+        db.session.add(car); db.session.commit()
+        account = db.session.get(User, user.id)
+        account.currency = 'GBP'; db.session.commit()
+        assert owed() == '0.00 GBP'
+
+        _fine(account, car, 60, 'GBP', 'pending')
+        assert owed() == '60.00 GBP'
+
+        account.currency = 'EUR'; db.session.commit()
+        assert owed() == '75.00 EUR'
+
+        _fine(account, car, 10, 'EUR', 'contested')
+        _fine(account, car, 25, 'EUR', 'paid')
+        _fine(account, car, 5, 'EUR', None)
+        assert owed() == '90.00 EUR'
+
+        _fine(account, car, 100, 'JPY', 'pending')
+        assert owed() == 'N/A'
+
+        rates['JPY'] = 100
+        assert owed() == '91.00 EUR'
+
+        car.archived = True; db.session.commit()
+        assert owed() == '0.00 EUR'
+        assert ParkingEntry.query.filter_by(currency='GBP').one().amount == 60
+
+
+# FIX-278: a quote is shown for its own country, and an older or estimated one says so.
+def _widget_price(client, user, auth_headers, country):
+    with client.application.app_context():
+        account = db.session.get(User, user.id)
+        account.country_preference = country
+        db.session.commit()
+    key = _api_key(client, user, auth_headers)
+    return client.get('/api/widget/v1/homepage', headers={'X-API-Key': key}).get_json()['fuel_price']
+
+
+@pytest.fixture
+def real_prices(monkeypatch):
+    """The real price lookup with no cache and no provider answer, in place of the fixed prices above."""
+    import importlib
+    real = importlib.reload(fps)
+    monkeypatch.setattr(real, '_redis_get', lambda country, app: None)
+    monkeypatch.setattr(real, '_fetch_uk_prices', lambda app: None)
+    monkeypatch.setattr(real, '_fetch_eu_prices_for_country', lambda country, app: None)
+    return real
+
+
+@pytest.mark.parametrize('country', ['CA', 'US'])
+def test_a_country_without_published_prices_gets_none(app, client, user, auth_headers, real_prices, country):
+    assert real_prices.get_prices(country, app) is None
+    assert _widget_price(client, user, auth_headers, country) == 'N/A'
+    answer = client.get(f'/api/external/fuel-prices?country={country}', headers=auth_headers(user.id))
+    assert answer.status_code == 404 and answer.get_json()['status'] == 'unsupported'
+
+
+@pytest.mark.parametrize(('quote', 'expected'), [
+    ({'stale': False, 'baseline': False, 'estimated': []}, 'diesel 1.38 £/L'),
+    ({'stale': True, 'baseline': False, 'estimated': [], 'last_update': '2026-12-16'}, 'diesel 1.38 £/L (as of 2026-12-16)'),
+    ({'stale': True, 'baseline': True, 'estimated': [], 'last_update': '2026-02-03'}, 'diesel 1.38 £/L (estimate)'),
+])
+def test_the_widget_says_when_a_quote_is_older_or_estimated(app, client, user, auth_headers, monkeypatch, quote, expected):
+    from app.services import fuel_price_service
+    monkeypatch.setattr(fuel_price_service, 'get_prices',
+                        lambda country, app, force=False: {'diesel': 1.38, 'currency': '£', **quote})
+
+    assert _widget_price(client, user, auth_headers, 'UK') == expected
+
+
+@pytest.mark.parametrize('country', ['UK', 'GB', 'RO'])
+def test_supported_countries_keep_their_own_quote(app, real_prices, country):
+    quote = real_prices.get_prices(country, app)
+
+    assert quote['baseline'] is True
+    assert quote['currency_code'] == real_prices.BASELINE_PRICES[country]['currency_code']
+
+
+# FIX-284: the due count follows the alert window, leaves snoozed work out, and says when it could not be read.
+def _reminders(user_id, vehicle_id, days, **fields):
+    for offset in days:
+        db.session.add(Reminder(user_id=user_id, vehicle_id=vehicle_id, title=f'Check {offset}',
+                                due_date=utc_today() + timedelta(days=offset), **fields))
+    db.session.commit()
+
+
+@pytest.mark.parametrize('window, due', [(7, 1), (14, 2), (30, 3)])
+def test_due_soon_follows_the_alert_window_while_reminders_counts_them_all(
+        app, client, user, auth_headers, window, due):
+    with app.app_context():
+        vehicle = Vehicle(user_id=user.id, name='Golf')
+        db.session.add(vehicle)
+        db.session.commit()
+        _reminders(user.id, vehicle.id, (1, 9, 20))
+        db.session.get(User, user.id).alert_days_before = window
+        db.session.commit()
+    key = _api_key(client, user, auth_headers)
+
+    body = client.get('/api/widget/v1/homepage', headers={'X-API-Key': key}).get_json()
+
+    assert (body['due_soon'], body['reminders'], body['due_available']) == (due, 3, True)
+
+
+def test_a_snoozed_reminder_leaves_due_soon_and_an_overdue_one_leads(app, client, user, auth_headers):
+    with app.app_context():
+        vehicle = Vehicle(user_id=user.id, name='Golf')
+        db.session.add(vehicle)
+        db.session.commit()
+        _reminders(user.id, vehicle.id, (1,), snoozed_until=utc_today() + timedelta(days=3))
+        _reminders(user.id, vehicle.id, (9,))
+        _reminders(user.id, vehicle.id, (-2,))
+    key = _api_key(client, user, auth_headers)
+
+    body = client.get('/api/widget/v1/homepage', headers={'X-API-Key': key}).get_json()
+
+    assert body['due_soon'] == 2 and body['next_due'].startswith('Check -2')
+
+
+def test_a_due_read_that_fails_is_reported_as_unavailable(app, client, user, auth_headers, monkeypatch):
+    monkeypatch.setattr('app.services.due.build_due_items', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('down')))
+    key = _api_key(client, user, auth_headers)
+
+    body = client.get('/api/widget/v1/homepage', headers={'X-API-Key': key}).get_json()
+
+    assert (body['due_soon'], body['next_due'], body['due_available']) == (0, 'None', False)

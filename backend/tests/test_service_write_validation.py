@@ -142,6 +142,9 @@ def test_create_never_lowers_the_vehicle_mileage(app, client, auth_headers):
         assert db.session.get(Vehicle, vehicle_id).current_mileage == 20000
 
 
+SAVED_NEXT_DATE = date(2027, 1, 3)
+
+
 def _existing_entry(app, user_id, vehicle_id):
     with app.app_context():
         entry = ServiceEntry(
@@ -218,15 +221,23 @@ def test_update_recalculates_the_amount_from_labor_and_parts(app, client, auth_h
         assert float(db.session.get(ServiceEntry, entry_id).amount) == 110.0
 
 
-def test_update_clears_a_nullable_date_but_never_the_entry_date(app, client, auth_headers):
+# FIX-102: the entry starts with a saved next date, so a PUT that writes nothing cannot pass.
+@pytest.mark.parametrize('alias', ['next_service_date', 'next_due_date'])
+def test_update_clears_a_nullable_date_but_never_the_entry_date(app, client, auth_headers, alias):
     user_id, vehicle_id = _seed(app)
     entry_id = _existing_entry(app, user_id, vehicle_id)
+    with app.app_context():
+        db.session.get(ServiceEntry, entry_id).next_due_date = SAVED_NEXT_DATE
+        db.session.commit()
+        db.session.expire_all()
+        assert db.session.get(ServiceEntry, entry_id).next_due_date == SAVED_NEXT_DATE
 
     response = client.put(f'/api/services/{entry_id}', headers=auth_headers(user_id),
-                          json={'next_service_date': '', 'date': ''})
+                          json={alias: '', 'date': ''})
 
     assert response.status_code == 200, response.get_json()
     with app.app_context():
+        db.session.expire_all()
         entry = db.session.get(ServiceEntry, entry_id)
         assert entry.next_due_date is None
         assert entry.date == date(2026, 3, 1)        # NOT NULL — never cleared

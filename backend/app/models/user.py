@@ -354,10 +354,9 @@ class User(UserMixin, db.Model):
     
     @property
     def display_name(self):
-        """Return display name."""
-        if self.first_name and self.last_name:
-            return f"{self.first_name} {self.last_name}"
-        return self.username
+        """The saved name parts that exist, joined; the username only when none was saved (FIX-101)."""
+        parts = [part.strip() for part in (self.first_name, self.last_name) if part and part.strip()]
+        return ' '.join(parts) or self.username
 
     @property
     def chosen_currency(self):
@@ -554,18 +553,19 @@ class User(UserMixin, db.Model):
         if include_private:
             data['preferences'] = self.preferences
             # Email notification settings
-            data['notifications_enabled'] = self.notifications_enabled if self.notifications_enabled is not None else True
+            # A notification flag stored as null is off: every job skips it, so the page must not show it on (FIX-141).
+            data['notifications_enabled'] = bool(self.notifications_enabled)
             data['alerts_paused'] = bool(self.alerts_paused)
             data['notification_email'] = self.get_decrypted_notification_email()
             data['notification_email_verified'] = self.notification_email_verified or False
-            data['email_insurance_alerts'] = self.email_insurance_alerts if self.email_insurance_alerts is not None else True
-            data['email_tax_alerts'] = self.email_tax_alerts if self.email_tax_alerts is not None else True
-            data['email_service_alerts'] = self.email_service_alerts if self.email_service_alerts is not None else True
-            data['email_reminder_alerts'] = self.email_reminder_alerts if self.email_reminder_alerts is not None else True
-            data['login_alerts_enabled'] = self.login_alerts_enabled if self.login_alerts_enabled is not None else True
-            data['daily_alerts_enabled'] = self.daily_alerts_enabled if self.daily_alerts_enabled is not None else True
-            data['weekly_report_enabled'] = self.weekly_report_enabled if self.weekly_report_enabled is not None else False
-            data['monthly_report_enabled'] = self.monthly_report_enabled if self.monthly_report_enabled is not None else True
+            data['email_insurance_alerts'] = bool(self.email_insurance_alerts)
+            data['email_tax_alerts'] = bool(self.email_tax_alerts)
+            data['email_service_alerts'] = bool(self.email_service_alerts)
+            data['email_reminder_alerts'] = bool(self.email_reminder_alerts)
+            data['login_alerts_enabled'] = bool(self.login_alerts_enabled)
+            data['daily_alerts_enabled'] = bool(self.daily_alerts_enabled)
+            data['weekly_report_enabled'] = bool(self.weekly_report_enabled)
+            data['monthly_report_enabled'] = bool(self.monthly_report_enabled)
             data['alert_days_before'] = self.alert_days_before or 14
             # Calendar sync settings
             data['calendar_enabled'] = self.calendar_enabled if self.calendar_enabled is not None else False

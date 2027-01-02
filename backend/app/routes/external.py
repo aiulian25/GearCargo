@@ -136,6 +136,17 @@ def _claim_forced_refresh(country):
     return True
 
 
+NOT_FOUND = 404
+LATITUDE_LIMIT = 90
+LONGITUDE_LIMIT = 180
+
+
+def is_coordinate_pair(lat, lon):
+    import math
+    if lat is None or lon is None or not (math.isfinite(lat) and math.isfinite(lon)):
+        return False
+    return abs(lat) <= LATITUDE_LIMIT and abs(lon) <= LONGITUDE_LIMIT
+
 @external_bp.route('/fuel-prices', methods=['GET'])
 @token_required
 def get_fuel_prices(current_user):
@@ -154,7 +165,7 @@ def get_fuel_prices(current_user):
     whether it did. The query-string country and location are the fallbacks,
     and the country's name labels a request that has neither.
     """
-    from app.services.fuel_price_service import EU_COUNTRY_NAMES, get_prices
+    from app.services.fuel_price_service import ESTIMATED_KEY, EU_COUNTRY_NAMES, GRADES, get_prices, supports_country
 
     country = request.args.get('country', 'UK').upper()
     location = request.args.get('location')
@@ -162,11 +173,17 @@ def get_fuel_prices(current_user):
     lon = request.args.get('lon', type=float)
     refresh_requested = request.args.get('force_refresh', 'false').lower() == 'true'
 
-    place = reverse_geocode(lat, lon, current_user.language) if lat and lon else {}
+    # A complete pair in range is looked up; zero is a real axis (FIX-072).
+    place = reverse_geocode(lat, lon, current_user.language) if is_coordinate_pair(lat, lon) else {}
     country = place.get('country') or country
     location = place.get('location') or location or EU_COUNTRY_NAMES.get(country, _DEFAULT_LOCATION_NAME)
 
-    cache_key = f"fuel_prices_{country}"
+    if not supports_country(country):
+        return jsonify({'error': 'No fuel prices are published for this country', 'status': 'unsupported',
+                        'country': country}), NOT_FOUND
+
+    # The version names the answer's shape: entries cached before estimates were named are not reused.
+    cache_key = f"fuel_prices_v2_{country}"
     force_refresh = refresh_requested and _claim_forced_refresh(country)
 
     # On force refresh, invalidate the route-level cache (Redis entry and the
@@ -205,6 +222,8 @@ def get_fuel_prices(current_user):
         },
         'source': prices.get('source', 'EU Weekly Oil Bulletin'),
         'last_update': prices.get('last_update'),
+        # Grades shown from the fixed baseline rather than a publication; all of them for baseline data.
+        'estimated': list(GRADES) if prices.get('baseline') else prices.get(ESTIMATED_KEY, []),
         # F20 — machine-readable freshness markers set by the service.
         'stale': bool(prices.get('stale')),
         'baseline': bool(prices.get('baseline')),

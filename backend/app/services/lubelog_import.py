@@ -16,6 +16,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from app.services import import_budget
 from app.utils.timeutils import utc_today
+from app.services.import_identity import ImportConflict
 
 
 # ──────────────────────────────────────────────
@@ -904,14 +905,21 @@ def import_lubelog_to_gearcargo(user, zip_data, merge_mode='merge', distance_uni
         _fingerprint_media(prepared, media)
         plan = ImportPlan(user, prepared)
         unsupported = mapped.get(UNSUPPORTED_RECURRENCE_KEY)
+        notices = {key: value for key, value in {
+            UNSUPPORTED_RECURRENCE_KEY: unsupported, UNLINKED_POLICY_DOCUMENTS_CODE: unlinked_policies,
+            REMINDER_REPEATS_CODE: reminders_without_repeat}.items() if value}
         if preview:
-            notices = {UNSUPPORTED_RECURRENCE_KEY: unsupported, UNLINKED_POLICY_DOCUMENTS_CODE: unlinked_policies,
-                       REMINDER_REPEATS_CODE: reminders_without_repeat}
-            return {'preview': {**plan.preview, **{key: value for key, value in notices.items() if value}}}
+            return {'preview': {**plan.preview, **notices}}
         if unsupported and unsupported_recurrence != ONE_OFF_DECISION:
             return {'error': UNSUPPORTED_RECURRENCE_ERROR, UNSUPPORTED_RECURRENCE_KEY: unsupported}
-        plan.validate_apply(conflict_policy, preview_token)
-        result = _perform_personal_restore(user, data, prepared, merge_mode, media, zf).get_json()
+        try:
+            plan.validate_apply(conflict_policy, preview_token)
+            result = _perform_personal_restore(user, data, prepared, merge_mode, media, zf).get_json()
+        except ImportConflict as conflict:
+            # The review that replaces a stale one says what the first one said (FIX-049):
+            # without the notices its Apply accepted conversions nobody was shown again.
+            conflict.preview = {**conflict.preview, **notices}
+            raise
         imported = result['imported']
         # Audit C-02: map_to_gearcargo counts the records it drops for a missing vehicle, but reminders
         # reach the loop above and are dropped there.

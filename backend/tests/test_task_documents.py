@@ -289,3 +289,34 @@ def test_migration_keeps_existing_links_and_refuses_to_drop_task_documents(clien
             with pytest.raises(IntegrityError), connection.begin_nested():
                 connection.execute(text(f'UPDATE attachments SET {invalid} WHERE id = :id'),
                                    {'id': receipt['id'], 'task': reminder['id']})
+
+
+# FIX-213: expense rows for tasks list their documents, so the delete dialog can offer to remove them.
+@pytest.mark.parametrize('kind', TASKS)
+@pytest.mark.parametrize('files', [0, 1, 2])
+def test_task_rows_in_expenses_list_their_documents(client, user, auth_headers, kind, files):
+    auth = auth_headers(user.id)
+    vehicle = car(user)
+    key = TASKS[kind]['key']
+    saved = task(client, auth, kind, vehicle)
+    uploaded = {upload(client, auth, **{key: saved['id']}).json['attachment']['id'] for _ in range(files)}
+
+    rows = client.get(f'/api/vehicles/{vehicle.id}/expense-records?category={kind}', headers=auth).json['records']
+    row = next(item for item in rows if item['id'] == saved['id'])
+
+    assert {document['id'] for document in row['attachments']} == uploaded
+    assert row['keeps_documents_on_delete'] is False
+
+
+def test_a_reminder_its_service_keeps_says_so(client, user, auth_headers):
+    from app.models import Reminder
+    auth = auth_headers(user.id)
+    vehicle = car(user)
+    origin = service(user, vehicle)
+    db.session.add(Reminder(user_id=user.id, vehicle_id=vehicle.id, title='Oil change', due_date=origin.date,
+                            maintenance_component='oil_change', source_service_id=origin.id))
+    db.session.commit()
+
+    rows = client.get(f'/api/vehicles/{vehicle.id}/expense-records?category=reminder', headers=auth).json['records']
+
+    assert [row['keeps_documents_on_delete'] for row in rows] == [True]

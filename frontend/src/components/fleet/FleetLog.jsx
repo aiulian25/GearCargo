@@ -37,6 +37,13 @@ export default function FleetLog({ kind, title, addPath, loadPage, empty, render
     try {
       const response = await loadPage(vehicle === ALL_VEHICLES ? null : vehicle, wanted)
       if (request !== newestRequest.current) return
+      // Records removed since the page count was read can leave this page past the end. That is not
+      // an empty history: go to the last page there is (FIX-172).
+      const lastPage = response.data.pages || FIRST_PAGE
+      if (wanted > lastPage && response.data.total > 0) {
+        setPage(lastPage)
+        return
+      }
       setEntries(response.data.entries || [])
       setPageCount(Math.max(FIRST_PAGE, response.data.pages || FIRST_PAGE))
       setLoadFailed(false)

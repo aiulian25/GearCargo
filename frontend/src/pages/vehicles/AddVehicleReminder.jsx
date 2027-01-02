@@ -10,6 +10,7 @@ import { reminderApi, attachmentApi } from '../../services/api'
 import { useTranslation } from '../../contexts/LanguageContext'
 import { normalizeDistanceUnit } from '../../utils/fuelEconomy'
 import ReceiptUpload from '../../components/ReceiptUpload'
+import { isWholeNumberOrBlank, wholeNumber } from '../../utils/wholeNumber'
 
 // SVG Icons
 const Icons = {
@@ -28,6 +29,23 @@ const Icons = {
       <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>
     </svg>
   ),
+}
+
+// FIX-045: a schedule the selector cannot express (daily, every two weeks) is its own choice, so that
+// an edit of something else does not send "does not repeat" in its place.
+const KEEP_SCHEDULE = 'keep'
+const SCHEDULE_LABEL_KEYS = { daily: 'everyNDays', weekly: 'everyNWeeks', monthly: 'everyNMonths', yearly: 'everyNYears' }
+
+function hasScheduleOutsideSelector(entry) {
+  return Boolean(entry?.recurring && entry.frequency && !entry.repeat_interval)
+}
+
+function currentScheduleLabel(entry, t) {
+  const count = entry.frequency_value || 1
+  const isEveryDay = entry.frequency === 'daily' && count === 1
+  if (isEveryDay) return t('addReminder.everyDay')
+  const labelKey = SCHEDULE_LABEL_KEYS[entry.frequency]
+  return labelKey ? t(`addReminder.${labelKey}`, { count }) : t('addReminder.currentSchedule')
 }
 
 export default function AddVehicleReminder() {
@@ -53,7 +71,7 @@ function ReminderForm({ vehicleId, editId, vehicle, entry, mutation }) {
       reminder_type: entry?.reminder_type ?? (rotation ? 'tire_rotation' : ''),
       due_date: entry?.due_date?.split('T')[0] || '',
       due_mileage: entry?.due_mileage ?? (rotation && /^\d+$/.test(threshold) ? threshold : ''),
-      repeat_interval: entry?.repeat_interval || '',
+      repeat_interval: entry?.repeat_interval || (hasScheduleOutsideSelector(entry) ? KEEP_SCHEDULE : ''),
       repeat_mileage: entry?.repeat_mileage ?? '',
       notify_days_before: entry?.notify_days_before ?? 7,
       notify_push: entry?.notify_push ?? true,
@@ -64,7 +82,31 @@ function ReminderForm({ vehicleId, editId, vehicle, entry, mutation }) {
   })
   
   const reminderType = watch('reminder_type')
-  const customTitle = reminderType === 'custom' || reminderType === 'maintenance'
+  // FIX-208: only a reminder kept for a chosen maintenance item may go by mileage alone. For any other
+  // the server keeps the saved date when an edit sends none, so an emptied date looked saved and was not.
+  const mayHaveNoDate = Boolean(entry?.maintenance_component)
+  const reminderTypes = [
+    ...(entry?.reminder_type === 'maintenance' ? [{ value: 'maintenance', label: t('vehicleHealth.maintenance') }] : []),
+    // Chosen in the main Add Reminder form; offered here only for a reminder that already has it.
+    ...(entry?.reminder_type === 'inspection' ? [{ value: 'inspection', label: t('reminders.inspection') }] : []),
+    { value: 'oil_change', label: t('reminderTypes.oilChange') || 'Oil Change' },
+    { value: 'tire_rotation', label: t('reminderTypes.tireRotation') || 'Tire Rotation' },
+    { value: 'brake_inspection', label: t('reminderTypes.brakeInspection') || 'Brake Inspection' },
+    { value: 'air_filter', label: t('reminderTypes.airFilter') || 'Air Filter' },
+    { value: 'timing_belt', label: t('reminderTypes.timingBelt') || 'Timing Belt' },
+    { value: 'mot_inspection', label: t('reminderTypes.motInspection') || 'MOT/Technical Inspection' },
+    { value: 'insurance', label: t('reminderTypes.insurance') || 'Insurance Renewal' },
+    { value: 'road_tax', label: t('reminderTypes.roadTax') || 'Road Tax' },
+    { value: 'service', label: t('reminderTypes.service') || 'Regular Service' },
+    { value: 'custom', label: t('reminderTypes.custom') || 'Custom' },
+  ]
+  const typeLabel = type => reminderTypes.find(item => item.value === type)?.label
+  // A saved reminder keeps the title it has: the field is shown so that it is sent back as it is.
+  const titleIsShown = isEditMode || reminderType === 'custom' || reminderType === 'maintenance'
+  const suggestTitleForType = (event) => {
+    const titleWasTheTypeName = watch('title') === typeLabel(reminderType)
+    if (titleWasTheTypeName) setValue('title', typeLabel(event.target.value) ?? '', { shouldDirty: true })
+  }
 
   const markSaved = useUnsavedChanges(isDirty || receiptFile)
 
@@ -72,22 +114,7 @@ function ReminderForm({ vehicleId, editId, vehicle, entry, mutation }) {
     setIsSubmitting(true)
     setError('')
     
-    // Generate title from reminder type if not custom
-    let title = data.title
-    if (!title || !customTitle) {
-      const typeLabels = {
-        'oil_change': t('reminderTypes.oilChange') || 'Oil Change',
-        'tire_rotation': t('reminderTypes.tireRotation') || 'Tire Rotation',
-        'brake_inspection': t('reminderTypes.brakeInspection') || 'Brake Inspection',
-        'air_filter': t('reminderTypes.airFilter') || 'Air Filter',
-        'timing_belt': t('reminderTypes.timingBelt') || 'Timing Belt',
-        'mot_inspection': t('reminderTypes.motInspection') || 'MOT/Technical Inspection',
-        'insurance': t('reminderTypes.insurance') || 'Insurance Renewal',
-        'road_tax': t('reminderTypes.roadTax') || 'Road Tax',
-        'service': t('reminderTypes.service') || 'Regular Service',
-      }
-      title = typeLabels[data.reminder_type] || data.reminder_type || 'Reminder'
-    }
+    const title = (titleIsShown && data.title) || typeLabel(data.reminder_type) || data.reminder_type
     
     try {
       const payload = {
@@ -96,8 +123,10 @@ function ReminderForm({ vehicleId, editId, vehicle, entry, mutation }) {
         vehicle_id: parseInt(vehicleId),
         ...(entry?.maintenance_component && !data.due_date ? { due_date: null } : {}),
         due_mileage: data.due_mileage === '' || data.due_mileage == null ? null : Number(data.due_mileage),
-        repeat_mileage: data.repeat_mileage ? parseInt(data.repeat_mileage) : null,
+        repeat_mileage: wholeNumber(data.repeat_mileage),
       }
+      // Left out, the server keeps the schedule it has; an empty value stops it.
+      if (data.repeat_interval === KEEP_SCHEDULE) delete payload.repeat_interval
       
       const targetId = editId || savedEntry.current?.id
       let response
@@ -148,24 +177,10 @@ function ReminderForm({ vehicleId, editId, vehicle, entry, mutation }) {
     }
   }
   
-  const reminderTypes = [
-    ...(entry?.reminder_type === 'maintenance' ? [{ value: 'maintenance', label: t('vehicleHealth.maintenance') }] : []),
-    // Chosen in the main Add Reminder form; offered here only for a reminder that already has it.
-    ...(entry?.reminder_type === 'inspection' ? [{ value: 'inspection', label: t('reminders.inspection') }] : []),
-    { value: 'oil_change', label: t('reminderTypes.oilChange') || 'Oil Change' },
-    { value: 'tire_rotation', label: t('reminderTypes.tireRotation') || 'Tire Rotation' },
-    { value: 'brake_inspection', label: t('reminderTypes.brakeInspection') || 'Brake Inspection' },
-    { value: 'air_filter', label: t('reminderTypes.airFilter') || 'Air Filter' },
-    { value: 'timing_belt', label: t('reminderTypes.timingBelt') || 'Timing Belt' },
-    { value: 'mot_inspection', label: t('reminderTypes.motInspection') || 'MOT/Technical Inspection' },
-    { value: 'insurance', label: t('reminderTypes.insurance') || 'Insurance Renewal' },
-    { value: 'road_tax', label: t('reminderTypes.roadTax') || 'Road Tax' },
-    { value: 'service', label: t('reminderTypes.service') || 'Regular Service' },
-    { value: 'custom', label: t('reminderTypes.custom') || 'Custom' },
-  ]
   
   const repeatIntervals = [
     { value: '', label: t('addReminder.noRepeat') || 'Does not repeat' },
+    ...(hasScheduleOutsideSelector(entry) ? [{ value: KEEP_SCHEDULE, label: currentScheduleLabel(entry, t) }] : []),
     { value: '1_week', label: t('reminders.weekly') },
     { value: '1_month', label: t('addReminder.everyMonth') || 'Every month' },
     { value: '3_months', label: t('addReminder.every3Months') || 'Every 3 months' },
@@ -226,7 +241,10 @@ function ReminderForm({ vehicleId, editId, vehicle, entry, mutation }) {
             </label>
             <select 
               id="reminder_type"
-              {...register('reminder_type', { required: t('addReminder.typeRequired') || 'Reminder type is required' })}
+              {...register('reminder_type', {
+                required: t('addReminder.typeRequired') || 'Reminder type is required',
+                onChange: suggestTitleForType,
+              })}
               className="input"
             >
               <option value="">{t('addReminder.selectType') || 'Select reminder type'}</option>
@@ -239,7 +257,7 @@ function ReminderForm({ vehicleId, editId, vehicle, entry, mutation }) {
             )}
           </div>
           
-          {customTitle && (
+          {titleIsShown && (
             <div>
               <label htmlFor="title" className="block text-xs text-(--color-text-muted) mb-1">
                 {t('addReminder.customTitle') || 'Custom Title'} *
@@ -248,7 +266,7 @@ function ReminderForm({ vehicleId, editId, vehicle, entry, mutation }) {
                 id="title"
                 type="text"
                 {...register('title', { 
-                  required: customTitle ? (t('addReminder.titleRequired') || 'Title is required') : false
+                  required: titleIsShown ? (t('addReminder.titleRequired') || 'Title is required') : false
                 })}
                 className="input"
                 placeholder={t('addReminder.titlePlaceholder') || 'Enter reminder title'}
@@ -274,9 +292,10 @@ function ReminderForm({ vehicleId, editId, vehicle, entry, mutation }) {
               <input
                 id="due_date"
                 type="date"
-                {...register('due_date')}
+                {...register('due_date', { required: mayHaveNoDate ? false : t('addReminder.dueDateRequired') })}
                 className="input"
               />
+              {errors.due_date && <p role="alert" className="text-xs text-red-500 mt-1">{errors.due_date.message}</p>}
             </div>
             
             <div>
@@ -294,7 +313,7 @@ function ReminderForm({ vehicleId, editId, vehicle, entry, mutation }) {
           </div>
           
           <p className="text-xs text-(--color-text-muted)">
-            {t('addReminder.dueHint') || 'Set either a date, mileage, or both. The reminder will trigger when either condition is met.'}
+            {mayHaveNoDate ? t('addReminder.dueHint') : t('addReminder.dueHintDated')}
           </p>
         </div>
         
@@ -324,7 +343,10 @@ function ReminderForm({ vehicleId, editId, vehicle, entry, mutation }) {
                 id="repeat_mileage"
                 type="number" inputMode="decimal"
                 {...register('repeat_mileage', { min: { value: 1, message: t('validation.invalidNumber') },
-                  validate: value => !value || (watch('repeat_interval') && watch('due_mileage') !== '') || t('reminderDelivery.intervalRequired') })}
+                  validate: {
+                    whole: value => isWholeNumberOrBlank(value) || t('validation.wholeNumber'),
+                    interval: value => !value || (watch('repeat_interval') && watch('due_mileage') !== '') || t('reminderDelivery.intervalRequired'),
+                  } })}
                 className="input"
                 placeholder={t('addReminder.everyXKm') || 'e.g., 10000'}
               />

@@ -2,7 +2,7 @@
 
 **Keep the P04-B windowed read.** The slowest warm p95 was **142 ms** against a **300 ms** target. Storing the status reduced that to 31 ms, but a distant-history edit took an extra 532 ms, and an older writer could leave a missing status that the current repair command would miss. The experiment stays in tests. There is no application change, schema migration or backfill to deploy.
 
-[Roadmap](../../../PERFORMANCE_AND_FEATURE_ROADMAP.md#p04-c--decide-whether-to-persist-measurement-status) · [Ordered samples](samples.csv) · [Benchmark](../../../backend/tests/benchmark_fuel_status.py) · [Prototype](../../../backend/tests/fuel_status_prototype.py)
+Performance task P04-C · [Ordered samples](samples.csv) · [Benchmark](../../../backend/tests/benchmark_fuel_status.py) · [Prototype](../../../backend/tests/fuel_status_prototype.py)
 
 ## Reading 20 of 10,000 fills
 

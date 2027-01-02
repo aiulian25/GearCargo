@@ -63,6 +63,10 @@ export default function Reminders() {
     }
   }, [])
 
+  // A save can finish after the tab or page changed: its refresh reads what is selected then,
+  // not what was selected when the save began (FIX-082).
+  const selectedView = useRef({ filter, page })
+  useEffect(() => { selectedView.current = { filter, page } }, [filter, page])
   useEffect(() => { loadPage(filter, page) }, [filter, page, loadPage])
 
   const chooseFilter = (next) => {
@@ -71,7 +75,7 @@ export default function Reminders() {
   }
 
   // After a save that succeeded: a failed refresh is a reading problem, shown as one.
-  const refreshAfterSave = () => Promise.all([loadPage(filter, page), refreshStats()])
+  const refreshAfterSave = () => Promise.all([loadPage(selectedView.current.filter, selectedView.current.page), refreshStats()])
 
   const handleComplete = async (id, e, completion = null) => {
     if (e) {

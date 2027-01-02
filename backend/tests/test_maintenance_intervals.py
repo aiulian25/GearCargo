@@ -392,3 +392,52 @@ def test_archive_during_template_preview_preserves_the_whole_vehicle(app, client
     assert restored['revision'] == archived['revision'] + 1
     assert restored['name'] == v.name and restored['current_mileage'] == v.current_mileage
     assert restored['maintenance_intervals'] == settings
+
+
+# FIX-085: the completion odometer is stored as sent when it is a whole number in range, refused otherwise.
+@pytest.mark.parametrize('sent, stored', [
+    (None, None), (0, 0), (1, 1), (1000, 1000), ('1e3', 1000), (9_999_999, 9_999_999), ('', None),
+])
+def test_completion_stores_a_valid_odometer(app, client, user, auth_headers, sent, stored):
+    vehicle = _mk_vehicle(app, user)
+    answer = client.post(f'/api/vehicles/{vehicle.id}/health/actions/complete', headers=auth_headers(user.id),
+                         json={'component': 'general_service', 'mileage': sent})
+    assert answer.status_code == 201, answer.json
+    assert db.session.get(ServiceEntry, answer.json['service_entry_id']).odometer == stored
+
+
+@pytest.mark.parametrize('sent', [-1, 10_000_000, 4.99, '4.99', True, 'ten', [1]])
+def test_completion_refuses_an_invalid_odometer(app, client, user, auth_headers, sent):
+    vehicle = _mk_vehicle(app, user)
+    answer = client.post(f'/api/vehicles/{vehicle.id}/health/actions/complete', headers=auth_headers(user.id),
+                         json={'component': 'general_service', 'mileage': sent})
+    assert answer.status_code == 400 and answer.json['field'] == 'mileage'
+    assert ServiceEntry.query.count() == 0
+
+
+# FIX-182: a service recommendation names its issue, so the client can translate it.
+def test_service_recommendations_carry_their_issue_id(app, client, user, auth_headers):
+    vehicle = _mk_vehicle(app, user)
+    with app.app_context():
+        db.session.add(ServiceEntry(user_id=user.id, vehicle_id=vehicle.id, date=utc_today() - timedelta(days=410),
+                                    title='Service', amount=50, service_type='oil_change'))
+        db.session.commit()
+
+    actions = client.get(f'/api/vehicles/{vehicle.id}/health', headers=auth_headers(user.id)).json['recommended_actions']
+
+    service_actions = [action for action in actions if action['type'] == 'service']
+    assert {'issue_id': 'overdue_service', 'title': 'Service overdue'}.items() <= service_actions[0].items()
+
+
+# FIX-183: the limited-history threshold is a distance, 10,000 km, whatever unit the car reads in.
+@pytest.mark.parametrize('mileage, unit, flagged', [
+    (12000, 'km', True), (7457, 'miles', True), (7457, 'mi', True),
+    (9999, 'km', False), (6213, 'miles', False), (6214, 'miles', True), (6214, 'mi', True),
+    (12000, 'leagues', False),
+])
+def test_limited_history_compares_the_same_distance_in_either_unit(app, client, user, auth_headers, mileage, unit, flagged):
+    vehicle = _mk_vehicle(app, user, current_mileage=mileage, distance_unit=unit)
+
+    health = client.get(f'/api/vehicles/{vehicle.id}/health', headers=auth_headers(user.id)).json
+
+    assert any(issue['id'] == 'few_services' for issue in health['maintenance']['issues']) is flagged

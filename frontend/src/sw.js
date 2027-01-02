@@ -3,6 +3,8 @@
 // so no internal details leak to the browser console in production.
 const log = import.meta.env.DEV ? console.log.bind(console) : () => {}
 
+import { SHARE_REFUSED } from './config/sharedReceipt'
+import { sharedReceiptDestination } from './utils/sharedReceipt'
 import { precacheAndRoute, cleanupOutdatedCaches, createHandlerBoundToURL, matchPrecache } from 'workbox-precaching'
 import { registerRoute, NavigationRoute, setCatchHandler } from 'workbox-routing'
 import { CacheFirst, StaleWhileRevalidate } from 'workbox-strategies'
@@ -23,7 +25,7 @@ import { QUEUE_NAME, isOfflineWrite } from './utils/offlinePolicy'
 import { chargingTarget } from './utils/mutationProtocol'
 import { CHARGING_QUEUE_HEADER, CHARGING_QUEUE_PROBE } from './utils/chargingQueue'
 import { mutationDb, getQueueState, quarantineEntry, quarantineLegacyQueue, durableQueue, resumeEntry, withQueueLock } from './db/mutationQueue'
-import { findClientToFocus, parsePushData, notificationTarget } from './swNotifications'
+import { findClientToFocus, parsePushData, notificationTarget, showTarget } from './swNotifications'
 import { createCsrfTransport } from './utils/csrf'
 
 // ============================================================
@@ -217,8 +219,9 @@ registerRoute(
   ({ url, request }) => url.pathname === '/share-target' && request.method === 'POST',
   async ({ request, event }) => {
     await queueReady()
-    const saved = await privateCache.share(request, event.clientId)
-    return Response.redirect(new URL(saved ? '/share-target' : '/login?share=sign-in-required', self.location.origin), 303)
+    let outcome
+    try { outcome = await privateCache.share(request, event.clientId) } catch { outcome = { refused: SHARE_REFUSED.NOT_KEPT } }
+    return Response.redirect(new URL(sharedReceiptDestination(outcome), self.location.origin), 303)
   },
   'POST',
 )
@@ -288,7 +291,7 @@ self.addEventListener('message', event => {
         await restorePrivateClient(event.data.identity, event.source?.id)
         result = { success: true }
       } else if (type === 'TAKE_SHARED_RECEIPT') {
-        result = { receipt: await privateCache.takeShare(event.source?.id) }
+        result = { receipt: await privateCache.takeShare(event.source?.id, event.data.handle) }
       } else if (type === 'GET_PENDING_SYNC_COUNT') {
         result = await accountQueue.status(event.data.identity)
       } else if (type === 'REVIEW_OFFLINE_QUEUE') {
@@ -347,7 +350,7 @@ self.addEventListener('notificationclick', (event) => {
         // check never matched, so every click opened a duplicate tab.
         const existing = findClientToFocus(clientList, urlToOpen)
         if (existing) {
-          return existing.focus()
+          return showTarget(existing, urlToOpen)
         }
         if (self.clients.openWindow) {
           return self.clients.openWindow(urlToOpen)

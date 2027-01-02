@@ -36,7 +36,8 @@ RECORDS_PATH = 'backup'
 LUBELOG_DATABASE_PATH = 'database'
 JSON_ENCODING = 'utf-8'
 
-NOT_A_ZIP = 'File is not a zip file'
+NOT_A_ZIP = ('This file is not a complete ZIP backup. If it was downloaded, the download may have stopped early: '
+             'download it again and choose the new copy.')
 TOO_MANY_FILES = 'The archive lists more files than an import takes ({limit:,}).'
 MEMBER_TOO_LARGE = 'A file in the archive is too large to import (over {limit:,} MB).'
 MEMBER_TOO_COMPRESSED = 'A file in the archive expands more than {limit:,} times its stored size.'
@@ -47,6 +48,19 @@ NESTED_TOO_DEEPLY = 'The backup data is nested too deeply.'
 TOO_MANY_RECORDS = 'The backup holds more records than one import takes ({limit:,}).'
 LUBELOG_TOO_MANY_DOCUMENTS = 'The LubeLogger database holds more records than one import takes ({limit:,}).'
 LUBELOG_SCAN_TOO_SLOW = 'The LubeLogger database could not be read within {limit:,} seconds.'
+NOT_RESTORABLE = ('This backup could not be restored by an import: {reason} It was not stored or sent, and earlier '
+                  'backups were kept. Export your records as CSV to keep a copy, or remove records you no longer need.')
+NOT_RESTORABLE_CODE = 'not_restorable'
+EXPORT_NOT_RESTORABLE = 'A copy of your data, not a backup an import takes: {reason}'
+
+
+class NotAZipBackup(BackupSchemaError, zipfile.BadZipFile):
+    """A file that is not a readable ZIP. An input problem every selector answers with 400; still a
+    BadZipFile for handlers that look for one. It escaped as a server error from two selectors (FIX-248)."""
+
+
+class NotRestorable(BackupSchemaError):
+    """A backup that the import of this same installation would refuse (FIX-038)."""
 
 
 def open_archive(stream):
@@ -61,12 +75,15 @@ def open_archive(stream):
     except OSError:
         end_record = None
     if not end_record:
-        raise zipfile.BadZipFile(NOT_A_ZIP)
+        raise NotAZipBackup(NOT_A_ZIP, ARCHIVE_PATH)
     listed_files = end_record[zipfile._ECD_ENTRIES_TOTAL]
     file_list_bytes = end_record[zipfile._ECD_SIZE]
     if listed_files > MAX_ARCHIVE_MEMBERS or file_list_bytes > MAX_CENTRAL_DIRECTORY_BYTES:
         raise BackupSchemaError(TOO_MANY_FILES.format(limit=MAX_ARCHIVE_MEMBERS), ARCHIVE_PATH)
-    archive = zipfile.ZipFile(stream)
+    try:
+        archive = zipfile.ZipFile(stream)
+    except zipfile.BadZipFile as damaged:
+        raise NotAZipBackup(NOT_A_ZIP, ARCHIVE_PATH) from damaged
     try:
         _check_members(archive.infolist())
     except BaseException:
@@ -119,16 +136,35 @@ def read_member(archive, name, limit, path):
 
 def load_json(raw, path):
     """Parse an import's JSON document, refused before parsing when it is too large or holds too many values."""
-    if len(raw) > MAX_JSON_DOCUMENT_BYTES:
-        raise BackupSchemaError(FILE_TOO_LARGE.format(limit=MAX_JSON_DOCUMENT_BYTES // MEGABYTE), path)
-    if _most_values(raw) > MAX_JSON_VALUES:
-        raise BackupSchemaError(TOO_MANY_VALUES.format(limit=MAX_JSON_VALUES), path)
+    _check_document_size(raw, path)
     try:
         document = json.loads(raw.decode(JSON_ENCODING))
     except RecursionError:
         raise BackupSchemaError(NESTED_TOO_DEEPLY, path) from None
     _check_nesting(document, path)
     return document
+
+
+def _check_document_size(raw, path):
+    if len(raw) > MAX_JSON_DOCUMENT_BYTES:
+        raise BackupSchemaError(FILE_TOO_LARGE.format(limit=MAX_JSON_DOCUMENT_BYTES // MEGABYTE), path)
+    if _most_values(raw) > MAX_JSON_VALUES:
+        raise BackupSchemaError(TOO_MANY_VALUES.format(limit=MAX_JSON_VALUES), path)
+
+
+def import_refusal(data, raw):
+    """Why an import would refuse this backup document, given as data and as the bytes written, or None.
+
+    A writer asks before it counts a backup as made: one that cannot be read back is no recovery point,
+    and storing it would rotate away backups that can.
+    """
+    try:
+        _check_document_size(raw, RECORDS_PATH)
+        _check_nesting(data, RECORDS_PATH)
+        check_record_count(data)
+    except BackupSchemaError as refusal:
+        return str(refusal)
+    return None
 
 
 def _most_values(raw):

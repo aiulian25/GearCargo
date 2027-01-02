@@ -6,9 +6,11 @@ import { mutationOptions } from '../utils/mutationProtocol'
 const A = { owner_id: 1, owner_key: 'a'.repeat(64), generation: '1'.repeat(64) }
 const B = { owner_id: 2, owner_key: 'b'.repeat(64), generation: '2'.repeat(64) }
 const original = new Blob(['%PDF-original-receipt'], { type: 'application/pdf' })
+// The revision of the expense or policy as the server acknowledged it when the draft was saved.
+const ACKNOWLEDGED_REVISION = 41
 function harness(extra = {}) {
   const rows = [{ id: 'draft', ownerKey: A.owner_key, identity: A, bindingRevision: 'bound', version: 'v1',
-    createdAt: 100000, parentId: 12, resource: 'fuel', vehicleId: 3, status: 'pending', name: 'receipt.pdf',
+    createdAt: 100000, parentId: 12, parentRevision: ACKNOWLEDGED_REVISION, resource: 'fuel', vehicleId: 3, status: 'pending', name: 'receipt.pdf',
     blob: original, size: original.size, uploadKey: 'original-upload-operation', linkKey: 'original-link-operation', ...extra }]
   let state = { identity: A, revision: 'bound' }, now = 100001, parent = true
   const complete = vi.fn(async row => { rows.splice(rows.findIndex(x => x.id === row.id), 1) })
@@ -18,7 +20,7 @@ function harness(extra = {}) {
     complete, remove: complete,
   }
   const fetchFn = vi.fn(async req => new Response(JSON.stringify(req.method === 'POST'
-    ? { attachment: { id: 8, revision: 1 } } : req.method === 'GET' ? { id: 8, vehicle_id: 3, entry_id: null, revision: 2 }
+    ? { attachment: { id: 8, revision: 1 } } : req.method === 'GET' ? { id: 8, vehicle_id: 3, entry_id: null, revision: 2, link_checks_parent_revision: true }
       : { attachment: { id: 8, entry_id: 12, vehicle_id: 3 }, insurance_id: 12 }), { status: req.method === 'POST' ? 201 : 200 }))
   const getIdentity = vi.fn(async () => state.identity)
   const manager = createReceiptQueue({ store, getState: async () => state, getIdentity, fetchFn, origin: 'https://test.invalid', now: () => now })
@@ -35,7 +37,7 @@ it('uploads original bytes once, then links using its own persisted operation an
   expect(calls[0].headers.get('Idempotency-Key')).toBe('original-upload-operation')
   expect(calls[2].headers.get('Idempotency-Key')).toBe('original-link-operation')
   expect(calls[2].headers.get('If-Match')).toBe('"2"')
-  expect(await calls[2].json()).toEqual({ entry_id: 12, category: 'receipt' })
+  expect(await calls[2].json()).toEqual({ entry_id: 12, category: 'receipt', parent_revision: ACKNOWLEDGED_REVISION })
 })
 it.each([413, 500])('HTTP %s retains the Blob and operation key', async status => {
   const h = harness()
@@ -104,7 +106,7 @@ it('retention and a removed parent retain files until explicit removal', async (
 it('insurance links use a typed parent instead of a colliding expense ID', async () => {
   const h = harness({ resource: 'insurance' })
   await h.manager.replay(Infinity)
-  expect(await h.fetchFn.mock.lastCall[0].json()).toEqual({ insurance_id: 12, category: 'insurance_document' })
+  expect(await h.fetchFn.mock.lastCall[0].json()).toEqual({ insurance_id: 12, category: 'insurance_document', parent_revision: ACKNOWLEDGED_REVISION })
 })
 it('rejects stale recovery commands and cross-vehicle uploaded files', async () => {
   const h = harness({ attachmentId: 8 })
@@ -206,4 +208,57 @@ it.each([null, { type: 'fuel' }, { id: 13 }, { vehicle_id: 4 }, { attachments: [
   await expect(h.manager.review(A, { type: 'retry', id: row.id, version: row.version })).rejects.toThrow()
   await h.manager.replay(Infinity)
   expect(h.fetchFn).toHaveBeenCalledOnce()
+})
+
+// FIX-264: the link is for the parent as it was acknowledged, or it waits for a person.
+it('holds a draft that carries no parent revision, as one queued by an earlier version does', async () => {
+  const h = harness({ parentRevision: undefined })
+  await h.manager.replay(Infinity)
+  expect(h.rows[0]).toMatchObject({ status: 'parent_conflict', blob: original })
+  expect(h.fetchFn).not.toHaveBeenCalled()
+  expect(h.complete).not.toHaveBeenCalled()
+})
+it('holds the upload when the server does not check the parent revision, as an older server after a rollback', async () => {
+  const h = harness()
+  const current = h.fetchFn.getMockImplementation()
+  h.fetchFn.mockImplementation(async req => (req.method === 'GET'
+    ? new Response(JSON.stringify({ id: 8, vehicle_id: 3, entry_id: null, revision: 2 }), { status: 200 }) : current(req)))
+  await h.manager.replay(Infinity)
+  expect(h.rows[0]).toMatchObject({ status: 'parent_conflict', attachmentId: 8, blob: original })
+  expect(h.fetchFn.mock.calls.map(([req]) => req.method)).toEqual(['POST', 'GET'])
+})
+it.each(['fuel', 'insurance'])('keeps the file and asks when the %s parent changed since it was acknowledged', async resource => {
+  const h = harness({ resource })
+  const current = h.fetchFn.getMockImplementation()
+  h.fetchFn.mockImplementation(async req => (req.method === 'PUT'
+    ? new Response(JSON.stringify({ error: 'changed', code: 'RECEIPT_PARENT_CHANGED' }), { status: 409 }) : current(req)))
+  await h.manager.replay(Infinity)
+  expect(h.rows[0]).toMatchObject({ status: 'parent_conflict', attachmentId: 8, blob: original })
+  expect(h.complete).not.toHaveBeenCalled()
+  h.advance(60000)
+  await h.manager.replay(Infinity)
+  expect(h.fetchFn.mock.calls.filter(([req]) => req.method === 'PUT')).toHaveLength(1)
+})
+
+// FIX-268: the budget for starting requests is checked between the stages of one receipt too.
+const STAGE_MILLISECONDS = 1850
+it('stops between stages when the budget runs out and finishes with one upload and one link', async () => {
+  const h = harness()
+  const answer = h.fetchFn.getMockImplementation()
+  h.fetchFn.mockImplementation(async req => { h.advance(STAGE_MILLISECONDS); return answer(req) })
+  const methods = () => h.fetchFn.mock.calls.map(([req]) => req.method)
+  const budget = () => 100001 + h.fetchFn.mock.calls.length * STAGE_MILLISECONDS + STAGE_MILLISECONDS
+
+  await h.manager.replay(budget())
+  expect(methods()).toEqual(['POST'])
+  expect(h.rows[0]).toMatchObject({ status: 'pending', attachmentId: 8, blob: original })
+
+  await h.manager.replay(budget())
+  expect(methods()).toEqual(['POST', 'GET'])
+  expect(h.rows[0]).toMatchObject({ status: 'pending', linkRevision: 2 })
+
+  await h.manager.replay(budget())
+  expect(methods()).toEqual(['POST', 'GET', 'PUT'])
+  expect(h.rows).toHaveLength(0)
+  expect(h.complete).toHaveBeenCalledOnce()
 })

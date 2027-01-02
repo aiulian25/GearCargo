@@ -9,6 +9,7 @@ import { useAuth } from '../../contexts/AuthContext'
 import { useLanguage, useCurrency } from '../../contexts/LanguageContext'
 import MaintenanceIntervals from '../../components/vehicles/MaintenanceIntervals'
 import { hasDistances, intervalFields, intervalOverrides } from '../../utils/maintenanceIntervals'
+import { isWholeNumberOrBlank, wholeNumber, withoutFraction } from '../../utils/wholeNumber'
 
 export default function AddVehicle() {
   const { user } = useAuth()
@@ -79,14 +80,14 @@ export default function AddVehicle() {
         ...data,
         purchase_price: data.purchase_price === '' ? null : Number(data.purchase_price),
         purchase_date: data.purchase_date || null,
-        year: parseInt(data.year),
-        current_mileage: data.current_mileage ? parseInt(data.current_mileage) : 0,
+        year: wholeNumber(data.year),
+        current_mileage: wholeNumber(data.current_mileage) ?? 0,
         tank_capacity: data.tank_capacity ? parseFloat(data.tank_capacity) : null,
-        engine_cc: data.engine_cc ? parseInt(data.engine_cc) : null,
-        vehicle_height_cm: data.vehicle_height_cm ? parseInt(data.vehicle_height_cm) : null,
-        vehicle_width_cm: data.vehicle_width_cm ? parseInt(data.vehicle_width_cm) : null,
-        vehicle_length_cm: data.vehicle_length_cm ? parseInt(data.vehicle_length_cm) : null,
-        vehicle_weight_kg: data.vehicle_weight_kg ? parseInt(data.vehicle_weight_kg) : null,
+        engine_cc: withoutFraction(data.engine_cc),
+        vehicle_height_cm: withoutFraction(data.vehicle_height_cm),
+        vehicle_width_cm: withoutFraction(data.vehicle_width_cm),
+        vehicle_length_cm: withoutFraction(data.vehicle_length_cm),
+        vehicle_weight_kg: withoutFraction(data.vehicle_weight_kg),
         distance_unit: distanceUnit,
       }
       // A retry after a failed photo is an update of the created vehicle.
@@ -180,6 +181,8 @@ export default function AddVehicle() {
       </div>
       
       <form onSubmit={submitVehicle} className="p-4 space-y-4">
+        {/* Edits typed while the save is on its way would be lost when the page moves on (FIX-163). */}
+        <fieldset disabled={isSubmitting} className="contents space-y-4">
         {error && (
           <div role="alert" className="bg-red-500/10 border border-red-500/20 text-red-500 px-4 py-3 rounded-xl text-sm">
             {error}
@@ -249,7 +252,8 @@ export default function AddVehicle() {
               type="number" inputMode="decimal"
               {...register('year', { 
                 min: { value: 1900, message: t('vehicles.invalidYear') },
-                max: { value: new Date().getFullYear() + 1, message: t('vehicles.invalidYear') }
+                max: { value: new Date().getFullYear() + 1, message: t('vehicles.invalidYear') },
+                validate: value => isWholeNumberOrBlank(value) || t('validation.wholeNumber'),
               })}
               className="input"
               placeholder="2024"
@@ -302,10 +306,15 @@ export default function AddVehicle() {
             <input
               id="current_mileage"
               type="number" inputMode="decimal"
-              {...register('current_mileage', { min: 0 })}
+              {...register('current_mileage', {
+                min: 0, validate: value => isWholeNumberOrBlank(value) || t('validation.wholeNumber'),
+              })}
               className="input"
               placeholder="0"
             />
+            {errors.current_mileage?.message && (
+              <p className="text-xs text-red-500 mt-1">{errors.current_mileage.message}</p>
+            )}
           </div>
         </div>
         
@@ -535,6 +544,7 @@ export default function AddVehicle() {
             </div>
           </div>
         </details>
+        </fieldset>
       </form>
     </div>
   )

@@ -109,3 +109,28 @@ def test_header_has_the_same_owner_and_missing_record_rules(client, auth_headers
         header = client.get(url + '?view=header', headers=headers)
         assert full.status_code == header.status_code == 404
         assert full.json == header.json == {'error': 'Vehicle not found'}
+
+
+# FIX-184: the documented header fields are exactly those returned, active or archived, capability on or off.
+def _documented_header_fields():
+    from pathlib import Path
+    import re
+    text = (Path(__file__).resolve().parents[2] / 'docs' / 'VEHICLE_HEADERS.md').read_text()
+    contract = text[text.index('The response is a flat object'):text.index('The header skips')]
+    rows = [line for line in contract.splitlines() if line.startswith('| ') and not line.startswith('| Purpose')]
+    return {field for row in rows for field in re.findall(r'`([a-z_]+)`', row.split('|')[2])}
+
+
+@pytest.mark.parametrize('archived', [False, True])
+@pytest.mark.parametrize('charging', [True, False])
+def test_the_documented_header_fields_are_the_returned_ones(app, client, auth_headers, garage, archived, charging):
+    owner, _, car, _ = garage
+    with app.app_context():
+        db.session.get(Vehicle, car).archived = archived
+        db.session.commit()
+    app.config['CHARGING_WRITES_ENABLED'] = charging
+
+    header = client.get(f'/api/vehicles/{car}?view=header', headers=auth_headers(owner)).json
+
+    assert set(header) == _documented_header_fields()
+    assert len(header) == 15 and header['charging_writes_enabled'] is charging and header['archived'] is archived

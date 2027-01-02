@@ -73,7 +73,7 @@ references. A regression test requires a policy review when new FKs are added.
 | Admin activity JSON `created_user_id`, `target_user_id`, `deleted_user_id` | Keep | Scrub target identifiers/email and description; keep the administrator's audit event |
 | Vehicle photos, thumbnails and account avatars | Queue the selected original and both available thumbnail sizes | Also queue avatars, including superseded files in the account avatar directory |
 | Redis session/location/device/2FA and email attempt keys | Keep | Retry removal scoped to deleted account; never purge another account's keys |
-| Personal backups in the [backup mirror](BACKUP_MIRROR.md) | Keep | Once the account's local backups are gone, retry removal of its mirror folder until the mirror is reachable. The mirror would copy back a local file that is still pending |
+| Personal backups in the [backup mirror](BACKUP_MIRROR.md) | Keep | Once the account's local backups are gone, retry removal of its mirror folder until the mirror folder that received the copies is mounted again. The task names that folder; a different folder is never emptied. The mirror would copy back a local file that is still pending |
 
 Removing a single push subscription, outside those two flows, keeps the account's
 notification history and clears `notification_logs.subscription_id` on the rows
@@ -163,6 +163,14 @@ permissions, storage or Redis connectivity, then retry. For changed files or
 reused account identifiers, review the task and surviving ownership first; do
 not blindly delete the file or task. No failed task is a reason to retry the
 original account/vehicle deletion without checking its committed state.
+
+A mirror removal waits, with these values in `deletion_tasks.last_error`:
+
+| Value | Meaning | What to do |
+|---|---|---|
+| `OSError` | The mirror is switched off or not mounted | Mount the folder that received the copies and set `BACKUP_MIRROR_FOLDER` to it |
+| `MirrorDestinationChanged` | Another folder is mounted than the one the copies went to | Mount the original folder again. If it no longer exists, the copies are gone with it: delete the task row |
+| `MirrorDestinationUnknown` | The task was queued by an earlier release, or before the mirror's first run, and names no folder | Look in the mirror for the folder with the deleted account's number, check that it is not a folder of another installation, remove it by hand, then delete the task row |
 
 ## Migration and deployment
 

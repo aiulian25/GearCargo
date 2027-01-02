@@ -51,9 +51,9 @@ class ConsumableEntry(Entry):
     # Sentinel for the daily check_consumables_due job: set True once we have
     # pushed a "due for replacement" notification, so an item is never notified
     # twice for the same replace crossing. Internal — not exposed in to_dict().
-    replace_notified = db.Column(db.Boolean, default=False)
+    replace_notified = db.Column(db.Boolean, default=False, nullable=False, server_default=db.false())
     # F2: set once we've pushed a "warranty expiring soon" notification.
-    warranty_notified = db.Column(db.Boolean, default=False)
+    warranty_notified = db.Column(db.Boolean, default=False, nullable=False, server_default=db.false())
 
     __mapper_args__ = {
         'polymorphic_identity': 'consumable'

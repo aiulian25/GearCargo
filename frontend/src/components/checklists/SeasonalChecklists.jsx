@@ -11,6 +11,8 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useTranslation } from '../../contexts/LanguageContext'
 import { checklistApi } from '../../services/api'
+import { BAD_REQUEST } from '../../config/httpStatus'
+import toast from 'react-hot-toast'
 import VehicleInspections from './VehicleInspections'
 
 // SVG Icons
@@ -196,8 +198,10 @@ function ChecklistCard({ checklist, onToggleItem, onReset, onDismiss, onAddItem,
     if (!label || addingItem) return
     setAddingItem(true)
     try {
-      await onAddItem(checklist.id, label)
-      setNewItemLabel('')
+      // Only an accepted item clears the box, and only the text that was sent: a refusal kept nothing
+      // and a slow save wiped what was typed meanwhile (FIX-084).
+      const added = await onAddItem(checklist.id, label)
+      if (added) setNewItemLabel(current => (current.trim() === label ? '' : current))
     } finally {
       setAddingItem(false)
     }
@@ -488,13 +492,26 @@ export default function SeasonalChecklists({ compact = false, showOnlyInSeason =
   }
 
   // F54 — add a custom item, then refetch so the new row (with its server id) appears
+  // True once the server accepted the item. The list is then read again without the loading screen, so
+  // the checklists and their boxes stay in place; a failed read says so and keeps what is shown.
   const handleAddItem = async (checklistId, label) => {
     try {
       await checklistApi.addChecklistItem(checklistId, label)
-      await fetchChecklists()
     } catch (err) {
       console.error('Failed to add checklist item:', err)
+      const refused = err.response?.status === BAD_REQUEST
+      toast.error(t(refused ? 'seasonalChecklists.addItemRefused' : 'seasonalChecklists.addItemFailed'))
+      return false
     }
+    try {
+      const response = await checklistApi.getChecklists()
+      if (!Array.isArray(response.data?.checklists)) throw new Error('Missing checklists')
+      setChecklists(response.data.checklists)
+    } catch (err) {
+      console.error('Failed to refresh checklists:', err)
+      toast.error(t('seasonalChecklists.addItemRefreshFailed'))
+    }
+    return true
   }
 
   // F54 — remove a custom item (optimistic)

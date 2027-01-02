@@ -127,21 +127,53 @@ export default function BackupSettings({ isAdmin = false }) {
   const chargingCsvSupported = typeof status?.charging_writes_enabled === 'boolean'
   const chargingImportDisabled = importReview?.csvType === 'charging' && !status?.charging_writes_enabled
 
-  const reviewImport = async (submit, selectedCsvType) => {
+  // FIX-236: the number of the latest selection. A preview that answers late, for a file the person
+  // has since replaced or cancelled, must not become the review that Apply sends.
+  const latestSelection = useRef(0)
+  const retireSelection = () => { latestSelection.current += 1 }
+  const isSuperseded = (selection) => selection !== latestSelection.current
+
+  const discardReview = () => {
+    retireSelection()
+    setImportReview(null)
+  }
+
+  // Apply sends what was reviewed, so a change to what a review depends on ends the review.
+  // The CSV type is the exception: the review names its type and keeps it, whatever the selector says.
+  const changingImportOption = (setValue) => (value) => {
+    discardReview()
+    setValue(value)
+  }
+
+  const reviewImport = async (submit, fileName, selectedCsvType) => {
+    retireSelection()
+    const selection = latestSelection.current
     setImportResult(null)
     setRestoreFailure(null)
     setImportReview(null)
-    const response = await submit({ preview: true, source_label: sourceLabel })
-    setImportReview({ submit, sourceLabel, preview: response.data.preview, csvType: selectedCsvType })
+    let response
+    try {
+      response = await submit({ preview: true, source_label: sourceLabel })
+    } catch (error) {
+      if (isSuperseded(selection)) return
+      throw error
+    }
+    if (isSuperseded(selection)) return
+    setImportReview({ submit, sourceLabel, fileName, preview: response.data.preview, csvType: selectedCsvType })
   }
 
+  // Each request is built from the selection alone. Written into one shared form, an answer given
+  // for one review (accepting one-off payments) was sent again with the review that replaced it.
   const reviewUpload = (formData, apiMethod) => reviewImport((options) => {
-    for (const [key, value] of Object.entries(options)) formData.set(key, String(value))
-    return apiMethod(formData)
-  }, formData.get('type'))
+    const request = new FormData()
+    for (const [key, value] of formData.entries()) request.append(key, value)
+    for (const [key, value] of Object.entries(options)) request.set(key, String(value))
+    return apiMethod(request)
+  }, formData.get('file')?.name, formData.get('type'))
 
   const applyImport = async () => {
     if (!importReview || applyingImport || chargingImportDisabled) return
+    const selection = latestSelection.current
     setApplyingImport(true)
     try {
       const response = await importReview.submit({
@@ -155,8 +187,8 @@ export default function BackupSettings({ isAdmin = false }) {
       setImportReview(null)
       await loadBackupStatus()
     } catch (error) {
-      if (error.response?.data?.preview) {
-        setImportReview(previous => ({ ...previous, preview: error.response.data.preview }))
+      if (error.response?.data?.preview && !isSuperseded(selection)) {
+        setImportReview(previous => previous && { ...previous, preview: error.response.data.preview })
       }
       setRestoreFailure(error.response?.data?.recovery || null)
       toast.error(error.response?.data?.code === 'CHARGING_DISABLED' ? t('chargingForm.disabled')
@@ -278,10 +310,27 @@ export default function BackupSettings({ isAdmin = false }) {
     loadBackupStatus()
   }, [])
   
+  // FIX-244: the page of stored backups on screen. A reload after an action asks for the same
+  // page; the server answers with the last one when that page no longer exists.
+  const backupsPage = useRef(1)
+
+  const showBackupsPage = async (page) => {
+    try {
+      const response = await backupApi.getStatus(page)
+      const { available_backups, backups_page, backups_pages, total_backup_count } = response.data
+      backupsPage.current = backups_page
+      // Only the list: the settings on screen may hold changes that are not saved yet.
+      setStatus((shown) => ({ ...shown, available_backups, backups_page, backups_pages, total_backup_count }))
+    } catch {
+      toast.error(t('backup.loadFailed') || 'Failed to load backup settings')
+    }
+  }
+
   const loadBackupStatus = async () => {
     try {
       setLoading(true)
-      const response = await backupApi.getStatus()
+      const response = await backupApi.getStatus(backupsPage.current)
+      backupsPage.current = response.data.backups_page ?? 1
       setStatus(response.data)
       
       if (response.data.schedule) {
@@ -519,7 +568,7 @@ export default function BackupSettings({ isAdmin = false }) {
     const validTypes = ['.json', '.zip', '.gcb']
     const hasValidExtension = validTypes.some(ext => file.name.toLowerCase().endsWith(ext))
     if (!hasValidExtension) {
-      toast.error(t('backup.invalidFileType') || 'Please select a JSON or ZIP file')
+      toast.error(t('backup.invalidFileType'))
       event.target.value = ''
       return
     }
@@ -633,7 +682,7 @@ export default function BackupSettings({ isAdmin = false }) {
     setRestoreFailure(null)
     try {
       setImporting(true)
-      await reviewImport(options => backupApi.restoreFromStorage(filename, 'merge', { ...options, passphrase: restorePassphrase }))
+      await reviewImport(options => backupApi.restoreFromStorage(filename, 'merge', { ...options, passphrase: restorePassphrase }), filename)
     } catch (error) {
       setRestoreFailure(error.response?.data?.recovery || null)
       toast.error(error.response?.data?.error || t('backup.restoreFailed') || 'Failed to restore backup')
@@ -666,7 +715,7 @@ export default function BackupSettings({ isAdmin = false }) {
     if (!file) return
 
     if (!['.zip', '.gcb'].some(ext => file.name.toLowerCase().endsWith(ext))) {
-      toast.error(t('backup.invalidZipFile') || 'Please select a .zip backup file')
+      toast.error(t('backup.invalidZipFile'))
       event.target.value = ''
       return
     }
@@ -719,7 +768,7 @@ export default function BackupSettings({ isAdmin = false }) {
       await reviewImport(options => backupApi.restoreFromExternal(
         filename, activeDestination?.external_url, activeDestination?.external_api_key || null,
         activeDestination?.external_path, 'merge', { ...options, passphrase: restorePassphrase }
-      ))
+      ), filename)
     } catch (error) {
       setRestoreFailure(error.response?.data?.recovery || null)
       toast.error(error.response?.data?.error || 'Failed to restore from external')
@@ -819,12 +868,13 @@ export default function BackupSettings({ isAdmin = false }) {
       
       <RestoreProgress active={importing || restoringExternal || applyingImport} failure={restoreFailure} />
       <ImportReview preview={importReview?.preview} csvType={importReview?.csvType} chargingDisabled={chargingImportDisabled}
-        busy={applyingImport} onApply={applyImport} onCancel={() => { setImportReview(null); setRestorePassphrase('') }} />
+        fileName={importReview?.fileName} sourceLabel={importReview?.sourceLabel}
+        busy={applyingImport} onApply={applyImport} onCancel={() => { discardReview(); setRestorePassphrase('') }} />
       <section className="card p-4 space-y-2">
         <label className="block text-sm font-medium">
           {t('backup.importReview.sourceLabel')}
           <input className="input mt-1" value={sourceLabel} maxLength={100}
-            onChange={event => setSourceLabel(event.target.value)} />
+            onChange={event => changingImportOption(setSourceLabel)(event.target.value)} />
         </label>
         <p className="text-xs text-(--color-text-muted)">{t('backup.importReview.sourceHint')}</p>
       </section>
@@ -942,7 +992,7 @@ export default function BackupSettings({ isAdmin = false }) {
         <div className="mb-3 space-y-2">
           <label className="block text-xs font-medium">
             {t('backup.sourceVolume')}
-            <select className="input mt-1" value={sourceVolumeUnit} onChange={event => setSourceVolumeUnit(event.target.value)}>
+            <select className="input mt-1" value={sourceVolumeUnit} onChange={event => changingImportOption(setSourceVolumeUnit)(event.target.value)}>
               <option value="">{t('backup.chooseSourceVolume')}</option>
               <option value="liters">{t('common.liters')}</option>
               <option value="us_gallons">{t('units.gallonsUs')}</option>
@@ -951,7 +1001,7 @@ export default function BackupSettings({ isAdmin = false }) {
           </label>
           <label className="block text-xs font-medium">
             {t('backup.sourceDistance')}
-            <select className="input mt-1" value={sourceDistanceUnit} onChange={event => setSourceDistanceUnit(event.target.value)}>
+            <select className="input mt-1" value={sourceDistanceUnit} onChange={event => changingImportOption(setSourceDistanceUnit)(event.target.value)}>
               <option value="">{t('backup.fromSourceSettings')}</option>
               <option value="km">{t('backup.km')}</option>
               <option value="miles">{t('backup.miles')}</option>
@@ -970,7 +1020,7 @@ export default function BackupSettings({ isAdmin = false }) {
               <button
                 key={unit}
                 type="button"
-                onClick={() => setLubelogDistanceUnit(unit)}
+                onClick={() => changingImportOption(setLubelogDistanceUnit)(unit)}
                 className={`py-2 px-3 rounded-lg text-sm font-medium transition-all ${
                   lubelogDistanceUnit === unit
                     ? 'bg-(--color-accent) text-white'
@@ -1747,6 +1797,21 @@ export default function BackupSettings({ isAdmin = false }) {
                   </div>
                 ))}
               </div>
+              {status.backups_pages > 1 && (
+                <nav aria-label={t('backup.storedBackupsPages')} className="flex items-center justify-between pt-3">
+                  <button type="button" className="btn btn-secondary btn-sm" disabled={status.backups_page <= 1}
+                    onClick={() => showBackupsPage(status.backups_page - 1)}>
+                    {t('common.previous')}
+                  </button>
+                  <span className="text-2xs text-(--color-text-muted)">
+                    {t('backup.storedBackupsPage', { page: status.backups_page, pages: status.backups_pages })}
+                  </span>
+                  <button type="button" className="btn btn-secondary btn-sm" disabled={status.backups_page >= status.backups_pages}
+                    onClick={() => showBackupsPage(status.backups_page + 1)}>
+                    {t('common.next')}
+                  </button>
+                </nav>
+              )}
             </div>
           )}
         </div>

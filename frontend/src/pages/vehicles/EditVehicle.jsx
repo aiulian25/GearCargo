@@ -9,6 +9,7 @@ import { useLanguage, useCurrency } from '../../contexts/LanguageContext'
 import VehiclePhoto from '../../components/vehicles/VehiclePhoto'
 import MaintenanceIntervals from '../../components/vehicles/MaintenanceIntervals'
 import { hasDistances, intervalFields, intervalOverrides } from '../../utils/maintenanceIntervals'
+import { isWholeNumberOrBlank, wholeNumber, withoutFraction } from '../../utils/wholeNumber'
 
 export default function EditVehicle() {
   const { id } = useParams()
@@ -58,7 +59,7 @@ function EditVehicleForm({ id }) {
           name: vehicle.name || '',
           make: vehicle.make || '',
           model: vehicle.model || '',
-          year: vehicle.year || new Date().getFullYear(),
+          year: vehicle.year ?? '',
           license_plate: vehicle.license_plate || '',
           vin: vehicle.vin || '',
           fuel_type: vehicle.fuel_type || 'petrol',
@@ -145,14 +146,14 @@ function EditVehicleForm({ id }) {
     try {
       const payload = {
         ...data,
-        year: parseInt(data.year),
-        current_mileage: data.current_mileage ? parseInt(data.current_mileage) : 0,
+        year: wholeNumber(data.year),
+        current_mileage: wholeNumber(data.current_mileage) ?? 0,
         tank_capacity: data.tank_capacity ? parseFloat(data.tank_capacity) : null,
-        engine_cc: data.engine_cc ? parseInt(data.engine_cc) : null,
-        vehicle_height_cm: data.vehicle_height_cm ? parseInt(data.vehicle_height_cm) : null,
-        vehicle_width_cm: data.vehicle_width_cm ? parseInt(data.vehicle_width_cm) : null,
-        vehicle_length_cm: data.vehicle_length_cm ? parseInt(data.vehicle_length_cm) : null,
-        vehicle_weight_kg: data.vehicle_weight_kg ? parseInt(data.vehicle_weight_kg) : null,
+        engine_cc: withoutFraction(data.engine_cc),
+        vehicle_height_cm: withoutFraction(data.vehicle_height_cm),
+        vehicle_width_cm: withoutFraction(data.vehicle_width_cm),
+        vehicle_length_cm: withoutFraction(data.vehicle_length_cm),
+        vehicle_weight_kg: withoutFraction(data.vehicle_weight_kg),
         drivetrain: data.drivetrain || null,
         purchase_date: data.purchase_date || null,
         purchase_currency: data.purchase_currency || null,
@@ -286,6 +287,8 @@ function EditVehicleForm({ id }) {
       </div>
       
       <form onSubmit={submit} className="p-4 space-y-4">
+        {/* Edits typed while the save is on its way would be lost when the page moves on (FIX-163). */}
+        <fieldset disabled={isSubmitting} className="contents space-y-4">
         {(!storedVehicle || error) && (
           <div role="alert" className="bg-red-500/10 border border-red-500/20 text-red-500 px-4 py-3 rounded-xl text-sm">
             {storedVehicle ? error : t('vehicles.loadFailed')}
@@ -415,11 +418,15 @@ function EditVehicleForm({ id }) {
                 type="number" inputMode="decimal"
                 {...register('year', { 
                   min: { value: 1900, message: t('vehicles.invalidYear') },
-                  max: { value: new Date().getFullYear() + 1, message: t('vehicles.invalidYear') }
+                  max: { value: new Date().getFullYear() + 1, message: t('vehicles.invalidYear') },
+                  validate: value => isWholeNumberOrBlank(value) || t('validation.wholeNumber'),
                 })}
                 className="input"
                 placeholder="2024"
               />
+              {errors.year?.message && (
+                <p className="text-xs text-red-500 mt-1">{errors.year.message}</p>
+              )}
             </div>
             
             <div>
@@ -486,10 +493,15 @@ function EditVehicleForm({ id }) {
               <input
                 id="current_mileage"
                 type="number" inputMode="decimal"
-                {...register('current_mileage', { min: 0 })}
+                {...register('current_mileage', {
+                  min: 0, validate: value => isWholeNumberOrBlank(value) || t('validation.wholeNumber'),
+                })}
                 className="input"
                 placeholder="0"
               />
+              {errors.current_mileage?.message && (
+                <p className="text-xs text-red-500 mt-1">{errors.current_mileage.message}</p>
+              )}
             </div>
             
             <div>
@@ -659,6 +671,7 @@ function EditVehicleForm({ id }) {
           register={register} setValue={setValue} errors={errors} dirty={dirtyFields.intervals}
           templateApplied={templateApplied} setTemplateApplied={setTemplateApplied}
           supportsExclusions={supportsExclusions} archived={storedVehicle?.archived} />
+        </fieldset>
       </form>
     </div>
   )

@@ -5,8 +5,12 @@ name: Publish image
 # never build. linux/amd64 only.
 #
 # Triggers: every push to main (publishes :main + the commit SHA), version tags
-# v* (the release: :X.Y.Z, :X.Y and :latest), manual dispatch, and a weekly
-# schedule. :latest only ever carries a release.
+# v* (the release: :X.Y.Z and :X.Y), manual dispatch, and a weekly schedule.
+# :latest is moved in a job of its own, one at a time, and only to the newest
+# stable release (vX.Y.Z): an older or a preview tag never becomes the default.
+#
+# Every run first resolves the commit it will build and requires a successful CI
+# run for that commit, whatever started it; the build uses that commit.
 #
 # DOCK-02: the weekly scheduled run rebuilds the newest release and republishes
 # :latest, :X.Y.Z and :X.Y WITHOUT the layer cache (see no-cache below) so the
@@ -37,42 +41,42 @@ permissions:
 
 jobs:
   verify-ci:
-    name: Require a green CI run for this commit
-    # A scheduled or manual run rebuilds a commit that already published; only
-    # a push (branch or tag) can carry new code, so only a push is gated. CI
-    # and this workflow start together on a push, so this waits for CI's
-    # verdict rather than racing it.
-    if: github.event_name == 'push'
+    name: Require a green CI run for the commit being published
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.target.outputs.tag }}
+      sha: ${{ steps.target.outputs.sha }}
+      newest: ${{ steps.target.outputs.newest }}
     env:
       GH_TOKEN: ${{ github.token }}
       CI_WAIT_SECONDS: 12600   # 3.5 h; the SQLite and Postgres passes took 2 h 9 min for 1.15.0
+      CI_MISSING_RUN_GRACE_SECONDS: 600   # a push starts CI at the same moment; any other run already has one
     steps:
-      - name: Wait for CI on this commit and require success
-        run: |
-          deadline=$((SECONDS + CI_WAIT_SECONDS))
-          while :; do
-            result=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow CI \
-                       --commit "$GITHUB_SHA" --limit 1 \
-                       --json status,conclusion --jq '.[0] | "\(.status) \(.conclusion)"')
-            case "$result" in
-              "completed success") echo "CI succeeded for $GITHUB_SHA"; exit 0 ;;
-              "completed "*)       echo "CI finished with: $result"; exit 1 ;;
-              "")                  echo "No CI run for $GITHUB_SHA yet" ;;
-              *)                   echo "CI is $result" ;;
-            esac
-            [ "$SECONDS" -lt "$deadline" ] || { echo "Timed out waiting for CI"; exit 1; }
-            sleep 60
-          done
+      # The scripts only; the commit being published is checked out by the publish job.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Choose the commit and the release to build
+        id: target
+        # A v* tag builds that release and the weekly rebuild the newest stable one;
+        # anything else builds the commit it was started on and has no release tag.
+        run: .github/scripts/publish-target.sh target | tee -a "$GITHUB_OUTPUT"
+
+      - name: Wait for CI on that commit and require success
+        env:
+          TARGET_SHA: ${{ steps.target.outputs.sha }}
+        run: .github/scripts/require-ci.sh "$TARGET_SHA"
 
   publish:
     name: Build & push single image (amd64)
+    # Runs only when the gate passed: a skipped or failed gate publishes nothing.
     needs: verify-ci
-    # Runs when the gate passed, or when it was skipped (schedule / dispatch).
-    if: always() && (needs.verify-ci.result == 'success' || needs.verify-ci.result == 'skipped')
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ needs.verify-ci.outputs.tag }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ needs.verify-ci.outputs.sha }}
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to GHCR
@@ -82,27 +86,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Choose the release to build
-        id: release
-        # A v* tag push builds that release and the weekly rebuild checks out the newest one;
-        # anything else builds the pushed commit and has no release tag.
-        run: |
-          tag=""
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-            tag="$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||' \
-                     | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
-            git fetch --depth=1 origin "refs/tags/$tag:refs/tags/$tag"
-            git checkout --detach "$tag"
-          elif [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == v* ]]; then
-            tag="$GITHUB_REF_NAME"
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
       - name: Compute build metadata
         id: buildmeta
-        env:
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
           echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           # APP_VERSION: the release being built, else the frontend package.json
@@ -119,11 +104,10 @@ jobs:
           images: ghcr.io/${{ github.repository_owner }}/gearcargo
           flavor: latest=false
           tags: |
-            type=raw,value=latest,enable=${{ steps.release.outputs.tag != '' }}
             type=raw,value=main,enable=${{ github.event_name != 'schedule' && github.ref == 'refs/heads/main' }}
             type=sha,format=short,enable=${{ github.event_name != 'schedule' }}
-            type=semver,pattern={{version}},value=${{ steps.release.outputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ steps.release.outputs.tag }}
+            type=semver,pattern={{version}},value=${{ needs.verify-ci.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.verify-ci.outputs.tag }}
 
       # Built and tested before anything is pushed: 1.10.0 was published although it
       # could not open the database of an existing installation.
@@ -138,7 +122,7 @@ jobs:
           # Build metadata baked into the image → surfaced at /api/app-version so
           # the PWA can detect newer builds (feature vs weekly security rebuild).
           build-args: |
-            GIT_SHA=${{ steps.release.outputs.sha }}
+            GIT_SHA=${{ needs.verify-ci.outputs.sha }}
             BUILD_DATE=${{ steps.buildmeta.outputs.date }}
             APP_VERSION=${{ steps.buildmeta.outputs.version }}
           # Always re-pull the base image so a newer base is picked up promptly.
@@ -164,9 +148,44 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            GIT_SHA=${{ steps.release.outputs.sha }}
+            GIT_SHA=${{ needs.verify-ci.outputs.sha }}
             BUILD_DATE=${{ steps.buildmeta.outputs.date }}
             APP_VERSION=${{ steps.buildmeta.outputs.version }}
           # Still write the (freshly patched) layers back so the next push build
           # starts from a patched base.
           cache-to: type=gha,mode=max
+
+  promote-latest:
+    name: Point :latest at the newest stable release
+    needs: [verify-ci, publish]
+    # The scripts come from this run's own ref, not from the commit that was built.
+    if: needs.verify-ci.outputs.newest == 'true'
+    runs-on: ubuntu-latest
+    # One at a time across every run of this workflow, and never cancelled half-way:
+    # two releases finishing in either order leave :latest on the newer one.
+    concurrency:
+      group: publish-latest
+      cancel-in-progress: false
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/gearcargo
+      RELEASE_TAG: ${{ needs.verify-ci.outputs.tag }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Move :latest if this is still the newest stable release
+        # Checked again here, inside the queue: a newer release may have been tagged since the build.
+        run: |
+          newest="$(.github/scripts/publish-target.sh newest-stable)"
+          if [[ "$RELEASE_TAG" != "$newest" ]]; then
+            echo "$RELEASE_TAG is no longer the newest stable release ($newest); :latest is left alone."
+            exit 0
+          fi
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE:${RELEASE_TAG#v}"

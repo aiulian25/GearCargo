@@ -390,6 +390,8 @@ def test_system_archive_occurrence_is_atomic_and_retry_safe(tmp_path, failure):
     if failure == 'archive':
         archive = binaries / 'tar'
         archive.write_text('#!/bin/sh\n/usr/bin/tar "$@"\nexit 1\n'); archive.chmod(0o755)
+    for media in ('attachments', 'uploads'):
+        (tmp_path / media).mkdir()
     environment = {**os.environ, 'PATH': str(binaries)+':/usr/bin:/bin', 'BACKUP_OCCURRENCE': '20280101_030000',
         'BACKUP_ROOT': str(tmp_path/'archives'), 'ATTACHMENTS_DIR': str(tmp_path/'attachments'),
         'UPLOADS_DIR': str(tmp_path/'uploads'), 'KEEP_LAST': '7'}
@@ -521,3 +523,129 @@ def test_lost_database_execution_lock_fences_stale_process(scheduler_processes):
     assert first.wait(timeout=20) == 0, log.read_text()
     assert '"ran": false' in log.read_text()
     assert_one_generation(policy_id)
+
+
+# FIX-109: the scheduler makes its rows under the restore guard, never while a restore holds the database.
+def unseeded(app, callback=lambda app: None, **options):
+    app.config['PROCESS_ROLE'] = 'scheduler'
+    return {'fixture': JobDefinition('fixture', callback, **{'seconds': 60, 'start_after': -1, **options})}
+
+
+def job_rows(app):
+    with app.app_context():
+        db.session.remove()
+        return {row.job_name: row.next_due_at for row in JobRun.query.all()}
+
+
+def test_starting_the_scheduler_writes_no_rows(app, monkeypatch):
+    import app.services as services
+    from app.services.scheduler_registry import job_definitions
+    app.config['PROCESS_ROLE'] = 'scheduler'
+    registered = []
+    monkeypatch.setattr(services.scheduler, 'init_app', lambda app: None)
+    monkeypatch.setattr(services.scheduler, 'add_job', lambda **job: registered.append(job['id']))
+    monkeypatch.setattr(services.scheduler, 'start', lambda: None)
+
+    services.init_scheduler(app)
+
+    assert job_rows(app) == {}
+    assert sorted(registered) == sorted(job_definitions(app))
+
+
+def test_a_poll_waits_for_a_restore_and_then_makes_its_row_once(app):
+    import threading
+    from app.services import restore_transaction as tx
+    calls = []
+    jobs = unseeded(app, lambda app: calls.append('ran'))
+    with app.app_context(), tx.activity_guard(exclusive=True):
+        poll = threading.Thread(target=run_due_job, args=(app, 'fixture', jobs))
+        poll.start()
+        poll.join(timeout=1)
+        assert poll.is_alive() and calls == []
+        with db.engine.connect() as connection:
+            assert connection.execute(text('SELECT count(*) FROM scheduled_job_runs')).scalar_one() == 0
+    poll.join(timeout=20)
+
+    assert not poll.is_alive() and calls == ['ran']
+    assert list(job_rows(app)) == ['fixture']
+
+
+def test_a_poll_refuses_while_a_restore_awaits_recovery_and_seeds_after_it(app):
+    from app.services import restore_transaction as tx
+    jobs = unseeded(app)
+    with app.app_context():
+        journal_path = tx.state_root() / 'active.json'
+        tx.atomic_json(journal_path, {'version': 999, 'id': 'a' * 32, 'phase': 'unknown'})
+
+    with pytest.raises(tx.RestoreBusy):
+        run_due_job(app, 'fixture', jobs)
+    assert job_rows(app) == {}
+
+    journal_path.unlink()
+    assert run_due_job(app, 'fixture', jobs)
+    assert list(job_rows(app)) == ['fixture']
+
+
+def test_a_restarted_scheduler_keeps_the_due_time_a_job_already_has(app):
+    jobs = unseeded(app, start_after=3600)
+    assert not run_due_job(app, 'fixture', jobs)
+    first_due = job_rows(app)['fixture']
+    app.extensions.pop('seeded_scheduler_jobs')  # what a new scheduler process starts with
+
+    assert not run_due_job(app, 'fixture', unseeded(app, start_after=7200))
+
+    assert job_rows(app) == {'fixture': first_due}
+
+
+# FIX-131: a transport that logs an error for one item does not count against the delivery job.
+def due_again():
+    with db.engine.begin() as connection:
+        connection.execute(update(ScheduledEffect).where(ScheduledEffect.status.in_(['pending', 'retry']))
+                           .values(next_attempt_at=datetime(2000, 1, 1)))
+        connection.execute(update(JobRun).where(JobRun.job_name == 'scheduled_deliveries').values(next_due_at=datetime(2000, 1, 1)))
+
+
+def test_temporary_transport_errors_leave_the_delivery_job_running(app, user, monkeypatch):
+    from app.services.scheduled_effects import enqueue_effect, process_scheduled_effects
+    user_id = user.id
+    jobs = definition(app, lambda app: enqueue_effect('push', user_id, 'one', {'title': 'First'}))
+    assert run_due_job(app, 'fixture', jobs)
+    mail_server = {'accepts': False, 'attempts': 0}
+
+    def transport(*_):
+        mail_server['attempts'] += 1
+        if not mail_server['accepts']:
+            app.logger.error('SMTP 451: try again later')
+        return mail_server['accepts']
+
+    monkeypatch.setattr('app.services.scheduled_effects.deliver', transport)
+    delivery = definition(app, process_scheduled_effects, name='scheduled_deliveries')
+    for _ in range(6):
+        due_again()
+        assert run_due_job(app, 'scheduled_deliveries', delivery)
+    db.session.expire_all()
+    job = db.session.get(JobRun, 'scheduled_deliveries')
+    assert (job.status, job.last_error, mail_server['attempts']) == ('idle', None, 6)
+    assert (ScheduledEffect.query.one().status, ScheduledEffect.query.one().attempts) == ('retry', 6)
+
+    mail_server['accepts'] = True
+    due_again()
+    assert run_due_job(app, 'scheduled_deliveries', delivery)
+
+    db.session.expire_all()
+    assert ScheduledEffect.query.one().status == 'sent' and mail_server['attempts'] == 7
+
+
+def test_an_error_outside_a_delivery_still_fails_the_delivery_job(app, user, monkeypatch):
+    from app.services.scheduled_effects import process_scheduled_effects
+
+    def poll_that_fails(app):
+        process_scheduled_effects(app)
+        app.logger.error('the poll itself went wrong')
+
+    delivery = definition(app, poll_that_fails, name='scheduled_deliveries')
+
+    assert not run_due_job(app, 'scheduled_deliveries', delivery)
+
+    db.session.expire_all()
+    assert db.session.get(JobRun, 'scheduled_deliveries').status == 'retry'

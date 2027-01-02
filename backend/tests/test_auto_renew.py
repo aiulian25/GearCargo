@@ -122,3 +122,62 @@ def test_editing_renewed_policy_clears_confirm_flag(app, client, user, auth_head
                       headers=auth_headers(user.id))
     assert resp.status_code == 200
     assert resp.get_json()['policy']['renewed_from_id'] is None
+
+
+# FIX-051: a policy cannot be deleted while its automatic renewal still awaits confirmation.
+import pytest
+
+
+@pytest.fixture
+def context(app):
+    with app.app_context():
+        yield
+
+
+def _renewed_policy(app, monkeypatch):
+    import app.routes.push as push_mod
+    monkeypatch.setattr(push_mod, 'send_push_to_user', lambda *args, **kwargs: 1)
+    owner = _mk_user('r9@example.com', 'ren9')
+    vehicle = _mk_vehicle(owner.id)
+    old = _mk_policy(owner.id, vehicle.id, utc_today() - timedelta(days=400), utc_today() - timedelta(days=35))
+    ids = owner.id, old.id
+    process_auto_renew_insurance(app)
+    db.session.remove()
+    return (*ids, InsurancePolicy.query.filter_by(renewed_from_id=ids[1]).one().id)
+
+
+def _delete(client, auth_headers, owner_id, policy_id, query=''):
+    revision = db.session.get(InsurancePolicy, policy_id).revision
+    db.session.remove()
+    from tests.test_mutation_retries import operation
+    return client.delete(f'/api/insurance/{policy_id}{query}', headers=operation(auth_headers(owner_id), revision))
+
+
+def test_deleting_a_policy_before_its_renewal_is_confirmed_is_refused_and_changes_nothing(app, context, client, auth_headers, monkeypatch):
+    owner_id, old_id, renewal_id = _renewed_policy(app, monkeypatch)
+
+    for query in ('', '?documents=delete'):
+        refused = _delete(client, auth_headers, owner_id, old_id, query)
+        assert refused.status_code == 409, refused.get_json()
+        assert (refused.get_json()['code'], refused.get_json()['renewal_id']) == ('RENEWAL_UNCONFIRMED', renewal_id)
+        assert refused.get_json()['message_key'] == 'insurance.confirmRenewalBeforeDelete'
+
+    db.session.remove()
+    assert db.session.get(InsurancePolicy, old_id) is not None
+    assert db.session.get(InsurancePolicy, renewal_id).renewed_from_id == old_id
+
+
+def test_once_the_renewal_is_confirmed_the_old_policy_can_be_deleted(app, context, client, auth_headers, monkeypatch):
+    owner_id, old_id, renewal_id = _renewed_policy(app, monkeypatch)
+    revision = db.session.get(InsurancePolicy, renewal_id).revision
+    db.session.remove()
+    from tests.test_mutation_retries import operation
+    confirmed = client.put(f'/api/insurance/{renewal_id}', json={'premium': 550},
+                           headers=operation(auth_headers(owner_id), revision))
+    assert confirmed.status_code == 200, confirmed.get_json()
+
+    deleted = _delete(client, auth_headers, owner_id, old_id)
+
+    assert deleted.status_code == 200, deleted.get_json()
+    db.session.remove()
+    assert db.session.get(InsurancePolicy, old_id) is None and db.session.get(InsurancePolicy, renewal_id) is not None

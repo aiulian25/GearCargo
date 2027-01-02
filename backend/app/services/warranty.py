@@ -48,6 +48,32 @@ def _label(entry, source_type):
     return str(token).replace('_', ' ').strip().capitalize()
 
 
+STATUS_FUTURE = 'future'
+STATUS_UNKNOWN = 'unknown'
+STATUS_ACTIVE = 'active'
+STATUS_EXPIRED = 'expired'
+
+
+def _status(*, has_started, days_left, distance_is_limited, km_left):
+    """Where a warranty stands. "Whichever comes first": every limit it has must still hold.
+
+    FIX-212: coverage of work dated later counted as active before the work was done, and a
+    distance limit that could not be worked out, for want of a reading, was treated as no limit.
+    Neither is known to be in force: one has not started, the other cannot be confirmed.
+    """
+    if not has_started:
+        return STATUS_FUTURE
+    time_is_limited = days_left is not None
+    if time_is_limited and days_left < 0:
+        return STATUS_EXPIRED
+    distance_is_known = km_left is not None
+    if distance_is_limited and distance_is_known and km_left <= 0:
+        return STATUS_EXPIRED
+    if distance_is_limited and not distance_is_known:
+        return STATUS_UNKNOWN
+    return STATUS_ACTIVE if time_is_limited or distance_is_limited else STATUS_UNKNOWN
+
+
 def compute_item(entry, source_type, current_mileage=None, today=None):
     """Return a ledger dict for one entry, or None if it carries no warranty.
 
@@ -76,20 +102,10 @@ def compute_item(entry, source_type, current_mileage=None, today=None):
     if warranty_km and ref_odo is not None and current_mileage is not None:
         km_left = int(warranty_km) - (int(current_mileage) - int(ref_odo))
 
-    has_time = expires_on is not None
-    has_km = km_left is not None
-    time_ok = days_left is not None and days_left >= 0
-    km_ok = km_left is not None and km_left > 0
-
-    # "Whichever comes first": both limits must still hold when both are defined.
-    if has_time and has_km:
-        in_force = time_ok and km_ok
-    elif has_time:
-        in_force = time_ok
-    elif has_km:
-        in_force = km_ok
-    else:
-        in_force = False
+    starts_on = _base_date(entry, source_type)
+    status = _status(has_started=starts_on is None or starts_on <= today, days_left=days_left,
+                     distance_is_limited=bool(warranty_km), km_left=km_left)
+    in_force = status == STATUS_ACTIVE
 
     return {
         'id': entry.id,
@@ -104,6 +120,7 @@ def compute_item(entry, source_type, current_mileage=None, today=None):
         'days_left': days_left,
         'warranty_km': int(warranty_km) if warranty_km else None,
         'km_left': km_left,
+        'status': status,
         'in_force': in_force,
     }
 
@@ -139,14 +156,14 @@ def db_or(*clauses):
     return db.or_(*clauses)
 
 
-def build_vehicle_warranties(vehicle, today=None):
-    """In-force warranty items for one vehicle, soonest-to-expire first."""
+def build_vehicle_warranties(vehicle, today=None, status=STATUS_ACTIVE):
+    """The warranty items of one vehicle that stand at `status` (in force by default), soonest-to-expire first."""
     today = today or utc_today()
     items = []
     for entry, source_type in _warranty_entries(vehicle.id):
         item = compute_item(entry, source_type,
                             current_mileage=vehicle.current_mileage, today=today)
-        if item and item['in_force']:
+        if item and item['status'] == status:
             items.append(item)
     # Soonest expiry first; km-only items (days_left None) sort last.
     items.sort(key=lambda x: (x['days_left'] is None, x['days_left'] if x['days_left'] is not None else 0))

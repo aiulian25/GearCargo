@@ -166,7 +166,8 @@ class Vehicle(db.Model):
             'vehicle_height_cm': self.vehicle_height_cm,
             'vehicle_length_cm': self.vehicle_length_cm,
             'vehicle_width_cm': self.vehicle_width_cm,
-            'monthly_budget': float(self.monthly_budget) if self.monthly_budget else None,
+            # Zero is a budget; only an unset one is null (FIX-068).
+            'monthly_budget': float(self.monthly_budget) if self.monthly_budget is not None else None,
             'photo': photo_url,
             'photo_url': photo_url,
             'photo_thumbnails': signed_thumbnails(self.photo),

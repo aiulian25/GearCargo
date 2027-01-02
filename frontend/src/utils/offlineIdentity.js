@@ -1,5 +1,6 @@
 import { getQueueState, suspendQueueIdentity } from '../db/mutationQueue'
 import { fetchOfflineIdentity } from '../swAccountQueue'
+import { ACKNOWLEDGEMENT_TIMEOUT_CODE } from '../config/offlineStorage'
 import { sameIdentity } from './offlinePolicy'
 import { migratePrivateStorage, purgePrivateStorage, privateSessionValid, bindPrivateSession, clearPrivatePageStorage } from './privateStorage'
 
@@ -20,7 +21,7 @@ export function workerMessage(type, data = {}, worker = navigator.serviceWorker?
     }
     const timer = setTimeout(() => {
       const error = new Error('Offline storage did not acknowledge the change. Reload online and try again.')
-      error.code = 'OFFLINE_ACK_TIMEOUT'
+      error.code = ACKNOWLEDGEMENT_TIMEOUT_CODE
       finish(error)
     }, 15000)
     channel.port1.onmessage = event => event.data?.error

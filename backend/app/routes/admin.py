@@ -2,9 +2,12 @@
 GearCargo - Admin Routes
 """
 
+import contextlib
+import hashlib
+import os
 from datetime import datetime, timedelta, timezone
 from flask import Blueprint, request, jsonify, current_app
-from sqlalchemy import func, desc
+from sqlalchemy import func, desc, null
 from sqlalchemy.exc import IntegrityError
 
 from app import db
@@ -13,7 +16,7 @@ from app.utils.entryparse import (
     invalid_field_response,
     parse_optional_int,
 )
-from app.models import User, Vehicle, Entry, Backup, ActivityLog, BlockedIP, BlockedDevice
+from app.models import User, Vehicle, Entry, ActivityLog, BlockedIP, BlockedDevice
 from app.routes.auth import admin_required, invalidate_user_sessions, MIN_PASSWORD_LENGTH, _identity_field_error
 from app.routes.backup import format_file_size
 from app.services import account_storage, attachment_files
@@ -173,10 +176,11 @@ def create_user(current_user):
     except InvalidFieldError as invalid:
         payload, status = invalid_field_response(invalid)
         return jsonify(payload), status
-    if vehicle_limit is None or vehicle_limit == 0:
-        vehicle_limit = None  # Unlimited
-    else:
-        vehicle_limit = max(1, vehicle_limit)
+    # Zero or blank means unlimited and is stored as NULL, as an update does; only a limit left out
+    # takes the default of ten. A plain None let that default turn "unlimited" into ten (FIX-132).
+    chosen_limit = {}
+    if 'vehicle_limit' in data:
+        chosen_limit['vehicle_limit'] = max(1, vehicle_limit) if vehicle_limit else null()
 
     # Create new user
     user = User(
@@ -186,7 +190,7 @@ def create_user(current_user):
         last_name=last_name,
         is_admin=bool(data.get('is_admin', False)),
         is_active=bool(data.get('is_active', True)),
-        vehicle_limit=vehicle_limit
+        **chosen_limit,
     )
     user.set_password(data['password'])
     user.must_change_password = True  # S25: admin-set passwords are temporary; force change on first login
@@ -361,6 +365,21 @@ def delete_user(current_user, user_id):
     return jsonify({'message': 'User deleted', 'cleanup': finish_cleanup(operation_id)})
 
 
+CALENDAR_DATE_LENGTH = len('2026-01-01')
+
+
+def _is_calendar_date(value):
+    return len(value) == CALENDAR_DATE_LENGTH
+
+
+def _log_instant(value):
+    """An ISO date or timestamp as the naive UTC instant the log stores; a date is its UTC midnight."""
+    instant = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    if instant.tzinfo:
+        instant = instant.astimezone(timezone.utc).replace(tzinfo=None)
+    return instant
+
+
 @admin_bp.route('/logs', methods=['GET'])
 @admin_required
 def get_logs(current_user):
@@ -376,6 +395,7 @@ def get_logs(current_user):
     success = request.args.get('success')
     start_date = request.args.get('start_date')
     end_date = request.args.get('end_date')
+    end_before = request.args.get('end_before')
     search = request.args.get('search', '')
     country = request.args.get('country')
     
@@ -396,19 +416,18 @@ def get_logs(current_user):
         success_bool = success.lower() in ('true', '1', 'yes')
         query = query.filter(ActivityLog.success == success_bool)
     
-    if start_date:
-        try:
-            start = datetime.fromisoformat(start_date.replace('Z', '+00:00'))
-            query = query.filter(ActivityLog.created_at >= start)
-        except Exception:
-            pass
-    
-    if end_date:
-        try:
-            end = datetime.fromisoformat(end_date.replace('Z', '+00:00'))
-            query = query.filter(ActivityLog.created_at <= end)
-        except Exception:
-            pass
+    # A date alone is a whole UTC day, the zone the log is stored in, so an end date includes all of
+    # that day; it was read as its first instant (FIX-095). Timestamps keep their meaning, and
+    # `end_before` is an exclusive instant, used by the panel to ask for days in its own zone.
+    with contextlib.suppress(ValueError):
+        if start_date:
+            query = query.filter(ActivityLog.created_at >= _log_instant(start_date))
+        if end_date and _is_calendar_date(end_date):
+            query = query.filter(ActivityLog.created_at < _log_instant(end_date) + timedelta(days=1))
+        elif end_date:
+            query = query.filter(ActivityLog.created_at <= _log_instant(end_date))
+        if end_before:
+            query = query.filter(ActivityLog.created_at < _log_instant(end_before))
     
     if country:
         query = query.filter(ActivityLog.country_code == country.upper())
@@ -473,132 +492,116 @@ def get_logs(current_user):
     })
 
 
+ACTIVITY_LOG_RETENTION_DAYS = 90
+CLEANUP_PREVIEW_MESSAGE = 'Preview of items to clean'
+CLEANUP_DONE_MESSAGE = 'Cleanup completed successfully'
+CLEANUP_INCOMPLETE_MESSAGE = 'Cleanup finished, but some files could not be removed. Run it again.'
+CLEANUP_CHANGED_MESSAGE = 'The files to clean changed since the preview. Review the new preview.'
+CLEANUP_CHANGED_CODE = 'CLEANUP_PREVIEW_CHANGED'
+
+
+def _selection(sizes):
+    """Names the exact files a preview showed, so a run removes those or nothing (FIX-097)."""
+    listed = '\n'.join(f'{path}\t{size}' for path, size in sorted(sizes.items()))
+    return hashlib.sha256(listed.encode()).hexdigest()
+
+
+def _sizes(paths):
+    """The size of each file that is there to be measured."""
+    sizes = {}
+    for path in paths:
+        with contextlib.suppress(OSError):
+            sizes[path] = os.path.getsize(path)
+    return sizes
+
+
+def _remove_files(sizes):
+    """Remove the files; returns (removed, bytes freed, failed).
+
+    A file that is already gone is neither. A file that could not be removed stays on disk
+    without a record, so the next cleanup finds it again.
+    """
+    removed = freed = failed = 0
+    for path, size in sizes.items():
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            failed += 1
+            continue
+        removed += 1
+        freed += size
+    return removed, freed, failed
+
+
+def _cleanup_item(kind, label, count, size, failed=0):
+    return {'type': kind, 'label': label, 'count': count, 'size': size, 'failed': failed}
+
+
 @admin_bp.route('/maintenance/cleanup', methods=['POST'])
 @admin_required
 def run_cleanup(current_user):
-    """Run maintenance cleanup tasks."""
-    from datetime import datetime
-    import os
-    
-    data = request.get_json() or {}
-    preview_only = data.get('preview', False)
-    
-    # Configuration for cleanup
-    backup_retention_days = 30
-    activity_log_retention_days = 90
-    
-    cutoff_backups = datetime.now(timezone.utc) - timedelta(days=backup_retention_days)
-    cutoff_logs = datetime.now(timezone.utc) - timedelta(days=activity_log_retention_days)
-    
+    """Preview maintenance cleanup, or run it and report what was actually removed."""
+    body = request.get_json(silent=True) or {}
+    preview_only = body.get('preview', False)
+
+    # Personal backups are not maintenance work: each account's own retention removes them
+    # (backup_retention.apply_retention), keeping the newest copy and copies still being delivered.
+    old_logs = ActivityLog.query.filter(
+        ActivityLog.created_at < datetime.now(timezone.utc) - timedelta(days=ACTIVITY_LOG_RETENTION_DAYS))
+    # A3: the CONFIGURED attachments folder, never one derived from the process cwd.
+    attachments_dir = current_app.config.get('UPLOAD_FOLDER', '/app/volumes/attachments')
+    orphan_sizes = _sizes(attachment_files.orphaned_files(attachments_dir))
+    selection = _selection(orphan_sizes)
+    # Files to remove are the reviewed ones: a run without that preview, or after the orphans
+    # changed (even to others of the same count and size), removes nothing and shows the new list.
+    reviewed = preview_only or body.get('selection') == selection
+
+    if preview_only or not reviewed:
+        logs_item = _cleanup_item('old_activity_logs', 'Old activity logs (>90 days)', old_logs.count(), 0)
+        orphans_item = _cleanup_item('orphaned_attachments', 'Orphaned attachment files',
+                                     len(orphan_sizes), sum(orphan_sizes.values()))
+    else:
+        deleted_logs = old_logs.delete()
+        # Before any file goes: a commit that fails must not leave removed files behind it.
+        db.session.commit()
+        removed, freed, failed = _remove_files(orphan_sizes)
+        logs_item = _cleanup_item('old_activity_logs', 'Old activity logs (>90 days)', deleted_logs, 0)
+        orphans_item = _cleanup_item('orphaned_attachments', 'Orphaned attachment files', removed, freed, failed)
+
+    items = [logs_item, orphans_item]
+    failed_count = sum(item['failed'] for item in items)
     results = {
         'preview': preview_only,
-        'items': []
+        'items': items,
+        'total_count': sum(item['count'] for item in items),
+        'total_size': sum(item['size'] for item in items),
+        'failed_count': failed_count,
+        'message': CLEANUP_PREVIEW_MESSAGE,
+        'selection': selection,
     }
-    
-    # 1. Old backups (older than 30 days)
-    old_backups = Backup.query.filter(
-        Backup.created_at < cutoff_backups
-    ).all()
-    
-    backup_size = 0
-    for backup in old_backups:
-        if backup.filepath and os.path.exists(backup.filepath):
-            try:
-                backup_size += os.path.getsize(backup.filepath)
-            except OSError:
-                pass
-    
-    results['items'].append({
-        'type': 'old_backups',
-        'label': 'Old backups (>30 days)',
-        'count': len(old_backups),
-        'size': backup_size
-    })
-    
-    if not preview_only and old_backups:
-        for backup in old_backups:
-            # Delete file if exists
-            if backup.filepath and os.path.exists(backup.filepath):
-                try:
-                    os.remove(backup.filepath)
-                except OSError:
-                    pass
-            db.session.delete(backup)
-    
-    # 2. Old activity logs (older than 90 days)
-    old_logs_count = ActivityLog.query.filter(
-        ActivityLog.created_at < cutoff_logs
-    ).count()
-    
-    results['items'].append({
-        'type': 'old_activity_logs',
-        'label': 'Old activity logs (>90 days)',
-        'count': old_logs_count,
-        'size': 0
-    })
-    
-    if not preview_only and old_logs_count > 0:
-        ActivityLog.query.filter(
-            ActivityLog.created_at < cutoff_logs
-        ).delete()
-    
-    # 3. Orphaned attachments (files without DB record)
-    # A3: use the CONFIGURED attachments folder — never derive it from the
-    # process cwd. os.getcwd() only happened to equal the real folder in the
-    # default container layout (cwd=/app → /app/volumes/attachments); any
-    # UPLOAD_FOLDER / VOLUMES_PATH override (CI, custom deploy) made this scan a
-    # silent no-op against a nonexistent path. Resolves the same way as
-    # attachments.py:get_upload_folder() and backup.py:get_attachment_folder().
-    attachments_dir = current_app.config.get('UPLOAD_FOLDER', '/app/volumes/attachments')
-    orphaned_files = attachment_files.orphaned_files(attachments_dir)
-    orphaned_size = 0
+    if preview_only:
+        return jsonify(results)
+    if not reviewed:
+        results['preview'] = True
+        return jsonify(error=CLEANUP_CHANGED_MESSAGE, code=CLEANUP_CHANGED_CODE, preview=results), 409
 
-    for file_path in orphaned_files:
-        try:
-            orphaned_size += os.path.getsize(file_path)
-        except OSError:
-            pass
-
-    results['items'].append({
-        'type': 'orphaned_attachments',
-        'label': 'Orphaned attachment files',
-        'count': len(orphaned_files),
-        'size': orphaned_size
-    })
-    
-    if not preview_only and orphaned_files:
-        for file_path in orphaned_files:
-            try:
-                os.remove(file_path)
-            except OSError:
-                pass
-    
-    # Calculate totals
-    total_count = sum(item['count'] for item in results['items'])
-    total_size = sum(item['size'] for item in results['items'])
-    
-    results['total_count'] = total_count
-    results['total_size'] = total_size
-    results['message'] = 'Preview of items to clean' if preview_only else 'Cleanup completed successfully'
-    
-    if not preview_only:
-        db.session.commit()
-        
-        # Log the cleanup action
-        ActivityLog.log(
-            event_type='maintenance_cleanup',
-            event_category='admin',
-            user_id=current_user.id,
-            description=f'Ran maintenance cleanup: {total_count} items removed',
-            success=True,
-            extra_data={
-                'deleted_backups': results['items'][0]['count'],
-                'deleted_logs': results['items'][1]['count'],
-                'deleted_orphans': results['items'][2]['count'],
-                'freed_space': total_size
-            }
-        )
-    
+    results['message'] = CLEANUP_INCOMPLETE_MESSAGE if failed_count else CLEANUP_DONE_MESSAGE
+    ActivityLog.log(
+        event_type='maintenance_cleanup',
+        event_category='admin',
+        user_id=current_user.id,
+        description=(f"Ran maintenance cleanup: {results['total_count']} items removed, "
+                     f"{failed_count} could not be removed"),
+        success=not failed_count,
+        extra_data={
+            'deleted_logs': logs_item['count'],
+            'deleted_orphans': orphans_item['count'],
+            'failed_orphans': failed_count,
+            'freed_space': results['total_size'],
+        }
+    )
     return jsonify(results)
 
 

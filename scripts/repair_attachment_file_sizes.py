@@ -21,11 +21,15 @@ Inside the running container:
   docker compose exec gearcargo python /app/scripts/repair_attachment_file_sizes.py --execute
 
 Requires the same environment as the app (DATABASE_URL, SECRET_KEY, ...).
+It does not run while a restore is running or awaits recovery (exit code 3).
 """
 
 import argparse
 import os
 import sys
+
+# Allow running from the repo root, backend/ or the scripts/ dir.
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'backend'))
 
 
 def main():
@@ -34,49 +38,51 @@ def main():
     parser.add_argument('--execute', action='store_true',
                         help='Apply changes (default is a dry run).')
     args = parser.parse_args()
-    dry_run = not args.execute
 
-    from app import create_app, db
+    from app.services.maintenance_cli import run_maintenance
+    return run_maintenance(lambda: repair(dry_run=not args.execute))
+
+
+def repair(dry_run):
+    from app import db
     from app.models import Attachment
 
-    app = create_app()
-    with app.app_context():
-        attachments = Attachment.query.order_by(Attachment.id).all()
+    attachments = Attachment.query.order_by(Attachment.id).all()
 
-        repaired = 0
-        missing = 0
-        unchanged = 0
+    repaired = 0
+    missing = 0
+    unchanged = 0
 
-        for attachment in attachments:
-            if not attachment.filepath or not os.path.exists(attachment.filepath):
-                missing += 1
-                print(f'  [SKIP]    id={attachment.id} file not on disk '
-                      f'(stored file_size={attachment.file_size})')
-                continue
+    for attachment in attachments:
+        if not attachment.filepath or not os.path.exists(attachment.filepath):
+            missing += 1
+            print(f'  [SKIP]    id={attachment.id} file not on disk '
+                  f'(stored file_size={attachment.file_size})')
+            continue
 
-            actual = os.path.getsize(attachment.filepath)
-            if attachment.file_size == actual:
-                unchanged += 1
-                continue
+        actual = os.path.getsize(attachment.filepath)
+        if attachment.file_size == actual:
+            unchanged += 1
+            continue
 
-            print(f"  [{'DRY-RUN' if dry_run else 'REPAIR '}] id={attachment.id} "
-                  f'{attachment.file_size} -> {actual}')
-            if not dry_run:
-                attachment.file_size = actual
-            repaired += 1
+        print(f"  [{'DRY-RUN' if dry_run else 'REPAIR '}] id={attachment.id} "
+              f'{attachment.file_size} -> {actual}')
+        if not dry_run:
+            attachment.file_size = actual
+        repaired += 1
 
-        if repaired and not dry_run:
-            db.session.commit()
-        else:
-            db.session.rollback()
+    if repaired and not dry_run:
+        db.session.commit()
+    else:
+        db.session.rollback()
 
-        print()
-        print(f'Attachments scanned : {len(attachments)}')
-        print(f'Already correct     : {unchanged}')
-        print(f'File missing (kept) : {missing}')
-        print(f"{'Would repair' if dry_run else 'Repaired'}        : {repaired}")
-        if dry_run and repaired:
-            print('\nRe-run with --execute to apply.')
+    print()
+    print(f'Attachments scanned : {len(attachments)}')
+    print(f'Already correct     : {unchanged}')
+    print(f'File missing (kept) : {missing}')
+    print(f"{'Would repair' if dry_run else 'Repaired'}        : {repaired}")
+    if dry_run and repaired:
+        print('\nRe-run with --execute to apply.')
 
     return 0
 

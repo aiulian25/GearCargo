@@ -160,11 +160,25 @@ const entryTypes = {
 const TASK_TYPES = ['reminder', 'todo']
 // Sorts after every "YYYY-MM" key when the groups are ordered newest first.
 const UNDATED_GROUP = ''
+const INSURANCE_TYPE = 'insurance'
 const isTask = entry => TASK_TYPES.includes(entry.type)
+const isExpense = entry => !isTask(entry) && entry.type !== INSURANCE_TYPE
 // Expenses, policies, reminders and to-dos number their rows independently.
 const rowIdentity = entry => `${entry.type}:${entry.id}`
-// Expense rows keep the id that existing ?focus= links scroll to.
-const rowDomId = entry => (isTask(entry) ? `tx-${entry.type}-${entry.id}` : `tx-${entry.id}`)
+// Expense rows keep the id that existing ?focus= links scroll to; every other kind is named by its
+// type too, so a policy no longer shares an expense's element id (FIX-180).
+const rowDomId = entry => (isExpense(entry) ? `tx-${entry.id}` : `tx-${entry.type}-${entry.id}`)
+
+// Rows are told apart by kind and number: an expense, a reminder and a task can share a number.
+function withoutRepeats(rows) {
+  const seen = new Set()
+  return rows.filter(row => {
+    const key = `${row.type}-${row.id}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
 
 export default function VehicleTimeline() {
   const { id } = useParams()
@@ -243,6 +257,10 @@ function VehicleTimelinePage({ id }) {
   // The initial header and first page load together. Filters and pagination
   // change the feed only. Ignore superseded reads, including failed ones.
   const latestRequest = useRef(null)
+  // How many rows the feed had when the shown pages were read. A different total on a later page
+  // means rows were added or removed meanwhile: the pages already shown are read again, or the next
+  // page repeated a row and skipped another (FIX-172).
+  const shownTotal = useRef(null)
   const fetchPage = useCallback(async (page, type, loadHeader = false) => {
     const request = Symbol()
     latestRequest.current = request
@@ -266,7 +284,18 @@ function VehicleTimelinePage({ id }) {
       const pageHasNext = timelineRes.data?.has_next || false
       const pageTotal   = timelineRes.data?.total   || 0
 
-      setEntries(prev => page === 1 ? pageEntries : [...prev, ...pageEntries])
+      if (page > 1 && pageTotal !== shownTotal.current) {
+        const earlier = []
+        for (let previous = 1; previous < page; previous += 1) {
+          const { data } = await vehicleApi.getTimeline(id, previous, type)
+          if (request !== latestRequest.current) return
+          earlier.push(...(data?.entries || []))
+        }
+        setEntries(withoutRepeats([...earlier, ...pageEntries]))
+      } else {
+        setEntries(prev => (page === 1 ? pageEntries : withoutRepeats([...prev, ...pageEntries])))
+      }
+      shownTotal.current = pageTotal
       // Page 1 carries the full insurance set under `insurance`; later pages and
       // filtered views omit it. Setting on every page-1 fetch also clears it
       // when the user switches to a filter that returns no policies.
@@ -300,11 +329,12 @@ function VehicleTimelinePage({ id }) {
   // After the first page loads, scroll to + briefly highlight the deep-linked
   // entry (?focus=). Runs once; honours reduced-motion preferences.
   useEffect(() => {
-    if (didFocusRef.current || !focusId || isLoading) return
+    // A failed read is not a missing row: keep the link for the retry (FIX-180).
+    if (didFocusRef.current || !focusId || isLoading || failedPage != null) return
     // The typed link names one row. Without a type it means an expense: a task or
     // policy with the same number must not take the highlight in the combined feed.
     const linked = e => String(e.id) === String(focusId)
-      && (initialFilter === 'all' ? !isTask(e) && e.type !== 'insurance' : e.type === initialFilter)
+      && (initialFilter === 'all' ? isExpense(e) : e.type === initialFilter)
     const target = timelineItems.find(linked) || (focusAnswer?.found ? focusAnswer.entry : null)
     if (!target) { didFocusRef.current = true; return }
     didFocusRef.current = true
@@ -318,7 +348,7 @@ function VehicleTimelinePage({ id }) {
     })
     const timer = setTimeout(() => setHighlightId(null), 2600)
     return () => clearTimeout(timer)
-  }, [focusId, isLoading, timelineItems, focusAnswer, initialFilter])
+  }, [focusId, isLoading, timelineItems, focusAnswer, initialFilter, failedPage])
 
   // Filter change: reset and re-fetch from server
   const handleFilterChange = (newFilter) => {

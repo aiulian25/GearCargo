@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { useDialogFocus } from '../../hooks/useDialogFocus'
 import { useTranslation } from '../../contexts/LanguageContext'
 import { useAppUpdate } from '../../contexts/UpdateContext'
+import { UPDATE_HINT } from '../../config/updateHints'
 import { BUILD } from '../../config/build'
 import { REPO_URL } from '../../config/brand'
 
@@ -20,9 +22,13 @@ const TAG_STYLE = {
 
 export default function UpdateModal() {
   const { t, language } = useTranslation()
-  const { open, kind, serverInfo, changelog, newerRelease, closeModal, dismiss, dismissRelease, applyUpdate } = useAppUpdate()
+  const { open, activeHint, kind, serverInfo, changelog, newerRelease, closeModal, dismiss, dismissRelease, applyUpdate } = useAppUpdate()
   const [showPkgs, setShowPkgs] = useState(false)
   const [applying, setApplying] = useState(false)
+  const [installFailed, setInstallFailed] = useState(false)
+  const dialogRef = useRef(null)
+  const shown = open && Boolean(serverInfo || newerRelease)
+  useDialogFocus(shown, dialogRef)
 
   useEffect(() => {
     if (!open) return undefined
@@ -31,23 +37,33 @@ export default function UpdateModal() {
     return () => document.removeEventListener('keydown', onKey)
   }, [open, closeModal])
 
-  if (!open || (!serverInfo && !newerRelease)) return null
+  if (!shown) return null
 
   // A "newer release exists on GitHub" hint (admin-facing) is shown only when
   // there is no in-place container update to apply (that one is actionable).
-  const isRelease = !!newerRelease && !kind
+  const isRelease = activeHint === UPDATE_HINT.RELEASE
   const isSecurity = kind === 'security'
   const lang = (language || 'en').slice(0, 2)
   const notes = changelog?.notes?.[lang] || changelog?.notes?.en || []
   const patched = serverInfo?.patched_packages || []
   const tagLabel = { new: t('update.tagNew') || 'New', fix: t('update.tagFix') || 'Fixed', security: t('update.tagSecurity') || 'Security' }
 
-  const onApply = async () => { setApplying(true); await applyUpdate() }
+  const onApply = async () => {
+    setApplying(true)
+    setInstallFailed(false)
+    const applied = await applyUpdate()
+    // An applied update reloads the page. One that could not be installed leaves it open to try again.
+    if (applied) return
+    setApplying(false)
+    setInstallFailed(true)
+  }
 
   return (
     <div className="fixed inset-0 z-130 flex items-end sm:items-center justify-center sm:p-4">
       <div className="absolute inset-0 bg-black/55 backdrop-blur-[1px]" aria-hidden="true" onClick={closeModal} />
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="update-title"
@@ -154,6 +170,10 @@ export default function UpdateModal() {
             </span>
             <span className="text-(--color-text-muted) shrink-0" aria-hidden="true">↗</span>
           </a>
+        )}
+
+        {installFailed && !isRelease && (
+          <p role="alert" className="mt-4 text-sm text-red-500">{t('update.installFailed')}</p>
         )}
 
         {/* Actions */}

@@ -171,14 +171,15 @@ def test_a_file_that_cannot_be_removed_keeps_its_history_and_is_reported(app, mo
         stored(user.id, 'newest.zip', 1)
         stuck = stored(user.id, 'stuck.zip', 20)
         stored(user.id, 'expired.zip', 30)
-        remove = os.remove
+        rename = os.rename
 
-        def refuse_one(path):
+        # An expired file is first set aside by a rename (FIX-240); that is the step a read-only share refuses.
+        def refuse_one(path, new_path):
             if path == stuck:
                 raise PermissionError('read-only share')
-            remove(path)
+            rename(path, new_path)
 
-        monkeypatch.setattr(os, 'remove', refuse_one)
+        monkeypatch.setattr(os, 'rename', refuse_one)
         assert apply_retention(user.id, GENEROUS_COUNT, 7, folder_of(user.id)) == {'deleted': 1, 'failed': 1}
         db.session.commit()
         assert names(user.id) == ['newest.zip', 'stuck.zip'] and history(user.id) == ['newest.zip', 'stuck.zip']
@@ -217,6 +218,7 @@ def test_an_unusable_saved_limit_falls_back_to_the_defaults(app, max_backups, re
             stored(user.id, f'day-{age:02d}.zip', age)
         stored(user.id, 'too-old.zip', 91)
         assert apply_retention(user.id, max_backups, retention_days, folder_of(user.id)) == {'deleted': 3, 'failed': 0}
+        db.session.commit()
         assert names(user.id) == [f'day-{age:02d}.zip' for age in range(10)]
 
 
@@ -224,3 +226,85 @@ def test_equal_times_are_ranked_by_name_so_the_choice_is_repeatable():
     archives = [('/b/second.zip', 100.0), ('/b/first.zip', 100.0), ('/b/third.zip', 100.0)]
     ranked = sorted(archives, key=lambda archive: (archive[1], archive[0]), reverse=True)
     assert expired_archives(ranked, 2, GENEROUS_DAYS, 200.0) == ['/b/first.zip']
+
+
+# FIX-240: an expired backup leaves the folder only when the transaction that retired it commits.
+def test_a_rolled_back_run_keeps_the_expired_file_with_its_history(app):
+    with app.app_context():
+        user = _make_user()
+        stored(user.id, 'newest.zip', 1)
+        expired = stored(user.id, 'expired.zip', 30)
+
+        assert apply_retention(user.id, GENEROUS_COUNT, 7, folder_of(user.id)) == {'deleted': 1, 'failed': 0}
+        db.session.rollback()
+
+        assert names(user.id) == ['expired.zip', 'newest.zip'] and history(user.id) == ['expired.zip', 'newest.zip']
+        with open(expired, 'rb') as handle:
+            assert handle.read() == b'archive bytes'
+
+        assert apply_retention(user.id, GENEROUS_COUNT, 7, folder_of(user.id)) == {'deleted': 1, 'failed': 0}
+        db.session.commit()
+        assert names(user.id) == ['newest.zip'] and history(user.id) == ['newest.zip']
+
+
+@pytest.mark.parametrize('committed, kept', [(False, ['expired.zip', 'newest.zip']), (True, ['newest.zip'])])
+def test_a_file_left_set_aside_by_a_process_that_ended_is_settled_by_the_next_run(app, committed, kept):
+    from app.services.backup_retention import RETIRED_PREFIX
+    with app.app_context():
+        user = _make_user()
+        stored(user.id, 'newest.zip', 1)
+        expired = stored(user.id, 'expired.zip', 30)
+        # What the process left: the file under its hidden name, and the history as its transaction ended.
+        os.rename(expired, os.path.join(folder_of(user.id), RETIRED_PREFIX + 'expired.zip'))
+        if committed:
+            Backup.query.filter_by(user_id=user.id, filename='expired.zip').delete()
+            db.session.commit()
+
+        apply_retention(user.id, GENEROUS_COUNT, GENEROUS_DAYS, folder_of(user.id))
+        db.session.commit()
+
+        assert names(user.id) == kept and history(user.id) == kept
+
+
+def test_a_file_set_aside_is_not_counted_as_a_stored_backup(app):
+    from app.services.backup_retention import RETIRED_PREFIX, stored_archives
+    with app.app_context():
+        user = _make_user()
+        kept = stored(user.id, 'newest.zip', 1)
+        os.rename(stored(user.id, 'expired.zip', 30), os.path.join(folder_of(user.id), RETIRED_PREFIX + 'expired.zip'))
+
+        assert [path for path, _ in stored_archives(folder_of(user.id))] == [kept]
+
+
+# FIX-048: Back up now applies the default limits when the account never saved backup settings.
+def run_without_settings(client, auth_headers, user_id):
+    before = set(names(user_id))
+    response = client.post('/api/backup/run-now', headers=auth_headers(user_id), json={'include_attachments': False})
+    assert response.status_code == 200, response.json
+    return new_archive(user_id, before)
+
+
+def test_without_saved_settings_the_age_limit_is_ninety_days(app, client, auth_headers):
+    with app.app_context():
+        user = _make_user()
+        stored(user.id, 'day-90.zip', 89.9)
+        stored(user.id, 'day-91.zip', 91)
+
+        created = run_without_settings(client, auth_headers, user.id)
+
+        assert names(user.id) == sorted(['day-90.zip', created]) and history(user.id) == sorted(['day-90.zip', created])
+        assert BackupSchedule.query.filter_by(user_id=user.id).count() == 0
+
+
+def test_without_saved_settings_the_eleventh_file_goes_and_a_waiting_one_stays(app, client, auth_headers):
+    with app.app_context():
+        user = _make_user()
+        for age in range(1, 11):
+            stored(user.id, f'day-{age:02d}.zip', age)
+        stored(user.id, 'still-running.zip', 60, status='in_progress')
+
+        created = run_without_settings(client, auth_headers, user.id)
+
+        kept = sorted([*(f'day-{age:02d}.zip' for age in range(1, 10)), 'still-running.zip', created])
+        assert names(user.id) == kept and history(user.id) == kept
+        assert BackupSchedule.query.filter_by(user_id=user.id).count() == 0

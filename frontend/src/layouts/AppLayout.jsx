@@ -4,12 +4,15 @@ import { Outlet, NavLink, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
 import { useTranslation } from '../contexts/LanguageContext'
 import { SyncIndicator } from '../components/PWA/SyncIndicator'
+import { BackgroundSyncProvider } from '../hooks/useBackgroundSync'
 import ReceiptProgress from '../components/PWA/ReceiptProgress'
 import UpdatePill from '../components/PWA/UpdatePill'
 import DevPill from '../components/PWA/DevPill'
 import { useAppUpdate } from '../contexts/UpdateContext'
 import GlobalSearch from '../components/ui/GlobalSearch'
 import PageLoader from '../components/ui/PageLoader'
+import RouteLoadBoundary from '../components/RouteLoadBoundary'
+import { useSearchShortcut } from '../hooks/useDialogFocus'
 
 // SVG Icons for navigation and menus
 const Icons = {
@@ -78,11 +81,6 @@ const Icons = {
       <path strokeLinecap="round" strokeLinejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
     </svg>
   ),
-  help: (
-    <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
-      <path strokeLinecap="round" strokeLinejoin="round" d="M9.879 7.519c1.171-1.025 3.071-1.025 4.242 0 1.172 1.025 1.172 2.687 0 3.712-.203.179-.43.326-.67.442-.745.361-1.45.999-1.45 1.827v.75M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9 5.25h.008v.008H12v-.008z" />
-    </svg>
-  ),
   logout: (
     <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
       <path strokeLinecap="round" strokeLinejoin="round" d="M15.75 9V5.25A2.25 2.25 0 0013.5 3h-6a2.25 2.25 0 00-2.25 2.25v13.5A2.25 2.25 0 007.5 21h6a2.25 2.25 0 002.25-2.25V15M12 9l-3 3m0 0l3 3m-3-3h12.75" />
@@ -102,6 +100,7 @@ const navItems = [
 function UserMenu({ user, onLogout }) {
   const [isOpen, setIsOpen] = useState(false)
   const menuRef = useRef(null)
+  const triggerRef = useRef(null)
   const { t } = useTranslation()
   
   // Close menu when clicking outside
@@ -114,6 +113,18 @@ function UserMenu({ user, onLogout }) {
     document.addEventListener('mousedown', handleClickOutside)
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [])
+
+  // Escape closes the open menu and puts focus back on its trigger (FIX-158).
+  useEffect(() => {
+    if (!isOpen) return undefined
+    function closeOnEscape(event) {
+      if (event.key !== 'Escape') return
+      setIsOpen(false)
+      triggerRef.current?.focus()
+    }
+    document.addEventListener('keydown', closeOnEscape)
+    return () => document.removeEventListener('keydown', closeOnEscape)
+  }, [isOpen])
   
   const userInitial = user?.name?.charAt(0).toUpperCase() || 'U'
   const userAvatar = user?.avatar_url || user?.avatar
@@ -121,6 +132,10 @@ function UserMenu({ user, onLogout }) {
   return (
     <div className="relative" ref={menuRef}>
       <button 
+        ref={triggerRef}
+        type="button"
+        aria-label={t('userMenu.account')}
+        aria-expanded={isOpen}
         onClick={() => setIsOpen(!isOpen)}
         className="flex items-center gap-2 p-1.5 rounded-lg hover:bg-(--color-bg-tertiary) transition-colors"
       >
@@ -185,20 +200,14 @@ function UserMenu({ user, onLogout }) {
               {Icons.settings}
               {t('userMenu.settings')}
             </NavLink>
-            <NavLink
-              to="/settings"
-              onClick={() => setIsOpen(false)}
-              className="flex items-center gap-3 px-4 py-2.5 text-sm text-(--color-text-secondary) hover:bg-(--color-bg-tertiary) hover:text-(--color-text-primary) transition-colors"
-            >
-              {Icons.help}
-              {t('userMenu.helpSupport')}
-            </NavLink>
           </div>
           
           {/* Logout */}
           <div className="border-t border-(--color-border) py-2">
             <button
               onClick={() => {
+                // The trigger survives the menu, so a cancelled sign-out's dialog hands focus back to it.
+                triggerRef.current?.focus()
                 setIsOpen(false)
                 onLogout()
               }}
@@ -215,6 +224,10 @@ function UserMenu({ user, onLogout }) {
 }
 
 export default function AppLayout() {
+  return <BackgroundSyncProvider><SignedInShell /></BackgroundSyncProvider>
+}
+
+function SignedInShell() {
   const { user, logout } = useAuth()
   const confirmExit = useUnsavedExit()
   const { available: updateAvailable, isDev, newerRelease } = useAppUpdate()
@@ -223,17 +236,7 @@ export default function AppLayout() {
   const navigate = useNavigate()
   const [searchOpen, setSearchOpen] = useState(false)
 
-  // Ctrl+K / Cmd+K — open search modal
-  useEffect(() => {
-    const handler = (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
-        e.preventDefault()
-        setSearchOpen(true)
-      }
-    }
-    window.addEventListener('keydown', handler)
-    return () => window.removeEventListener('keydown', handler)
-  }, [])
+  useSearchShortcut(setSearchOpen)
 
   const handleLogout = async () => {
     if (!(await confirmExit())) return
@@ -280,21 +283,24 @@ export default function AppLayout() {
       <GlobalSearch isOpen={searchOpen} onClose={() => setSearchOpen(false)} />
       
       {/* Main Content */}
-      <main className="flex-1 pb-16">
+      <main className="flex-1">
         <div className="w-full max-w-2xl lg:max-w-(--breakpoint-2xl) 2xl:max-w-[1800px] mx-auto">
           {/* Suspense boundary for lazily-loaded route chunks (§2 code splitting).
               Placed inside the layout so the header + bottom nav stay visible
               while the next page's chunk loads — only the content area shows the
               loader. */}
-          <Suspense fallback={<PageLoader />}>
-            <Outlet />
-          </Suspense>
+          <RouteLoadBoundary resetKey={location.pathname}>
+            <Suspense fallback={<PageLoader />}>
+              <Outlet />
+            </Suspense>
+          </RouteLoadBoundary>
         </div>
       </main>
       
-      {/* Bottom Navigation */}
-      <nav className="fixed bottom-0 left-0 right-0 z-40 bg-(--color-bg-secondary) border-t border-(--color-border) bottom-nav">
-        <div className="flex items-center justify-around h-14 max-w-lg mx-auto">
+      {/* Sticky, not fixed: the bar stays in the page flow, so however tall large text makes it, the page reserves
+          that height, and the five links share the width with wrapping labels (FIX-157). */}
+      <nav className="sticky bottom-0 z-40 bg-(--color-bg-secondary) border-t border-(--color-border) bottom-nav">
+        <div className="flex items-stretch justify-around min-h-14 max-w-lg mx-auto">
           {navItems.map((item) => {
             const isActive = item.path === '/' 
               ? location.pathname === '/'
@@ -304,14 +310,14 @@ export default function AppLayout() {
               <NavLink
                 key={item.path}
                 to={item.path}
-                className={`flex flex-col items-center justify-center w-16 h-full touch-manipulation ${
+                className={`flex flex-col flex-1 min-w-0 max-w-16 items-center justify-center py-1 touch-manipulation ${
                   isActive 
                     ? 'text-(--color-accent)' 
                     : 'text-(--color-text-muted)'
                 }`}
               >
                 {Icons[item.icon](isActive)}
-                <span className="text-2xs mt-0.5">{t(item.labelKey)}</span>
+                <span className="text-2xs mt-0.5 max-w-full text-center leading-tight break-words">{t(item.labelKey)}</span>
               </NavLink>
             )
           })}

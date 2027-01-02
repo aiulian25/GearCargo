@@ -105,9 +105,17 @@ async function warm(page) {
     await new Promise((resolve, reject) => { image.onload = resolve; image.onerror = reject })
   })
 }
-async function share(page) {
-  return page.evaluate(async () => { const body = new FormData(); body.append('receipt', new File(['original share A'], 'share.jpg', { type: 'image/jpeg' })); const result = await fetch('/share-target', { method: 'POST', body }); return result.url })
+async function share(page, content = 'original share A') {
+  return page.evaluate(async content => { const body = new FormData(); body.append('receipt', new File([content], 'share.jpg', { type: 'image/jpeg' })); const result = await fetch('/share-target', { method: 'POST', body }); return result.url }, content)
 }
+// FIX-145: the redirect names the stored file, and the page reads the file it names.
+const shareHandle = redirect => new URL(redirect).searchParams.get('share')
+const takeShare = (page, handle) => page.evaluate(async handle => {
+  const result = await gc011.workerMessage('TAKE_SHARED_RECEIPT', { handle })
+  return result.receipt ? result.receipt.blob.text() : null
+}, handle)
+const CONCURRENT_READ_TRIALS = 3
+const SHARED_FILE_LIMIT_BYTES = 10 * 1024 * 1024 // config/sharedReceipt.js
 // What an open tab does by itself while another tab signs in. Each of these runs in that tab until it is told
 // to stop, and then says what it saw.
 const LIFETIME_CHECK_MILLISECONDS = 30000 // AuthContext.jsx
@@ -206,6 +214,33 @@ try {
   const original = await page.evaluate(async () => { const result = await gc011.workerMessage('TAKE_SHARED_RECEIPT'); return result.receipt?.blob.text() })
   assert.equal(original, 'original share A')
   assert.equal(await page.evaluate(async () => (await gc011.workerMessage('TAKE_SHARED_RECEIPT')).receipt), null)
+
+  const red = shareHandle(await share(page, 'red')), blue = shareHandle(await share(page, 'blue'))
+  assert(red && blue && red !== blue)
+  assert.equal(await takeShare(page, blue), 'blue')
+  assert.equal(await takeShare(page, red), 'red')
+  assert.equal(await takeShare(page, red), null)
+  for (let trial = 0; trial < CONCURRENT_READ_TRIALS; trial++) {
+    const contested = shareHandle(await share(page, 'contested'))
+    const readers = await page.evaluate(async handle => {
+      const read = async () => (await gc011.workerMessage('TAKE_SHARED_RECEIPT', { handle })).receipt?.blob.text() ?? null
+      return Promise.all([read(), read()])
+    }, contested)
+    assert.deepEqual(readers.filter(Boolean), ['contested'])
+  }
+  results.push({ scenario: 'Two shares stay apart, each is read by its handle, and one of two concurrent readers gets a file', passed: true })
+
+  // FIX-146: a file the worker will not keep is refused by its reason, not sent to sign in.
+  const shareOfSize = bytes => page.evaluate(async bytes => {
+    const body = new FormData(); body.append('receipt', new File([new Uint8Array(bytes)], 'share.jpg', { type: 'image/jpeg' }))
+    return (await fetch('/share-target', { method: 'POST', body })).url
+  }, bytes)
+  const atLimit = await shareOfSize(SHARED_FILE_LIMIT_BYTES)
+  assert(shareHandle(atLimit))
+  assert.equal((await page.evaluate(async handle => (await gc011.workerMessage('TAKE_SHARED_RECEIPT', { handle })).receipt?.blob.size, shareHandle(atLimit))), SHARED_FILE_LIMIT_BYTES)
+  assert((await shareOfSize(SHARED_FILE_LIMIT_BYTES + 1)).endsWith('/share-target?refused=tooLarge'))
+  assert((await shareOfSize(0)).endsWith('/share-target?refused=empty'))
+  results.push({ scenario: 'A signed-in share at the size limit is kept; one byte over and an empty file are refused by their reason', passed: true })
   results.push({ scenario: 'Signed uploads use private caches; same-owner shared receipt is read once', passed: true })
 
   // Real production app shell, not the harness, must restore the scoped offline profile.

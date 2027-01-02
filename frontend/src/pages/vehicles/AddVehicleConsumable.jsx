@@ -1,3 +1,4 @@
+import { normalizeDistanceUnit } from '../../utils/fuelEconomy'
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges'
 import { addCalendarYears, localDate, parseCalendarDate } from '../../utils/dateFormat'
 import useExpenseNavigation from '../../hooks/useExpenseNavigation'
@@ -11,6 +12,8 @@ import { useForm } from 'react-hook-form'
 import { consumableApi } from '../../services/api'
 import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import ReceiptUpload from '../../components/ReceiptUpload'
+import { UNKNOWN_CURRENCY_SYMBOL, formCurrency, withoutUnknownCurrency } from '../../utils/entryCurrency'
+import { isCredit } from '../../utils/statedAmount'
 
 const Icons = {
   close: (
@@ -31,6 +34,32 @@ const CONSUMABLE_TYPES = [
   'air_filter', 'oil_filter', 'cabin_filter', 'fuel_filter',
   'coolant', 'spark_plugs', 'belt', 'other',
 ]
+
+// FIX-079: one date and one reading stand for the purchase and for the installation. A new item gets
+// both from them. A saved item may hold different facts for each, so an edit sends only the fact the
+// field was loaded from, and its counterpart only where the two were the same before.
+const dayOf = value => value?.split('T')[0] ?? null
+
+function purchaseAndInstallFacts(data, entry, dirtyFields) {
+  const reading = data.odometer === '' ? null : parseInt(data.odometer)
+  if (!entry) return { date: data.date, install_date: data.date, odometer: reading, install_odometer: reading }
+  return {
+    ...(dirtyFields.date && changedDate(data.date, entry)),
+    ...(dirtyFields.odometer && changedReading(reading, entry)),
+  }
+}
+
+function changedDate(date, entry) {
+  const installedOnPurchaseDay = dayOf(entry.install_date) === dayOf(entry.date)
+  return installedOnPurchaseDay ? { date, install_date: date } : { date }
+}
+
+function changedReading(reading, entry) {
+  const hasInstallReading = entry.install_odometer !== null && entry.install_odometer !== undefined
+  if (!hasInstallReading) return { odometer: reading }
+  const sameReadingForBoth = entry.odometer === entry.install_odometer
+  return sameReadingForBoth ? { odometer: reading, install_odometer: reading } : { install_odometer: reading }
+}
 
 export default function AddVehicleConsumable() {
   return <VehicleRecordForm acceptReceipt="consumable" form={ConsumableForm} getRecord={consumableApi.get} />
@@ -58,7 +87,7 @@ function ConsumableForm({ vehicleId, editId, vehicle, entry, mutation, prefill, 
   const hasDescription = !!entry?.description && entry.description !== entry.title
 
   // New consumables may carry a replacement part or a bank statement prefill.
-  const { register, handleSubmit, formState: { isDirty, errors }, watch } = useForm({
+  const { register, handleSubmit, formState: { isDirty, errors, dirtyFields }, watch } = useForm({
     defaultValues: {
       consumable_type: entry?.consumable_type ?? replacement?.consumable_type ?? (receipt ? '' : 'tire'),
       ...(receipt && { description: prefill.consumableDescription?.trim() || '' }),
@@ -67,7 +96,7 @@ function ConsumableForm({ vehicleId, editId, vehicle, entry, mutation, prefill, 
       date: entry?.date?.split('T')[0] ?? prefill?.date ?? (receipt ? '' : localDate()),
       odometer: entry ? (entry.install_odometer ?? entry.odometer ?? '') : (receipt ? '' : vehicle.current_mileage || ''),
       amount: entry?.amount ?? prefill?.amount ?? '',
-      currency: entry?.currency ?? prefill?.currency ?? currency.code,
+      currency: formCurrency(entry, prefill, currency.code),
       quantity: entry?.quantity ?? replacement?.quantity ?? 1,
       expected_lifespan_km: entry?.expected_lifespan_km ?? replacement?.expected_lifespan_km ?? '',
       expected_lifespan_months: entry?.expected_lifespan_months ?? replacement?.expected_lifespan_months ?? '',
@@ -75,7 +104,7 @@ function ConsumableForm({ vehicleId, editId, vehicle, entry, mutation, prefill, 
       notes: entry?.notes || '',
     },
   })
-  const entryCurrencySymbol = symbolFor(watch('currency'))
+  const entryCurrencySymbol = watch('currency') ? symbolFor(watch('currency')) : UNKNOWN_CURRENCY_SYMBOL
   const positiveCount = receipt ? {
     validate: value => value === '' || (/^\d+$/.test(value) && +value > 0 && +value <= 2147483647)
       || t('validation.invalidNumber'),
@@ -91,16 +120,13 @@ function ConsumableForm({ vehicleId, editId, vehicle, entry, mutation, prefill, 
     setIsSubmitting(true)
     setError('')
     try {
-      const payload = {
+      const payload = withoutUnknownCurrency({
         ...review.link,
         ...((receipt || hasDescription) && { description: data.description.trim() }),
         vehicle_id: parseInt(vehicleId),
         consumable_type: data.consumable_type,
         brand: data.brand || null,
-        date: data.date,
-        install_date: data.date,
-        odometer: data.odometer === '' ? null : parseInt(data.odometer),
-        install_odometer: data.odometer === '' ? null : parseInt(data.odometer),
+        ...purchaseAndInstallFacts(data, entry, dirtyFields),
         currency: data.currency,
         amount: data.amount === '' ? 0 : parseFloat(data.amount),
         quantity: data.quantity === '' ? 1 : parseInt(data.quantity),
@@ -108,7 +134,7 @@ function ConsumableForm({ vehicleId, editId, vehicle, entry, mutation, prefill, 
         expected_lifespan_months: data.expected_lifespan_months === '' ? null : parseInt(data.expected_lifespan_months),
         warranty_months: data.warranty_months === '' ? null : parseInt(data.warranty_months),
         notes: data.notes || null,
-      }
+      })
 
       if (receiptFile || receipt) {
         await saveExpenseWithReceipt({ resource: 'consumables', editId,
@@ -143,7 +169,8 @@ function ConsumableForm({ vehicleId, editId, vehicle, entry, mutation, prefill, 
     }
   }
 
-  const distanceUnit = vehicle?.distance_unit === 'miles' ? (t('common.miles') || 'mi') : (t('common.km') || 'km')
+  // `mi` is a supported legacy spelling of miles (FIX-088).
+  const distanceUnit = normalizeDistanceUnit(vehicle?.distance_unit) === 'miles' ? (t('common.miles') || 'mi') : (t('common.km') || 'km')
 
   return (
     <div className="max-w-xl mx-auto px-4 py-6">
@@ -222,7 +249,7 @@ function ConsumableForm({ vehicleId, editId, vehicle, entry, mutation, prefill, 
             <label className="label" htmlFor="amount">
               {receipt ? t('receiptReview.consumableAmount') : (t('addConsumable.cost') || 'Cost')} ({entryCurrencySymbol}){receipt && ' *'}
             </label>
-            <input id="amount" type="number" inputMode="decimal" step="0.01" min={receipt ? 0.01 : Number(prefill?.amount) < 0 ? undefined : 0}
+            <input id="amount" type="number" inputMode="decimal" step="0.01" min={receipt ? 0.01 : isCredit(entry, prefill) ? undefined : 0}
               className="input" placeholder="0.00" {...register('amount', review.rules.total_cost)} />
             {fieldError('amount')}
           </div>

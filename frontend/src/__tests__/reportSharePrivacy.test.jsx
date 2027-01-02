@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { translations } from '../i18n/translations'
 import ReportSharePreview from '../components/settings/ReportSharePreview'
 import SharedReport from '../pages/SharedReport'
@@ -123,4 +123,60 @@ it('keeps the whole-unit public view for a report without charging sessions', as
   const view = render(<SharedReport />)
   expect((await screen.findAllByText('£12')).length).toBe(2)
   expect(view.container.textContent).not.toContain(translations.en.financial.charging)
+})
+
+// FIX-272: a link whose vehicles are all archived reads as empty, and offers no download that would fail.
+it('says a report covering no vehicles has nothing to download and offers no link', async () => {
+  reportsApi.getSharedReport.mockResolvedValue({ data: { ...preview, vehicles: [], vehicle_count: 0,
+    totals: { grand_total: 0 }, entry_counts: { total: 0 } } })
+  render(<SharedReport />)
+
+  expect(await screen.findByText(translations.en.sharedReport.noVehicles)).toBeTruthy()
+  expect(screen.queryByRole('link')).toBeNull()
+})
+
+it.each(['en', 'ro', 'es'])('explains an empty shared report in %s', language => {
+  expect(translations[language].sharedReport.noVehicles.length).toBeGreaterThan(10)
+})
+
+// FIX-273: a link saved for a period still to come says so.
+it('says a shared report covers a period that has not started', async () => {
+  reportsApi.getSharedReport.mockRejectedValue({ response: { status: 409, data: { status: 'not_started' } } })
+  render(<SharedReport />)
+  expect(await screen.findByText(translations.en.sharedReport.notStarted)).toBeTruthy()
+  expect(screen.queryByRole('link')).toBeNull()
+})
+
+// FIX-282: a temporary failure says the link still works and retries it; the link's own states stay distinct.
+const failure = (status, body = {}) => Object.assign(new Error('failed'), { response: { status, data: body } })
+const shared = translations.en.sharedReport
+
+it.each([
+  ['a network failure', new Error('Network Error')],
+  ['a server error', failure(503)],
+])('offers Retry after %s and shows the report on the same link', async (_name, error) => {
+  reportsApi.getSharedReport.mockRejectedValueOnce(error).mockResolvedValueOnce({ data: preview })
+  render(<SharedReport />)
+  expect(await screen.findByText(shared.temporarilyUnavailable)).toBeTruthy()
+  expect(screen.queryByText(shared.invalid)).toBeNull()
+
+  fireEvent.click(screen.getByRole('button', { name: translations.en.common.retry }))
+
+  expect(await screen.findByRole('heading', { name: shared.title })).toBeTruthy()
+  expect(reportsApi.getSharedReport.mock.calls.map(([token]) => token)).toEqual(['public-token', 'public-token'])
+})
+
+it.each([
+  ['invalid', failure(404), shared.invalid],
+  ['expired', failure(410, { status: 'expired' }), shared.expired],
+  ['revoked', failure(410, { status: 'revoked' }), shared.revoked],
+])('says a link is %s, without a Retry', async (_name, error, message) => {
+  reportsApi.getSharedReport.mockRejectedValueOnce(error)
+  render(<SharedReport />)
+  expect(await screen.findByText(message)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: translations.en.common.retry })).toBeNull()
+})
+
+it.each(['en', 'ro', 'es'])('has the temporary failure message in %s', language => {
+  expect(typeof translations[language].sharedReport.temporarilyUnavailable).toBe('string')
 })

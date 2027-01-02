@@ -9,9 +9,11 @@ import { translations } from '../i18n/translations'
 import { calendarApi, vehicleApi } from '../services/api'
 
 vi.mock('../services/api', () => ({ calendarApi: { getEntries: vi.fn() }, vehicleApi: { getAll: vi.fn(), getById: vi.fn(), getStats: vi.fn() } }))
-vi.mock('../contexts/LanguageContext', () => {
+vi.mock('../contexts/LanguageContext', async () => {
+  const { createCurrencyFormatter } = await import('../utils/currencyFormat')
+  const formatCurrency = createCurrencyFormatter({ language: 'en', currency: 'GBP' })
   const t = key => key.split('.').reduce((v, k) => v?.[k], translations.en) || key
-  return { useTranslation: () => ({ t }) }
+  return { useTranslation: () => ({ t }), useCurrency: () => ({ formatCurrency }) }
 })
 afterEach(() => { cleanup(); vi.useRealTimers() })
 beforeEach(() => {
@@ -145,4 +147,74 @@ it('names both kinds in every language', () => {
       expect(translations[language].calendar[group].consumable).toBeTruthy()
     }
   }
+})
+
+// FIX-065: the calendar shows only what was read for the selected vehicle and months.
+const twoCars = { data: { vehicles: [{ id: 1, name: 'Alpha' }, { id: 2, name: 'Bravo' }] } }
+const entriesOf = vehicle => ({ data: { entries: [{ id: `service-${vehicle}`, date: vehicle === 1 ? '2026-12-12' : '2026-12-13',
+  type: 'service', title: `Service ${vehicle}`, vehicle_id: vehicle, vehicle_name: vehicle === 1 ? 'Alpha' : 'Bravo', amount: 50 }] } })
+const monthCount = () => screen.getByText(translations.en.calendar.entriesThisMonth).nextElementSibling.textContent.trim()
+
+async function openCalendar() {
+  vi.setSystemTime(new Date(2026, 11, 20, 12))
+  vehicleApi.getAll.mockResolvedValue(twoCars)
+  render(<DateFormatProvider language="en"><MemoryRouter><Calendar /></MemoryRouter></DateFormatProvider>)
+  await screen.findByRole('option', { name: 'Bravo' })
+}
+const choose = vehicle => fireEvent.change(screen.getByRole('combobox'), { target: { value: String(vehicle) } })
+
+it('drops the previous vehicle when the next one fails, and Retry reads the current one', async () => {
+  calendarApi.getEntries.mockImplementation(async (start, end, vehicle) => vehicle === '2' ? Promise.reject(new Error('503')) : entriesOf(Number(vehicle) || 1))
+  await openCalendar()
+  choose(1)
+  await waitFor(() => expect(monthCount()).toBe('1'))
+
+  choose(2)
+
+  expect(await screen.findByRole('alert')).toBeTruthy()
+  expect(screen.queryByText('Service 1')).toBeNull()
+  calendarApi.getEntries.mockImplementation(async (start, end, vehicle) => entriesOf(Number(vehicle)))
+  fireEvent.click(screen.getByRole('button', { name: translations.en.common.retry }))
+  await waitFor(() => expect(monthCount()).toBe('1'))
+  expect(calendarApi.getEntries).toHaveBeenLastCalledWith(expect.any(String), expect.any(String), '2')
+})
+
+it('ignores an answer for a vehicle that is no longer selected', async () => {
+  const held = Promise.withResolvers()
+  calendarApi.getEntries.mockImplementation((start, end, vehicle) => vehicle === '1' ? held.promise : Promise.resolve(vehicle === '2' ? entriesOf(2) : { data: { entries: [] } }))
+  await openCalendar()
+
+  choose(1)
+  choose(2)
+  await waitFor(() => expect(monthCount()).toBe('1'))
+  held.resolve({ data: { entries: [...entriesOf(1).data.entries, ...entriesOf(1).data.entries, ...entriesOf(1).data.entries] } })
+  await Promise.resolve()
+
+  await waitFor(() => expect(monthCount()).toBe('1'))
+  const dayWithEntry = screen.getAllByRole('button', { name: '12', exact: true }).find(button => button.classList.contains('bg-transparent'))
+  expect(dayWithEntry.querySelector('.bg-amber-500, .bg-blue-500, .bg-green-500, .bg-purple-500')).toBeNull()
+})
+
+
+// FIX-259: the day view shows credits with their sign and each amount in its own currency.
+it('shows a credit, a free entry and amounts in two currencies, and no price for an unknown one', async () => {
+  vi.setSystemTime(new Date(2026, 11, 20, 12))
+  calendarApi.getEntries.mockResolvedValue({ data: { entries: [
+    { id: 'service-1', date: '2026-12-12', type: 'service', title: 'Pounds', cost: 50, currency: 'GBP' },
+    { id: 'service-2', date: '2026-12-12', type: 'service', title: 'Refund', cost: -35, currency: 'GBP' },
+    { id: 'service-3', date: '2026-12-12', type: 'service', title: 'Dollars', cost: 50, currency: 'USD' },
+    { id: 'charging-4', date: '2026-12-12', type: 'charging', title: 'Free charge', cost: 0, currency: 'GBP' },
+    { id: 'charging-5', date: '2026-12-12', type: 'charging', title: 'Unknown charge', cost: null, currency: 'GBP' },
+  ] } })
+  render(<DateFormatProvider language="en"><MemoryRouter><Calendar /></MemoryRouter></DateFormatProvider>)
+  const day = (await screen.findAllByRole('button', { name: '12', exact: true })).find(button => button.classList.contains('bg-transparent'))
+  fireEvent.click(day)
+
+  const amountOf = title => screen.getByText(title).closest('div').parentElement.textContent
+  expect(amountOf('Pounds')).toContain('£50.00')
+  expect(amountOf('Refund')).toMatch(/-£35\.00|−£35\.00/)
+  expect(amountOf('Dollars')).toMatch(/US\$50\.00|\$50\.00/)
+  expect(amountOf('Dollars')).not.toContain('£')
+  expect(amountOf('Free charge')).toContain('£0.00')
+  expect(amountOf('Unknown charge')).not.toMatch(/\d+\.\d{2}/)
 })

@@ -83,10 +83,14 @@ def test_still_busy_after_the_wait_says_the_server_is_busy(app, client, user, au
 def test_a_running_restore_is_still_reported_as_maintenance(app, client, user, auth_headers, monkeypatch):
     monkeypatch.setattr(tx, 'EXCLUSIVE_REQUEST_WAIT_SECONDS', SHORT_WAIT_SECONDS, raising=False)
     target, headers = vehicle_id(app, user), auth_headers(user.id)
-    lease = hold_lease_elsewhere(app, fcntl.LOCK_EX)  # a restore holds the lease exclusively
+    # A restore holds the lease exclusively and says it is a restore (FIX-129).
+    lease = hold_lease_elsewhere(app, fcntl.LOCK_EX)
+    intent = os.open(lock_path(app, tx.RESTORE_INTENT_FILE), os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(intent, fcntl.LOCK_EX)
     try:
         response = hard_delete(client, target, headers)
     finally:
+        os.close(intent)
         os.close(lease)
 
     assert response.status_code == 503 and response.headers['Retry-After'] == '5'
@@ -123,3 +127,44 @@ def test_only_one_request_waits_at_a_time(app):
 
     assert first_outcome == REFUSED and first_seconds < SHORT_WAIT_SECONDS
     assert last_outcome == ADMITTED  # the one that waited got the lease once it was free
+
+
+# FIX-129: other exclusive work, such as file cleanup, is busy, not a restore in progress.
+def test_exclusive_work_that_is_no_restore_is_reported_as_busy(app, client, user, auth_headers, monkeypatch):
+    monkeypatch.setattr(tx, 'EXCLUSIVE_REQUEST_WAIT_SECONDS', SHORT_WAIT_SECONDS, raising=False)
+    target, headers = vehicle_id(app, user), auth_headers(user.id)
+    lease = hold_lease_elsewhere(app, fcntl.LOCK_EX)
+    try:
+        status = client.get('/api/backup/recovery-status').get_json()
+        refused = hard_delete(client, target, headers)
+    finally:
+        os.close(lease)
+
+    assert status == {'maintenance': False, 'phase': tx.BUSY_PHASE}
+    assert refused.status_code == 503 and refused.headers['Retry-After'] == '5'
+    assert refused.get_json() == {'error': tx.SERVER_BUSY_MESSAGE, 'code': tx.SERVER_BUSY_CODE}
+    assert client.get('/api/backup/recovery-status').get_json() == {'maintenance': False, 'phase': 'idle'}
+
+
+def test_a_restore_request_is_reported_as_validating_before_its_journal_exists(app, user, auth_headers):
+    """The restore says so from the moment it holds the application, then the status returns to idle."""
+    holding, release = threading.Event(), threading.Event()
+
+    def restore_in_progress(*_args, **_kwargs):
+        holding.set()
+        release.wait(SLOT_TIMEOUT_SECONDS)
+        return {'ok': True}
+
+    app.view_functions['backup.import_data'] = restore_in_progress
+    headers = auth_headers(user.id)
+    request = threading.Thread(target=lambda: app.test_client().post('/api/backup/import', headers=headers, json={}))
+    request.start()
+    try:
+        assert holding.wait(SLOT_TIMEOUT_SECONDS)
+        during = app.test_client().get('/api/backup/recovery-status').get_json()
+    finally:
+        release.set()
+        request.join(SLOT_TIMEOUT_SECONDS)
+
+    assert during == {'maintenance': True, 'phase': 'validating'}
+    assert app.test_client().get('/api/backup/recovery-status').get_json() == {'maintenance': False, 'phase': 'idle'}

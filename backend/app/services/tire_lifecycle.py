@@ -5,7 +5,7 @@ from app.models import Vehicle, Entry
 from app.models.tire import TireSet, FitmentEvent
 from app.utils.entryparse import InvalidFieldError, parse_optional_date
 from app.utils.timeutils import utc_today, isoformat_utc
-from app.utils.units import distance_to_km
+from app.utils.units import distance_to_km, distance_unit
 
 POSITIONS = ('FL', 'FR', 'RL', 'RR')
 TREAD_UNITS = ('mm', '32nds')
@@ -97,6 +97,30 @@ def validate_vehicle(vehicle_id):
                      [event_dict(e) for e in FitmentEvent.query.filter_by(vehicle_id=vehicle_id)])
 
 
+def low_tread_readings(record):
+    """The readings behind a tread warning: each tire's latest reading that is at or under the set's threshold."""
+    if record.tread_threshold is None:
+        return []
+    latest = {}
+    for reading in sorted(record.readings, key=lambda r: (r.date, r.id)):
+        latest[reading.tire_id] = reading
+    limit = depth_mm(record.tread_threshold, record.tread_unit)
+    return [reading for reading in latest.values() if depth_mm(reading.depth, reading.unit) <= limit]
+
+
+def alert_date(record, alert):
+    """The date of the evidence behind a warning, which is what a dismissal of it is tied to.
+
+    FIX-211: the tread warning was dated by the newest reading of any tire, so a good reading taken
+    later on another tire moved its date and brought a dismissed warning back.
+    """
+    if alert == 'rotation':
+        dates = [event.date for event in record.events if event.kind in ('install', 'rotate')]
+    else:
+        dates = [reading.date for reading in low_tread_readings(record)]
+    return max(dates) if dates else None
+
+
 def serialize_set(record):
     vehicle = db.session.get(Vehicle, record.vehicle_id)
     events = sorted(record.events, key=lambda e: (e.date, e.id))
@@ -133,14 +157,11 @@ def serialize_set(record):
     remaining = None
     if installed and not rotation_unknown and rotation is not None and record.rotation_interval and vehicle.current_mileage is not None and vehicle.current_mileage >= rotation:
         remaining = record.rotation_interval - rotation_distance - (Decimal(vehicle.current_mileage) - rotation)
-    latest = {}
     readings = sorted(record.readings, key=lambda r: (r.date, r.id))
-    for reading in readings:
-        latest[reading.tire_id] = reading
     alerts = []
     if remaining is not None and remaining <= 0:
         alerts.append('rotation')
-    if record.tread_threshold is not None and any(depth_mm(r.depth, r.unit) <= depth_mm(record.tread_threshold, record.tread_unit) for r in latest.values()):
+    if low_tread_readings(record):
         alerts.append('tread')
     def numeric(v): return float(v) if v is not None else None
     purchase = db.session.get(Entry, record.purchase_entry_id) if record.purchase_entry_id else None
@@ -179,7 +200,7 @@ def validate_backup_tires(records):
             if interval == 0:
                 invalid('rotation_interval')
             number(row['tread_threshold'], 'tread_threshold', 100)
-            if vehicles[row['vehicle_id']]['distance_unit'] not in ('km', 'miles'):
+            if distance_unit(vehicles[row['vehicle_id']]['distance_unit']) is None:
                 invalid('vehicle_id')
             if row['purchase_entry_id'] is not None and entries[row['purchase_entry_id']]['vehicle_id'] != row['vehicle_id']:
                 invalid('purchase_entry_id')

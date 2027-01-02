@@ -1,10 +1,13 @@
+import { serverStrength, STRENGTH_STYLES } from '../../utils/passwordStrength'
 import { signInPath, signInReturnPath } from '../../utils/signInReturn'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useTranslation } from '../../contexts/LanguageContext'
 import { useAuth } from '../../contexts/AuthContext'
 import { authApi } from '../../services/api'
 import toast from 'react-hot-toast'
+
+const MIN_PASSWORD_LENGTH = 12
 
 // Inline SVG Icons
 const ShieldCheckIcon = ({ className }) => (
@@ -48,28 +51,28 @@ export default function ForcePasswordChange() {
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState('')
   const [passwordStrength, setPasswordStrength] = useState(null)
-  
+  const latestCheck = useRef(0)
+
+  // Only the reply for the password now typed is shown; an earlier, slower reply is dropped (FIX-100).
   const validatePassword = async (password) => {
-    if (password.length < 12) {
-      setPasswordStrength(null)
-      return
-    }
+    const check = ++latestCheck.current
     try {
       const response = await authApi.validatePassword(password)
-      setPasswordStrength(response.data)
-    } catch (err) {
-      setPasswordStrength(null)
+      if (check === latestCheck.current) setPasswordStrength(serverStrength(response.data))
+    } catch {
+      if (check === latestCheck.current) setPasswordStrength(null)
     }
   }
-  
+
   const handleNewPasswordChange = (e) => {
     const value = e.target.value
     setNewPassword(value)
-    if (value.length >= 12) {
+    if (value.length >= MIN_PASSWORD_LENGTH) {
       validatePassword(value)
-    } else {
-      setPasswordStrength(null)
+      return
     }
+    latestCheck.current += 1
+    setPasswordStrength(null)
   }
   
   const handleSubmit = async (e) => {
@@ -81,7 +84,7 @@ export default function ForcePasswordChange() {
       return
     }
     
-    if (newPassword.length < 12) {
+    if (newPassword.length < MIN_PASSWORD_LENGTH) {
       setError(t('profile.passwordMinLength') || 'Password must be at least 12 characters')
       return
     }
@@ -113,28 +116,6 @@ export default function ForcePasswordChange() {
   const handleLogout = async () => {
     await logout()
     navigate(signInPath('/login', { search: searchParams.toString() }))
-  }
-  
-  const getStrengthColor = (strength) => {
-    switch (strength) {
-      case 'weak': return 'text-red-500 bg-red-500'
-      case 'fair': return 'text-orange-500 bg-orange-500'
-      case 'good': return 'text-yellow-500 bg-yellow-500'
-      case 'strong': return 'text-green-500 bg-green-500'
-      case 'very_strong': return 'text-emerald-500 bg-emerald-500'
-      default: return 'text-gray-500 bg-gray-500'
-    }
-  }
-  
-  const getStrengthLabel = (strength) => {
-    switch (strength) {
-      case 'weak': return t('profile.passwordWeak') || 'Weak'
-      case 'fair': return t('profile.passwordFair') || 'Fair'
-      case 'good': return t('profile.passwordGood') || 'Good'
-      case 'strong': return t('profile.passwordStrong') || 'Strong'
-      case 'very_strong': return t('profile.passwordVeryStrong') || 'Very Strong'
-      default: return ''
-    }
   }
   
   return (
@@ -221,12 +202,12 @@ export default function ForcePasswordChange() {
                   <div className="flex items-center gap-2">
                     <div className="flex-1 h-2 bg-(--color-bg-tertiary) rounded-full overflow-hidden">
                       <div 
-                        className={`h-full transition-all ${getStrengthColor(passwordStrength.strength)}`}
-                        style={{ width: `${(passwordStrength.score / 5) * 100}%` }}
+                        className={`h-full transition-all ${STRENGTH_STYLES[passwordStrength.level].bar}`}
+                        style={{ width: `${passwordStrength.score}%` }}
                       />
                     </div>
-                    <span className={`text-xs font-medium ${getStrengthColor(passwordStrength.strength).split(' ')[0]}`}>
-                      {getStrengthLabel(passwordStrength.strength)}
+                    <span className={`text-xs font-medium ${STRENGTH_STYLES[passwordStrength.level].text}`}>
+                      {t(STRENGTH_STYLES[passwordStrength.level].labelKey)}
                     </span>
                   </div>
                 </div>

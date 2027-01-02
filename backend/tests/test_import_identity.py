@@ -424,3 +424,106 @@ def test_external_preview_does_not_save_or_replace_archive(app, user, client, au
     assert response.status_code == 200 and 'preview' in response.json
     assert stored.read_bytes() == b'previous stored archive'
     assert ImportBatch.query.count() == ImportIdentity.query.count() == 0
+
+
+# FIX-242: a document does not arrive without the expense it belongs to, when that expense was deleted here.
+def zip_with_receipts(user, tmp_path, linked_to):
+    """This account's backup, with one receipt per given expense and one filed under the car alone."""
+    car = Vehicle.query.filter_by(user_id=user.id).first()
+    for position, entry_id in enumerate([*linked_to, None]):
+        source = tmp_path / f'receipt-{position}.jpg'
+        source.write_bytes(f'receipt bytes {position}'.encode())
+        db.session.add(Attachment(user_id=user.id, vehicle_id=car.id, entry_id=entry_id, filename=source.name,
+                                  filepath=str(source), file_size=source.stat().st_size))
+    db.session.commit()
+    return backup.create_backup_zip(user)[0].getvalue()
+
+
+def restore_with(app, user, archive, **form):
+    with app.test_request_context(method='POST', data=form):
+        response = backup.restore_from_zip(user, BytesIO(archive))
+    response, status = response if isinstance(response, tuple) else (response, response.status_code)
+    return response.get_json(), status
+
+
+def stored_files(app, user):
+    folder = Path(backup.get_attachment_folder()) / str(user.id)
+    return sorted(path.name for path in folder.iterdir()) if folder.is_dir() else []
+
+
+def test_a_receipt_of_an_expense_deleted_here_stays_out_and_its_bytes_are_not_stored(app, user, tmp_path, monkeypatch):
+    monkeypatch.setattr(backup, 'get_uploads_folder', lambda: str(tmp_path / 'photos'))
+    car = vehicle(user)
+    kept = ServiceEntry(user_id=user.id, vehicle_id=car.id, date=date(2026, 1, 1), amount=Decimal('45'), title='Kept')
+    removed = ServiceEntry(user_id=user.id, vehicle_id=car.id, date=date(2026, 1, 2), amount=Decimal('46'), title='Removed here')
+    db.session.add_all([kept, removed])
+    db.session.commit()
+    target = other_user()
+    apply(target, export_user_data(user))
+    db.session.delete(ServiceEntry.query.filter_by(user_id=target.id, title='Removed here').one())
+    db.session.commit()
+    archive = zip_with_receipts(user, tmp_path, linked_to=[kept.id, removed.id])
+
+    review, status = restore_with(app, target, archive, preview='true')
+    assert status == 200, review
+    preview = review['preview']
+    assert (preview['new_records'], preview['conflicts']) == (2, 2)
+    missing = {(item['kind'], item['reason']) for item in preview['records'] if item['action'] == 'conflict'}
+    assert missing == {('service_entries', 'destination_missing'), ('attachments', 'destination_missing')}
+
+    result, status = restore_with(app, target, archive, preview_token=preview['preview_token'], conflict_policy='keep_existing')
+
+    assert status == 200, result
+    documents = Attachment.query.filter_by(user_id=target.id).all()
+    kept_here = ServiceEntry.query.filter_by(user_id=target.id).one()
+    assert sorted((document.entry_id is not None, document.entry_id == kept_here.id) for document in documents) == [
+        (False, False), (True, True)]
+    assert len(stored_files(app, target)) == 2
+
+    again, status = restore_with(app, target, archive, preview='true')
+    assert (again['preview']['new_records'], again['preview']['exact_repeats']) == (0, 4)
+    assert len(stored_files(app, target)) == 2
+
+
+# FIX-246: a receipt imported before reminder links existed is the same receipt when its backup is replayed.
+def saved_before_reminder_links(target):
+    """Rewrite the saved source of each imported document as an importer without reminder links stored it."""
+    from sqlalchemy.orm.attributes import flag_modified
+    from app.services.import_identity import digest
+    for identity in ImportIdentity.query.filter_by(user_id=target.id, entity_kind='attachments'):
+        identity.source_payload = {key: value for key, value in identity.source_payload.items() if key != 'reminder_id'}
+        identity.source_hash = digest(identity.source_payload)
+        flag_modified(identity, 'source_payload')
+    db.session.commit()
+
+
+def receipts_imported_into_another_account(app, user, tmp_path, monkeypatch):
+    monkeypatch.setattr(backup, 'get_uploads_folder', lambda: str(tmp_path / 'photos'))
+    car = vehicle(user)
+    serviced = ServiceEntry(user_id=user.id, vehicle_id=car.id, date=date(2026, 1, 1), amount=Decimal('45'), title='Kept')
+    db.session.add(serviced)
+    db.session.commit()
+    archive = zip_with_receipts(user, tmp_path, linked_to=[serviced.id])
+    target = other_user()
+    first = restore_with(app, target, archive, preview='true')[0]['preview']
+    assert restore_with(app, target, archive, preview_token=first['preview_token'])[1] == 200
+    return target, archive
+
+
+def test_a_replay_of_an_unchanged_backup_imported_before_reminder_links_is_all_exact(app, user, tmp_path, monkeypatch):
+    target, archive = receipts_imported_into_another_account(app, user, tmp_path, monkeypatch)
+    saved_before_reminder_links(target)
+
+    replay = restore_with(app, target, archive, preview='true')[0]['preview']
+
+    assert (replay['new_records'], replay['exact_repeats'], replay['conflicts']) == (0, 4, 0)
+
+
+def test_a_receipt_that_gained_a_reminder_link_at_the_source_is_still_shown_as_changed(app, user, tmp_path, monkeypatch):
+    from app.services.import_identity import same_source
+    target, archive = receipts_imported_into_another_account(app, user, tmp_path, monkeypatch)
+    saved_before_reminder_links(target)
+    saved = ImportIdentity.query.filter_by(user_id=target.id, entity_kind='attachments').first().source_payload
+
+    assert same_source(saved, {**saved, 'reminder_id': None})
+    assert not same_source(saved, {**saved, 'reminder_id': ['backup:file:x', 'reminders', '5']})

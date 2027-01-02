@@ -263,10 +263,20 @@ def reconcile_vehicle(vehicle, today):
 
 
 def unclaimed_followup():
-    """A linked selection owns the follow-up even when snoozed or closed."""
+    """Services whose follow-up no reminder owns. A linked reminder owns it even when snoozed or closed.
+
+    FIX-210: that used to hold only for a reminder chosen for a maintenance item. The reminder the
+    daily job makes from a service has the same link and was ignored, so the follow-up was listed
+    twice, and listed again through its service after the reminder had been completed or dismissed.
+    The exception is a reminder the job itself retired because later work of that kind existed: it
+    was not closed by its owner (it has no dismissal time), and if that later work is removed the
+    follow-up shows through the service again, as before.
+    """
+    retired_by_the_job = db.and_(Reminder.dismissed.is_(True), Reminder.dismissed_at.is_(None),
+                                 Reminder.completed.isnot(True))
     return ~db.select(Reminder.id).where(
         Reminder.user_id == ServiceEntry.user_id,
         Reminder.vehicle_id == ServiceEntry.vehicle_id,
         Reminder.source_service_id == ServiceEntry.id,
-        Reminder.maintenance_component.isnot(None),
+        db.or_(Reminder.maintenance_component.isnot(None), ~retired_by_the_job),
     ).correlate_except(Reminder).exists()

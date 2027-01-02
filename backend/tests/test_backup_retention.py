@@ -45,6 +45,7 @@ def test_retention_prunes_prefixless_backups_beyond_max(app):
         # retention_days huge so ONLY the max_backups rule applies (keep 10 newest).
         outcome = apply_retention(u.id, 10, 3650, folder)
         assert outcome == {'deleted': 2, 'failed': 0}
+        db.session.commit()  # the caller commits; expired files go only then (FIX-240)
         remaining = [f for f in os.listdir(folder) if f.endswith(".zip")]
         assert len(remaining) == 10
 

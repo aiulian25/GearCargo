@@ -578,3 +578,155 @@ def test_complete_inbound_foreign_key_inventory(app):
     actual = {table.name: {fk.parent.name for fk in table.foreign_keys}
               for table in db.metadata.tables.values() if table.foreign_keys}
     assert actual == expected
+
+
+# FIX-126: with the storage folder away nothing is deleted, and the request can simply be repeated.
+def test_a_vehicle_is_not_deleted_while_its_receipts_cannot_be_reached(app, client, user, auth_headers):
+    from app.models import Attachment, DeletionTask, Vehicle
+    from app.services.deletion import STORAGE_UNAVAILABLE_MESSAGE, cleanup_pending
+    vid, receipt = simple_vehicle(app, user)
+    headers = auth_headers(user.id)
+    root = Path(app.config['UPLOAD_FOLDER'])
+    offline = root.with_name('unmounted')
+    root.rename(offline)
+
+    refused = client.delete(f'/api/vehicles/{vid}?hard=true', headers=headers)
+
+    assert (refused.status_code, refused.get_json()['error']) == (409, STORAGE_UNAVAILABLE_MESSAGE)
+    db.session.remove()
+    assert db.session.get(Vehicle, vid) is not None and Attachment.query.count() == 1 and DeletionTask.query.count() == 0
+
+    offline.rename(root)
+    repeated = client.delete(f'/api/vehicles/{vid}?hard=true', headers=headers)
+
+    assert repeated.status_code == 200, repeated.get_json()
+    db.session.remove()
+    assert db.session.get(Vehicle, vid) is None and cleanup_pending()['pending'] == 0 and not receipt.exists()
+
+
+def test_a_receipt_that_is_really_gone_does_not_stop_the_deletion(app, client, user, auth_headers):
+    from app.models import Vehicle
+    vid, receipt = simple_vehicle(app, user)
+    receipt.unlink()
+
+    deleted = client.delete(f'/api/vehicles/{vid}?hard=true', headers=auth_headers(user.id))
+
+    assert deleted.status_code == 200, deleted.get_json()
+    db.session.remove()
+    assert db.session.get(Vehicle, vid) is None
+
+
+# FIX-127: the scheduled cleanup really runs, under the lease it needs, and a deferral is not a success.
+def cleanup_job(app):
+    from app.services.scheduler_registry import job_definitions
+    app.config['PROCESS_ROLE'] = 'scheduler'
+    return {'cleanup_deleted_files': job_definitions(app)['cleanup_deleted_files']}
+
+
+def poll_cleanup(app, jobs):
+    from datetime import datetime
+    from sqlalchemy import update
+    from app.models import JobRun
+    from app.services.scheduler_ownership import run_due_job
+    db.session.remove()
+    if db.session.get(JobRun, 'cleanup_deleted_files') is None:
+        run_due_job(app, 'cleanup_deleted_files', jobs)  # makes the job's row; its first occurrence is not due yet
+        db.session.remove()
+    with db.engine.begin() as connection:
+        connection.execute(update(JobRun).where(JobRun.job_name == 'cleanup_deleted_files').values(next_due_at=datetime(2000, 1, 1)))
+    return run_due_job(app, 'cleanup_deleted_files', jobs)
+
+
+def queued_cleanup(app, user):
+    """A committed deletion whose immediate cleanup never ran, as after an interruption."""
+    from app.services.deletion import delete_owned_data
+    vid, receipt = simple_vehicle(app, user)
+    delete_owned_data(user.id, vehicle_id=vid)
+    assert receipt.exists()
+    return receipt
+
+
+def test_the_scheduled_job_removes_a_queued_file(app, user):
+    from app.models import DeletionTask, JobRun
+    receipt = queued_cleanup(app, user)
+    jobs = cleanup_job(app)
+
+    assert poll_cleanup(app, jobs)
+
+    db.session.remove()
+    assert not receipt.exists() and DeletionTask.query.count() == 0
+    assert db.session.get(JobRun, 'cleanup_deleted_files').last_success_at is not None
+
+
+def test_a_fuel_receipt_deleted_with_its_entry_is_removed_by_the_next_scheduled_run(app, client, user, auth_headers):
+    from datetime import date
+    from app.models import DeletionTask, FuelEntry
+    headers = auth_headers(user.id)
+    vid, _ = simple_vehicle(app, user)
+    entry = FuelEntry(user_id=user.id, vehicle_id=vid, date=date(2026, 3, 1), odometer=1000, liters=40, price_per_liter=1.5, amount=60)
+    db.session.add(entry); db.session.flush()
+    receipt = write_file(app.config['UPLOAD_FOLDER'], f'{user.id}/fuel-{entry.id}.pdf')
+    db.session.add(Attachment(user_id=user.id, vehicle_id=vid, entry_id=entry.id, filename=receipt.name, filepath=str(receipt)))
+    db.session.commit()
+    entry_id, revision = entry.id, entry.revision
+    jobs = cleanup_job(app)
+
+    deleted = client.delete(f'/api/fuel/{entry_id}?documents=delete', headers={
+        **headers, 'Idempotency-Key': 'fuel-receipt-cleanup-0001', 'X-GearCargo-Mutation-Version': '1', 'If-Match': f'"{revision}"'})
+    assert deleted.status_code == 200, deleted.get_json()
+    db.session.remove()
+    queued = DeletionTask.query.count()
+
+    assert poll_cleanup(app, jobs)
+
+    db.session.remove()
+    assert (queued, receipt.exists(), DeletionTask.query.count()) == (1, False, 0)
+
+
+def test_a_run_with_nothing_queued_takes_no_exclusive_lease(app, user, monkeypatch):
+    from app.services import restore_transaction as tx
+    jobs = cleanup_job(app)
+    asked = []
+    real_guard = tx.activity_guard
+    monkeypatch.setattr(tx, 'activity_guard', lambda **options: (asked.append(options.get('exclusive', False)), real_guard(**options))[1])
+
+    assert poll_cleanup(app, jobs)
+
+    assert True not in asked
+
+
+def test_a_run_deferred_by_other_work_is_not_recorded_as_a_success(app, user, monkeypatch):
+    import threading
+    from app.models import DeletionTask, JobRun
+    from app.services import restore_transaction as tx
+    receipt = queued_cleanup(app, user)
+    jobs = cleanup_job(app)
+    user_id = user.id
+    assert poll_cleanup(app, jobs) and not receipt.exists()  # the first occurrence, so the job has a row
+    second = queued_cleanup(app, db.session.get(User, user_id))
+    db.session.remove()
+    first_success = db.session.get(JobRun, 'cleanup_deleted_files').last_success_at
+    monkeypatch.setattr(tx, 'EXCLUSIVE_REQUEST_WAIT_SECONDS', 0.2)
+    busy, done = threading.Event(), threading.Event()
+
+    def other_work():
+        with app.app_context(), tx.activity_guard():
+            busy.set()
+            done.wait(timeout=30)
+
+    worker = threading.Thread(target=other_work)
+    worker.start()
+    assert busy.wait(timeout=10)
+    try:
+        deferred = poll_cleanup(app, jobs)
+    finally:
+        done.set()
+        worker.join(timeout=10)
+
+    db.session.remove()
+    job = db.session.get(JobRun, 'cleanup_deleted_files')
+    assert deferred is False and second.exists() and DeletionTask.query.count() == 1
+    assert (job.status, job.last_success_at) == ('idle', first_success)
+
+    assert poll_cleanup(app, jobs)
+    assert not second.exists()

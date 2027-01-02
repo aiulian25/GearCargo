@@ -19,6 +19,11 @@ when the current operations finish. Other data requests are temporarily
 blocked during cutover. Static application files and the minimal
 `/api/backup/recovery-status` endpoint remain available. The status endpoint
 exposes only maintenance state and phase, not account data or filesystem paths.
+A restore also holds a separate restore lock from the moment it holds the
+application, so the status says `validating` before its journal exists. Other
+work that holds the application, such as cleanup after a permanent deletion,
+reports `{"maintenance": false, "phase": "busy"}`, and refused requests get the
+`SERVER_BUSY` answer above rather than a restore phase.
 
 1. Validate the archive, supported version, references and supplied checksums.
 2. Write a private, durable journal and stage files on their destination volume.
@@ -67,6 +72,22 @@ missing-checksum warning; their SQL/schema is still staged and validated. Unknow
 versions, unsupported members and mismatched checksums fail before live changes.
 Checksums detect corruption, not authenticity. Restore only trusted administrator
 SQL archives. Personal backups keep their separate version-4 format.
+
+Before cutover the records in the temporary database are compared with the files
+in the archive: every document, vehicle photo and avatar they name. When the
+archive lacks a file that this installation still has, the restore is refused
+before any live change, because it would delete that file; use a complete archive
+instead. A named file that neither the archive nor this installation has does not
+stop the restore: the result carries a warning with the count. That is the normal
+state of a document restored from a personal backup without files.
+
+A record stores the full path of its document. A backup whose records were written
+under one attachment folder cannot be restored onto an installation that keeps
+attachments under another: the bytes would land in the new folder and every record
+would still name the old one. Such a restore is refused before any live change, and
+the message names both folders. Make the attachment folder available at the path the
+backup was written with (`UPLOAD_FOLDER`) and restore again. Changing only the host
+side of a container mount does not change that path.
 
 ## Restoring a system archive that is already on the server
 

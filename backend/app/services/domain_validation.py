@@ -16,6 +16,7 @@ import math
 from flask import g, has_request_context
 from sqlalchemy import BigInteger, Boolean, Date, DateTime, Float, Integer, JSON, Numeric, String, event, inspect
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import Null
 
 from app.utils.entryparse import (
     InvalidFieldError, INVALID_NUMBER_KEY, INVALID_DATE_KEY, REQUIRED_FIELD_KEY, check_plausible_date,
@@ -83,6 +84,10 @@ def validate_field(model, field, value, *, exact=False):
     if column is None:
         return value
     typ = column.type
+    # An explicit SQL NULL stores no value where None would take the column's default (an unknown
+    # amount must not become zero).
+    if isinstance(value, Null) and column.nullable:
+        return value
     if value is None:
         if not column.nullable and not column.primary_key:
             _fail(field, INVALID_NUMBER_KEY if isinstance(typ, Numeric) else REQUIRED_FIELD_KEY, 'This field cannot be empty')

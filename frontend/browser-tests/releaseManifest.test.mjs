@@ -85,3 +85,33 @@ test('English startup, dashboard, settings and profile defer other locales and j
   }
   assertPrecache(paths, [...eager])
 })
+
+// FIX-078: one installation manifest, linked once, with every file it names in the build.
+const PNG_SIGNATURE_BYTES = 8, PNG_WIDTH_OFFSET = 16, PNG_HEIGHT_OFFSET = 20
+function pngSize(path) {
+  const bytes = readFileSync(join(build, path))
+  assert.equal(bytes.subarray(1, 4).toString('latin1'), 'PNG', 'Not a PNG: ' + path)
+  assert.ok(bytes.length > PNG_SIGNATURE_BYTES + PNG_HEIGHT_OFFSET)
+  return `${bytes.readUInt32BE(PNG_WIDTH_OFFSET)}x${bytes.readUInt32BE(PNG_HEIGHT_OFFSET)}`
+}
+
+test('release ships one installation manifest whose files exist at their declared sizes', async () => {
+  const links = [...document.querySelectorAll('link[rel="manifest"]')].map(link => link.getAttribute('href'))
+  assert.deepEqual(links, ['/manifest.webmanifest'], 'Expected exactly one manifest link')
+  assert.throws(() => statSync(join(build, 'manifest.json')), 'A second, hand-kept manifest is in the build')
+  assert.ok(paths.includes('/manifest.webmanifest'), 'The manifest is not precached for offline use')
+
+  const built = JSON.parse(read('manifest.webmanifest'))
+  const { pwaManifest } = await import('../pwaManifest.js')
+  assert.deepEqual(built, JSON.parse(JSON.stringify(pwaManifest)), 'The built manifest differs from its one definition')
+  assert.deepEqual([built.id, built.scope, built.start_url], ['/', '/', '/'], 'The installed identity changed')
+
+  const images = [...built.icons, ...built.screenshots, ...built.shortcuts.flatMap(shortcut => shortcut.icons)]
+  for (const image of images) assert.equal(pngSize(image.src), image.sizes, 'Declared size differs for ' + image.src)
+  assert.ok(built.icons.some(icon => icon.purpose === 'maskable' && icon.src.includes('maskable')), 'Missing dedicated maskable icon')
+
+  // The share page previews the shared file as an image.
+  for (const type of built.share_target.params.files.flatMap(file => file.accept)) {
+    assert.ok(type.startsWith('image/'), 'Share target offers a type the page cannot preview: ' + type)
+  }
+})

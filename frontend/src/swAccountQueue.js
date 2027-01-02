@@ -25,6 +25,7 @@ export async function fetchOfflineIdentity(fetchFn) {
 }
 
 const RETENTION = 86400000
+const NETWORK_RETRY_MILLISECONDS = 30000
 export function createAccountQueue({ queue, store, origin, getIdentity, fetchFn, notifyClients, notifyReceipt, now = Date.now }) {
   let tail = Promise.resolve()
   const serial = fn => {
@@ -131,7 +132,11 @@ export function createAccountQueue({ queue, store, origin, getIdentity, fetchFn,
         const state = await store.getState()
         if (!matches(entry, state)) { await quarantine(entry, 'identity_changed'); continue }
         if (entry.metadata.retryAt > now()) continue
+        let attempt = null
         try {
+          attempt = await queue.claim(entry)
+          // Another worker finished or replaced this draft since the list was read.
+          if (!attempt) continue
           await progress('syncing', entry)
           const current = await getIdentity()
           if (!sameIdentity(current, entry.metadata.identity) || (await store.getState()).revision !== state.revision) {
@@ -157,8 +162,8 @@ export function createAccountQueue({ queue, store, origin, getIdentity, fetchFn,
             }
             await notify({ type: 'SYNC_SUCCESS' })
           } else if (result.status === 'retry') {
-            await queue.pushRequest({ ...entry, metadata: { ...entry.metadata, ...result, attempts: (entry.metadata.attempts || 0) + 1 } })
-            await progress('saved', entry)
+            const kept = await queue.retryLater(entry, attempt, { ...result, attempts: (entry.metadata.attempts || 0) + 1 })
+            if (kept) await progress('saved', entry)
           } else {
             await quarantine(entry, result.status, { error: result.error, current: result.current })
             if (result.status === 'mutation_conflict') await notify({ type: 'SYNC_CONFLICT' })
@@ -171,10 +176,8 @@ export function createAccountQueue({ queue, store, origin, getIdentity, fetchFn,
         } catch {
           // Keep the original request and key, even if the server committed
           // before the connection failed. GC-008 makes that retry idempotent.
-          if ((await store.getState()).revision === entry.metadata.revision) {
-            await queue.pushRequest({ ...entry, metadata: { ...entry.metadata, retryAt: now() + 30000, error: { code: 'NETWORK' } } })
-            await progress('saved', entry)
-          } else await quarantine(entry, 'identity_changed')
+          if ((await store.getState()).revision !== entry.metadata.revision) await quarantine(entry, 'identity_changed')
+          else if (await queue.retryLater(entry, attempt, { retryAt: now() + NETWORK_RETRY_MILLISECONDS, error: { code: 'NETWORK' } })) await progress('saved', entry)
           break
         }
       }
@@ -206,8 +209,21 @@ export function createAccountQueue({ queue, store, origin, getIdentity, fetchFn,
         if ((await store.getState()).revision !== state.revision) throw new Error('Sign-in changed during export.')
         return { entries: [...entries.map(publicEntry), ...pending] }
       }
-      if (action.type === 'discard' || action.type === 'discard-legacy') {
-        await store.remove(entries.filter(row => !action.id || (row.id === action.id && row.version === action.version)).map(row => row.id))
+      if (action.type === 'discard-legacy') {
+        await store.remove(entries.map(row => row.id))
+        await notify({ type: 'SYNC_QUEUE_UPDATED' })
+        return { success: true }
+      }
+      if (action.type === 'discard') {
+        // FIX-266: remove exactly the drafts the person had in front of them, each at the version shown.
+        // The list used to be read again here, so a draft repaired in another tab after the question
+        // was asked went with the rest. A page that sends no set is from before this rule.
+        const confirmed = action.id ? [{ id: action.id, version: action.version }] : action.rows
+        const versions = new Map(entries.map(row => [row.id, row.version]))
+        const isAsShown = Array.isArray(confirmed) && confirmed.length > 0
+          && confirmed.every(row => versions.has(row.id) && versions.get(row.id) === row.version)
+        if (!isAsShown) throw new Error(DRAFTS_CHANGED)
+        await store.remove(confirmed.map(row => row.id))
         await notify({ type: 'SYNC_QUEUE_UPDATED' })
         return { success: true }
       }
@@ -245,6 +261,7 @@ export function createAccountQueue({ queue, store, origin, getIdentity, fetchFn,
     }),
   }
 }
+const DRAFTS_CHANGED = 'The unsent changes are no longer as shown. Nothing was discarded. Review them and decide again.'
 function validFields(text, charge, receipt) {
   try {
     const value = JSON.parse(text)

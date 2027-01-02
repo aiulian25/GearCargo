@@ -16,11 +16,12 @@ function harness() {
   } }
   const fetchFn = vi.fn(async () => new Response('private A'))
   const expire = vi.fn(async () => { state = { revision: 'closed', identity: null }; buckets.clear() })
-  const cache = createPrivateCache({ storage, getState: async () => state, clientRevision: async id => bindings[id], expire, fetchFn, now: () => 1000 })
+  let clock = 1000
+  const cache = createPrivateCache({ storage, getState: async () => state, clientRevision: async id => bindings[id], expire, fetchFn, now: () => clock })
   const read = (path = '/api/vehicles', clientId = 'tabA', background = false) => cache.handle({ request: new Request(`https://example.test${path}`), event: { clientId }, background })
   return { cache, read, buckets, storage, fetchFn, expire, state: () => state,
     switch: () => { state = { revision: 'B', identity: { owner_key: 'owner-b', generation: 'session-b' }, privateUntil: OFFLINE_SESSION_MS }; buckets.clear() },
-    age: () => { state.privateUntil = 999 } }
+    age: () => { state.privateUntil = 999 }, tick: milliseconds => { clock += milliseconds } }
 }
 it('the CSRF token and shared reports remain network-only and never enter private caches', () => {
   for (const path of ['/api/csrf-token', '/api/reports/shared/token', '/api/reports/shared/token/pdf']) {
@@ -138,13 +139,13 @@ it('a periodic refresh has the same expiry and late-response protection', async 
 it('shares are single-use, scoped, and unavailable after an account change or expiry', async () => {
   const h = harness()
   const share = () => { const data = new FormData(); data.append('receipt', new Blob(['receipt A']), 'receipt.jpg'); return new Request('https://example.test/share-target', { method: 'POST', body: data }) }
-  expect(await h.cache.share(share())).toBe(true)
+  expect(await h.cache.share(share())).toEqual({ handle: expect.any(String) })
   expect(await (await h.cache.takeShare('tabA')).blob.text()).toBe('receipt A')
   expect(await h.cache.takeShare('tabA')).toBeNull()
   await h.cache.share(share()); h.switch()
   expect(await h.cache.takeShare('tabB')).toBeNull()
   h.age()
-  expect(await h.cache.share(share())).toBe(false)
+  expect(await h.cache.share(share())).toEqual({ refused: 'signedOut' })
 })
 
 it.each(['/api/forecast?months=12', '/api/vehicles/7/maintenance-preview'])(
@@ -268,7 +269,9 @@ it('cannot replay a previous page when eviction fails', async () => {
   const open = h.storage.open
   h.storage.open = async name => ({ ...await open(name), delete: async () => { throw new Error('storage unavailable') } })
   h.fetchFn.mockResolvedValueOnce(onlineHistory())
-  await expect(h.read(path)).rejects.toThrow('storage unavailable')
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+  // The current page is shown, not the previous one and not an error (FIX-081).
+  expect(await (await h.read(path)).text()).toBe('charging details')
 })
 
 // FIX-026: the periodic refresh rewrites the keys the Reminders page reads offline.
@@ -345,4 +348,152 @@ it('a failed periodic refresh keeps the saved copies', async () => {
   h.offline()
   expect(await h.page(PAGE_LIST)).toBe(`old ${PAGE_LIST}`)
   expect(await h.page(PAGE_STATS)).toBe(`old ${PAGE_STATS}`)
+})
+
+// FIX-145: each shared file has its own handle, and reading it is a claim.
+function shareOf(text) {
+  const data = new FormData()
+  data.append('receipt', new Blob([text]), `${text}.jpg`)
+  return new Request('https://example.test/share-target', { method: 'POST', body: data })
+}
+const textOf = async receipt => receipt && receipt.blob.text()
+
+it('keeps two shares apart and hands each to the page that names it', async () => {
+  const h = harness()
+  const { handle: red } = await h.cache.share(shareOf('red'))
+  const { handle: blue } = await h.cache.share(shareOf('blue'))
+
+  expect(await textOf(await h.cache.takeShare('tabA', blue))).toBe('blue')
+  expect(await textOf(await h.cache.takeShare('tabA', red))).toBe('red')
+  expect(await h.cache.takeShare('tabA', red)).toBeNull()
+  expect(await h.cache.takeShare('tabA', blue)).toBeNull()
+})
+
+it('gives one file to one of two readers that ask at the same time', async () => {
+  const h = harness()
+  const { handle: red } = await h.cache.share(shareOf('red'))
+
+  const readers = await Promise.all([h.cache.takeShare('tabA', red), h.cache.takeShare('tabA', red)])
+
+  expect(readers.filter(Boolean)).toHaveLength(1)
+})
+
+it('never answers a handle with another file', async () => {
+  const h = harness()
+  await h.cache.share(shareOf('red'))
+
+  expect(await h.cache.takeShare('tabA', 'not-a-stored-handle')).toBeNull()
+  expect(await textOf(await h.cache.takeShare('tabA'))).toBe('red')
+})
+
+it('reads the oldest waiting file for a page that names none, and the earlier worker\'s single entry', async () => {
+  const h = harness()
+  const cache = await h.storage.open(privateCacheName(h.state(), 'share'))
+  await cache.put('https://example.test/__shared_receipt', new Response('legacy', { headers: { 'X-Shared-Filename': 'old.jpg' } }))
+  await h.cache.share(shareOf('newer'))
+
+  expect(await textOf(await h.cache.takeShare('tabA'))).toBe('legacy')
+  expect(await textOf(await h.cache.takeShare('tabA'))).toBe('newer')
+  expect(await h.cache.takeShare('tabA')).toBeNull()
+})
+
+it('drops a share nobody read within its lifetime and keeps only the newest few', async () => {
+  const h = harness()
+  const handles = []
+  for (const name of ['one', 'two', 'three', 'four', 'five', 'six']) { h.tick(1); handles.push((await h.cache.share(shareOf(name))).handle) }
+
+  expect(await h.cache.takeShare('tabA', handles[0])).toBeNull()
+  expect(await textOf(await h.cache.takeShare('tabA', handles[1]))).toBe('two')
+
+  h.tick(15 * 60 * 1000 + 1)
+  expect(await h.cache.takeShare('tabA', handles[5])).toBeNull()
+})
+
+// FIX-146: each reason a share is not kept has its own answer.
+const LIMIT_BYTES = 10 * 1024 * 1024
+function shareOfSize(bytes) {
+  const data = new FormData()
+  data.append('receipt', new Blob([new Uint8Array(bytes)]), 'receipt.jpg')
+  return new Request('https://example.test/share-target', { method: 'POST', body: data })
+}
+
+it.each([
+  ['a file at the limit', LIMIT_BYTES, { handle: expect.any(String) }],
+  ['a file one byte over', LIMIT_BYTES + 1, { refused: 'tooLarge' }],
+  ['an empty file', 0, { refused: 'empty' }],
+])('answers %s by its own reason', async (_name, bytes, answer) => {
+  expect(await harness().cache.share(shareOfSize(bytes))).toEqual(answer)
+})
+
+it('answers a share without a file as empty and one without a session as signed out', async () => {
+  const h = harness()
+  expect(await h.cache.share(new Request('https://example.test/share-target', { method: 'POST', body: new FormData() }))).toEqual({ refused: 'empty' })
+  h.age()
+  expect(await h.cache.share(shareOfSize(1))).toEqual({ refused: 'signedOut' })
+})
+
+// FIX-081: a cache that cannot keep a copy must not turn a fresh answer into the old copy or an error.
+it.each([
+  ['a warm vehicle', '/api/vehicles/7', true],
+  ['a cold vehicle', '/api/vehicles/8', false],
+  ['a warm forecast', '/api/forecast', true],
+])('returns the fresh answer for %s when keeping a copy fails', async (_name, path, warm) => {
+  const h = harness()
+  h.fetchFn.mockImplementation(async () => new Response('first'))
+  if (warm) await h.read(path)
+  h.fetchFn.mockImplementation(async () => new Response('second'))
+  const open = h.storage.open
+  h.storage.open = async name => ({ ...(await open(name)), put: async () => { throw new DOMException('full', 'QuotaExceededError') } })
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+  const answer = await h.read(path)
+
+  expect(await answer.text()).toBe('second')
+  expect(answer.headers.get('X-GearCargo-Cached')).toBeNull()
+  h.storage.open = open
+})
+
+it('still answers a broken connection with the kept copy, marked for the forecast, and passes a 503 through', async () => {
+  const h = harness()
+  h.fetchFn.mockImplementation(async () => new Response('kept'))
+  await h.read('/api/forecast')
+  h.fetchFn.mockImplementation(async () => new Response('busy', { status: 503 }))
+  expect((await h.read('/api/forecast')).status).toBe(503)
+  h.fetchFn.mockRejectedValue(new TypeError('Failed to fetch'))
+
+  const answer = await h.read('/api/forecast')
+
+  expect(await answer.text()).toBe('kept')
+  expect(answer.headers.get('X-GearCargo-Cached')).toBe('1')
+})
+
+// FIX-269: of two reads of one address, the copy kept offline is the one that started last.
+it.each([
+  ['in order', false],
+  ['in reverse', true],
+])('keeps the later read when two reads of one address finish %s', async (_name, reversed) => {
+  const h = harness()
+  const older = Promise.withResolvers(), newer = Promise.withResolvers()
+  h.fetchFn.mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise)
+  const first = h.read('/api/vehicles/7')
+  const second = h.read('/api/vehicles/7')
+  await vi.waitFor(() => expect(h.fetchFn).toHaveBeenCalledTimes(2))
+  const finishOlder = () => { older.resolve(new Response('First')); return first }
+  const finishNewer = () => { newer.resolve(new Response('New name')); return second }
+  const [earlier, later] = reversed ? [finishNewer, finishOlder] : [finishOlder, finishNewer]
+  await earlier()
+  await later()
+  h.fetchFn.mockRejectedValue(new TypeError('Failed to fetch'))
+
+  expect(await (await h.read('/api/vehicles/7')).text()).toBe('New name')
+})
+
+it('keeps the last good copy when a later read fails, and reads of other addresses do not interfere', async () => {
+  const h = harness()
+  h.fetchFn.mockImplementationOnce(async () => new Response('car 7')).mockImplementationOnce(async () => new Response('car 8'))
+  await Promise.all([h.read('/api/vehicles/7'), h.read('/api/vehicles/8')])
+  h.fetchFn.mockRejectedValue(new TypeError('Failed to fetch'))
+
+  expect(await (await h.read('/api/vehicles/7')).text()).toBe('car 7')
+  expect(await (await h.read('/api/vehicles/8')).text()).toBe('car 8')
 })

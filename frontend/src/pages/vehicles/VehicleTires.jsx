@@ -17,6 +17,14 @@ import { localDate } from '../../utils/dateFormat'
 
 const POSITIONS = ['FL', 'FR', 'RL', 'RR']
 
+// FIX-205: today's mileage is a starting value for a new event only. An existing event keeps what it
+// has, and an unknown reading stays unknown: filled in with the current mileage, a date correction
+// turned an unknown stretch into a known one and brought up a rotation alert that nobody measured.
+function eventOdometerDefault(event, vehicle) {
+  if (event) return event.odometer ?? ''
+  return vehicle.current_mileage ?? ''
+}
+
 function TireForm({ mode, record, event, vehicle, purchases, onSaved, onClose, onQueued }) {
   const { t } = useTranslation()
   const { formatCurrency } = useCurrency()
@@ -28,7 +36,7 @@ function TireForm({ mode, record, event, vehicle, purchases, onSaved, onClose, o
     tires: ['A', 'B', 'C', 'D'], purchase_entry_id: record?.purchase_entry_id || '',
     rotation_interval: record?.rotation_interval ?? '', tread_unit: record?.tread_unit || 'mm', tread_threshold: record?.tread_threshold ?? '',
   } : mode === 'reading' ? { date: localDate(), tire_id: record.tires[0].id, depth: '', unit: record.tread_unit }
-    : { date: event?.date || localDate(), odometer: event?.odometer ?? vehicle.current_mileage ?? '', positions: event?.positions || record.positions }
+    : { date: event?.date || localDate(), odometer: eventOdometerDefault(event, vehicle), positions: event?.positions || record.positions }
   const { register, handleSubmit, watch, formState: { isDirty } } = useForm({ defaultValues: defaults })
   const markSaved = useUnsavedChanges(isDirty)
   useEffect(() => { if (record) mutation.capture(record) }, [record, mutation])

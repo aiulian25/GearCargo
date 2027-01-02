@@ -67,6 +67,15 @@ const Icons = {
   ),
 }
 
+function ListLoadFailed({ t, onRetry }) {
+  return (
+    <div className="text-center py-8">
+      <p role="alert" className="text-sm text-red-500">{t('admin.security.loadFailed')}</p>
+      <button type="button" className="btn btn-secondary btn-sm mt-2" onClick={onRetry}>{t('common.retry')}</button>
+    </div>
+  )
+}
+
 export default function SecurityBlocking() {
   const { t } = useTranslation()
   
@@ -78,6 +87,9 @@ export default function SecurityBlocking() {
   const [blockedDevices, setBlockedDevices] = useState([])
   const [failedLogins, setFailedLogins] = useState([])
   const [failedLoginsSummary, setFailedLoginsSummary] = useState(null)
+  // The answer's body is `response.data`; reading the wrapper showed empty panels (FIX-133). A read
+  // that failed is told apart from an empty list.
+  const [failedList, setFailedList] = useState(null)
   
   // Modal states
   const [showBlockIPModal, setShowBlockIPModal] = useState(false)
@@ -104,10 +116,11 @@ export default function SecurityBlocking() {
     setLoading(true)
     try {
       const response = await adminApi.getBlockedSummary()
-      setSummary(response)
+      setSummary(response.data)
+      setFailedList(current => (current === 'overview' ? null : current))
     } catch (error) {
       console.error('Failed to load summary:', error)
-      toast.error('Failed to load security summary')
+      setFailedList('overview')
     } finally {
       setLoading(false)
     }
@@ -116,28 +129,34 @@ export default function SecurityBlocking() {
   const loadBlockedIPs = async () => {
     try {
       const response = await adminApi.getBlockedIPs()
-      setBlockedIPs(response.blocked_ips || [])
+      setBlockedIPs(response.data.blocked_ips || [])
+      setFailedList(current => (current === 'ips' ? null : current))
     } catch (error) {
       console.error('Failed to load blocked IPs:', error)
+      setFailedList('ips')
     }
   }
   
   const loadBlockedDevices = async () => {
     try {
       const response = await adminApi.getBlockedDevices()
-      setBlockedDevices(response.blocked_devices || [])
+      setBlockedDevices(response.data.blocked_devices || [])
+      setFailedList(current => (current === 'devices' ? null : current))
     } catch (error) {
       console.error('Failed to load blocked devices:', error)
+      setFailedList('devices')
     }
   }
   
   const loadFailedLogins = async () => {
     try {
       const response = await adminApi.getFailedLogins()
-      setFailedLogins(response.failed_logins || [])
-      setFailedLoginsSummary(response.summary || null)
+      setFailedLogins(response.data.failed_logins || [])
+      setFailedLoginsSummary(response.data.summary || null)
+      setFailedList(current => (current === 'failed-logins' ? null : current))
     } catch (error) {
       console.error('Failed to load failed logins:', error)
+      setFailedList('failed-logins')
     }
   }
   
@@ -226,6 +245,7 @@ export default function SecurityBlocking() {
       </div>
       
       {/* Overview Tab */}
+      {activeTab === 'overview' && failedList === 'overview' && <ListLoadFailed t={t} onRetry={loadSummary} />}
       {activeTab === 'overview' && summary && (
         <div className="space-y-4">
           {/* Stats Cards */}
@@ -301,7 +321,7 @@ export default function SecurityBlocking() {
           {/* Recent Blocked Devices */}
           {summary.blocked_devices?.recent?.length > 0 && (
             <div>
-              <h4 className="text-xs font-medium text-(--color-text-muted) mb-2">{t('admin.security.blockedDevices') || 'Recent Blocked Devices'}</h4>
+              <h4 className="text-xs font-medium text-(--color-text-muted) mb-2">{t('admin.security.recentBlockedDevices')}</h4>
               <div className="space-y-2">
                 {summary.blocked_devices.recent.slice(0, 3).map(device => (
                   <div key={device.id} className="bg-(--color-bg-tertiary) rounded-lg p-2 flex items-center justify-between">
@@ -347,11 +367,12 @@ export default function SecurityBlocking() {
             </button>
           </div>
           
-          {blockedIPs.length === 0 ? (
+          {failedList === 'ips' && <ListLoadFailed t={t} onRetry={loadBlockedIPs} />}
+          {failedList !== 'ips' && (blockedIPs.length === 0 ? (
             <div className="text-center py-8 text-(--color-text-muted)">
               <div className="mb-2">{Icons.shield}</div>
-              <p className="text-sm">No blocked IPs</p>
-              <p className="text-2xs">IPs are auto-blocked after 3 failed login attempts</p>
+              <p className="text-sm">{t('admin.security.noBlockedIPs')}</p>
+              <p className="text-2xs">{t('admin.security.ipsBlockedAfterFailures')}</p>
             </div>
           ) : (
             <div className="space-y-2">
@@ -420,7 +441,7 @@ export default function SecurityBlocking() {
                 </div>
               ))}
             </div>
-          )}
+          ))}
         </div>
       )}
       
@@ -433,11 +454,12 @@ export default function SecurityBlocking() {
             </span>
           </div>
           
-          {blockedDevices.length === 0 ? (
+          {failedList === 'devices' && <ListLoadFailed t={t} onRetry={loadBlockedDevices} />}
+          {failedList !== 'devices' && (blockedDevices.length === 0 ? (
             <div className="text-center py-8 text-(--color-text-muted)">
               <div className="mb-2">{Icons.monitor}</div>
-              <p className="text-sm">No blocked devices</p>
-              <p className="text-2xs">Devices are auto-blocked after 3 failed login attempts</p>
+              <p className="text-sm">{t('admin.security.noBlockedDevices')}</p>
+              <p className="text-2xs">{t('admin.security.devicesBlockedByAdministrator')}</p>
             </div>
           ) : (
             <div className="space-y-2">
@@ -512,7 +534,7 @@ export default function SecurityBlocking() {
                 </div>
               ))}
             </div>
-          )}
+          ))}
         </div>
       )}
       
@@ -522,21 +544,22 @@ export default function SecurityBlocking() {
           {failedLoginsSummary && (
             <div className="bg-(--color-bg-tertiary) rounded-lg p-3">
               <div className="flex items-center justify-between mb-2">
-                <span className="text-sm font-medium">Last {failedLoginsSummary.days_included} days</span>
-                <span className="text-lg font-bold text-red-500">{failedLoginsSummary.total_failed} failed</span>
+                <span className="text-sm font-medium">{t('admin.security.refusedSignInsInDays', { days: failedLoginsSummary.days_included })}</span>
+                <span className="text-lg font-bold text-red-500">{t('admin.security.refusedSignInsCount', { count: failedLoginsSummary.total_failed })}</span>
               </div>
               {failedLoginsSummary.top_ips?.length > 0 && (
                 <div className="text-2xs text-(--color-text-muted)">
-                  Top IPs: {failedLoginsSummary.top_ips.slice(0, 3).map(ip => `${ip.ip} (${ip.count})`).join(', ')}
+                  {t('admin.security.topFailedPasswordIPs')}: {failedLoginsSummary.top_ips.slice(0, 3).map(ip => `${ip.ip} (${ip.count})`).join(', ')}
                 </div>
               )}
             </div>
           )}
           
-          {failedLogins.length === 0 ? (
+          {failedList === 'failed-logins' && <ListLoadFailed t={t} onRetry={loadFailedLogins} />}
+          {failedList !== 'failed-logins' && (failedLogins.length === 0 ? (
             <div className="text-center py-8 text-(--color-text-muted)">
               <div className="mb-2">{Icons.check}</div>
-              <p className="text-sm">No recent failed logins</p>
+              <p className="text-sm">{t('admin.security.noFailedLogins')}</p>
             </div>
           ) : (
             <div className="space-y-2">
@@ -572,7 +595,7 @@ export default function SecurityBlocking() {
                 </div>
               ))}
             </div>
-          )}
+          ))}
           
           <button 
             onClick={loadFailedLogins}

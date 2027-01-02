@@ -5,6 +5,7 @@ import { DateFormatProvider } from '../contexts/DateFormatContext'
 import { LanguageProvider } from '../contexts/LanguageContext'
 import { useAuth } from '../contexts/AuthContext'
 import { translations } from '../i18n/translations'
+import toast from 'react-hot-toast'
 import { getBoundIdentity } from '../utils/offlineIdentity'
 import { sameLayout } from '../utils/dashboardLayout'
 import Dashboard from '../pages/Dashboard'
@@ -46,12 +47,12 @@ function Route() {
 }
 
 // Model the owner's confirmed profile changing only when the server accepts a write.
-async function openDashboard({ user = { id: 7, dashboard_layout: layout() }, vehicles = () => garage } = {}) {
+async function openDashboard({ user = { id: 7, dashboard_layout: layout() }, vehicles = () => garage, dueItems = [reminder] } = {}) {
   localStorage.setItem('language', 'en')
   vi.spyOn(api, 'get').mockImplementation(async path => {
     if (path === '/vehicles') return { data: { vehicles: await vehicles() } }
     if (path === '/insurance/badges') return { data: { badges: [] } }
-    if (path === '/due') return { data: { items: [reminder] } }
+    if (path === '/due') return { data: { items: dueItems } }
     if (path === '/vehicles/recent-transactions?limit=5') return { data: { transactions: [refill] } }
     throw new Error('Unexpected dashboard read ' + path)
   })
@@ -122,7 +123,8 @@ it('renders the saved DOM order and keeps the due and recent feeds without a gar
 
 it('distinguishes widgets without content from an all-hidden layout', async () => {
   const saved = layout(ids, ['fuel_prices', 'garage'])
-  await openDashboard({ user: { id: 7, dashboard_layout: saved }, vehicles: () => [] })
+  // An account without vehicles has no vehicle-bound work to list.
+  await openDashboard({ user: { id: 7, dashboard_layout: saved }, vehicles: () => [], dueItems: [] })
   expectPanels([])
   expect(screen.getByText(labels.noContent)).toBeTruthy()
   expect(screen.queryByText(labels.empty)).toBeNull()
@@ -524,4 +526,33 @@ it('keeps the four-widget editor on older profiles until the server advertises t
   expect(rows()).toEqual([...ids, 'fleet_forecast'])
   expect(document.getElementById('show-fleet_forecast').checked).toBe(false)
   expect(button(common.save).disabled).toBe(true)
+})
+
+// FIX-164: an order the server refuses because the garage changed shows the saved garage to arrange again.
+it('shows the current garage, still in reorder mode, when the order was made from an older garage', async () => {
+  const added = { id: 3, name: 'Trailer' }
+  let current = garage
+  await openDashboard({ vehicles: () => current })
+  fireEvent.click(screen.getByTitle(dashboard.reorderVehicles))
+  current = [...garage, added]
+  api.post.mockRejectedValueOnce({ response: { status: 409, data: { code: 'VEHICLE_ORDER_CHANGED', order: [1, 2, 3] } } })
+
+  const shown = vi.spyOn(toast, 'error')
+  await save()
+
+  expect(await screen.findByRole('heading', { name: 'Trailer' })).toBeTruthy()
+  expect(shown).toHaveBeenCalledWith(dashboard.reorderChanged)
+  expect(screen.queryByTitle(dashboard.reorderVehicles)).toBeNull()
+})
+
+// FIX-178: the card's actions are their own controls after the card link, not buttons inside it.
+it('places each garage card action after the card link, outside it', async () => {
+  await openDashboard()
+  for (const name of [common.edit, common.details, common.delete]) {
+    const controls = screen.getAllByTitle(name)
+    expect(controls.every(control => control.closest('a') === null)).toBe(true)
+  }
+  const card = screen.getByRole('heading', { name: 'Van' }).closest('a')
+  const order = [...card.parentElement.querySelectorAll('a, button')].map(element => element.title || 'link')
+  expect(order).toEqual(['link', common.edit, common.details, common.delete])
 })

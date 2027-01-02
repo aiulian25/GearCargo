@@ -35,6 +35,12 @@ def resolve_backend(configured: str, rq_available: bool) -> str:
     return _THREAD
 
 
+def uses_rq(config):
+    """Whether the configured backend is RQ, read the one way dispatch and readiness share: readiness
+    compared the raw setting, so "RQ" queued work on RQ while a stopped worker went unreported (FIX-115)."""
+    return str(config.get('TASK_QUEUE_BACKEND') or '').strip().lower() == _RQ
+
+
 def _rq_queue():
     """Return an RQ Queue bound to the app's Redis, or None if unavailable."""
     try:
@@ -92,9 +98,7 @@ def enqueue_task(func, *args, description=None, **kwargs):
     treat the work as fire-and-forget; status, when needed, is tracked in the
     caller's domain model. OCR admission does not use this generic API.
     """
-    configured = current_app.config.get('TASK_QUEUE_BACKEND', _THREAD)
-
-    if str(configured or '').strip().lower() == _RQ:
+    if uses_rq(current_app.config):
         queue = _rq_queue()
         if queue is not None:
             return queue.enqueue(func, *args, description=description, **kwargs)
@@ -106,12 +110,22 @@ def enqueue_task(func, *args, description=None, **kwargs):
 def build_worker(app):
     """Build an RQ worker bound to the app's queue/Redis.
 
-    Used by rq_worker.py. Uses ``SimpleWorker`` (no fork) so the app context
-    pushed by the worker entrypoint stays active for every job.
+    Used by rq_worker.py. Uses ``SimpleWorker`` (no fork). Each job runs in an application context
+    of its own, holding the shared restore lease the thread backend's jobs hold (FIX-254): a job
+    waits for an exclusive restore, inside its own timeout, and fails visibly while one awaits
+    recovery. The context ends with the job, which rolls back and releases its database session,
+    so a statement that failed in one job cannot break the next (FIX-255). An idle worker holds
+    neither a context nor the lease. Jobs queued before this existed run the same way.
     """
     from redis import Redis
     from rq import Queue, SimpleWorker
+    from rq.job import Job
+
+    class GuardedJob(Job):
+        def _execute(self):
+            with guarded_app_context(app):
+                return super()._execute()
 
     conn = Redis.from_url(app.config['REDIS_URL'])
     name = app.config.get('TASK_QUEUE_NAME', 'gearcargo')
-    return SimpleWorker([Queue(name, connection=conn)], connection=conn)
+    return SimpleWorker([Queue(name, connection=conn, job_class=GuardedJob)], connection=conn, job_class=GuardedJob)

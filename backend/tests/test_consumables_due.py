@@ -347,3 +347,57 @@ def test_update_consumable_clears_the_install_date(app, client, user, auth_heade
     assert response.status_code == 200, response.get_json()
     with app.app_context():
         assert db.session.get(ConsumableEntry, entry_id).install_date is None
+
+
+# FIX-079: the form now sends only the fact that was edited; the stored pair and the wear follow that.
+def _distinct_facts(user_id):
+    vehicle = _mk_vehicle(user_id, mileage=1850)
+    item = ConsumableEntry(user_id=user_id, vehicle_id=vehicle.id, consumable_type='tire', amount=200,
+                           date=date(2026, 3, 1), install_date=date(2026, 3, 5), odometer=1000, install_odometer=1200,
+                           expected_lifespan_km=10000, expected_lifespan_months=48)
+    db.session.add(item)
+    db.session.commit()
+    return item.id
+
+
+def _facts_and_wear(client, headers, item_id):
+    read = client.get(f'/api/consumables/{item_id}', headers=headers).get_json()
+    read = read.get('entry', read)
+    facts = {field: read[field] for field in ('date', 'install_date', 'odometer', 'install_odometer')}
+    return facts, db.session.get(ConsumableEntry, item_id).wear_estimate(1850)
+
+
+@pytest.mark.parametrize('edit, changed', [
+    ({'notes': 'Edited note'}, {}),
+    ({'date': '2026-03-02'}, {'date': '2026-03-02'}),
+    ({'install_odometer': 1300}, {'install_odometer': 1300}),
+])
+def test_an_edit_of_one_fact_leaves_the_other_purchase_and_installation_facts(client, user, auth_headers, edit, changed):
+    item_id = _distinct_facts(user.id)
+    headers = auth_headers(user.id)
+    facts_before, wear_before = _facts_and_wear(client, headers, item_id)
+
+    assert client.put(f'/api/consumables/{item_id}', headers=headers, json=edit).status_code == 200
+
+    facts_after, wear_after = _facts_and_wear(client, headers, item_id)
+    assert facts_after == {**facts_before, **changed}
+    if 'install_odometer' not in changed:
+        assert wear_after == wear_before
+
+
+def test_list_pages_reach_every_entry_once_with_equal_dates(app, client, user, auth_headers):
+    """FIX-083: 50 entries on one day and one older: two pages, each entry exactly once."""
+    vehicle = _mk_vehicle(user.id)
+    for _ in range(50):
+        db.session.add(ConsumableEntry(user_id=user.id, vehicle_id=vehicle.id, date=date(2026, 4, 1), consumable_type='wipers'))
+    oldest = ConsumableEntry(user_id=user.id, vehicle_id=vehicle.id, date=date(2026, 1, 1), consumable_type='battery')
+    db.session.add(oldest)
+    db.session.commit()
+    headers = auth_headers(user.id)
+
+    pages = [client.get(f'/api/consumables?vehicle_id={vehicle.id}&page={page}', headers=headers).json for page in (1, 2)]
+    ids = [entry['id'] for answer in pages for entry in answer['entries']]
+
+    assert [len(answer['entries']) for answer in pages] == [50, 1] and pages[0]['pages'] == 2
+    assert len(set(ids)) == 51 and ids[-1] == oldest.id
+    assert ids[:50] == sorted(ids[:50], reverse=True)

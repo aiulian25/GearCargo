@@ -219,7 +219,9 @@ def resolve_task(task):
                         extra = dict(due_mileage=mileage, repeat_mileage=target.repeat_mileage,
                             recurrence_anchor_date=target.recurrence_anchor_date or target.due_date,
                             recurrence_end=target.recurrence_end, reminder_type=target.reminder_type,
-                            notify_days_before=target.notify_days_before, notify_email=target.notify_email, notify_push=target.notify_push)
+                            notify_days_before=target.notify_days_before, notify_email=target.notify_email, notify_push=target.notify_push,
+                            # As after an ordinary completion, the next occurrence stays in, or out of, the calendar subscription.
+                            calendar_sync=target.calendar_sync)
                     else:
                         from dateutil.relativedelta import relativedelta
                         step = {'daily': 'days', 'weekly': 'weeks', 'monthly': 'months', 'yearly': 'years'}.get(target.frequency)

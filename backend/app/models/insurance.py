@@ -3,10 +3,14 @@ GearCargo - Insurance Policy Model
 """
 
 from datetime import datetime
+from decimal import Decimal
 from app.utils.timeutils import utc_naive_now, utc_today, isoformat_utc
 from app import db
 from app.models.user import owner_currency
 from app.utils.revisions import next_revision
+
+
+MONTHS_PER_YEAR = 12
 
 
 class InsurancePolicy(db.Model):
@@ -80,6 +84,15 @@ class InsurancePolicy(db.Model):
         'yearly': 1,
         'one_time': 1,
     }
+
+    @property
+    def monthly_premium(self):
+        """The premium per month as an exact decimal. Dividing the float annual figure by 12 gave
+        8.334999… for £100.02, which rounded to £8.33 instead of £8.34 (FIX-177)."""
+        if self.premium is None:
+            return Decimal(0)
+        multiplier = self.FREQUENCY_MULTIPLIER.get(self.payment_frequency or 'annual', 1)
+        return Decimal(str(self.premium)) * multiplier / MONTHS_PER_YEAR
 
     @property
     def annualized_premium(self):

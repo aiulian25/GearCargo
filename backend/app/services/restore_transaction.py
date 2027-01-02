@@ -31,6 +31,9 @@ LEASE_RETRY_SECONDS = 0.1
 RETRY_AFTER_SECONDS = 5
 SERVER_BUSY_CODE = 'SERVER_BUSY'
 SERVER_BUSY_MESSAGE = 'The server is busy right now. Try again in a few seconds.'
+RESTORE_INTENT_FILE = 'restore-intent'
+# Work other than a restore holds the application: say it is busy, never invent a restore phase.
+BUSY_PHASE = 'busy'
 NOTHING_TO_RECOVER = 'idle'
 # Where start-up leaves what it recovered (app.extensions), for `flask recover-restores` to report.
 STARTUP_RECOVERY = 'restore_recovery_at_startup'
@@ -188,6 +191,32 @@ def activity_guard(*, exclusive=False, pending=False, blocking=False, wait=0):
         with _fd_lock:
             _open_fds.discard(fd)
             os.close(fd)
+
+
+@contextmanager
+def restore_intent():
+    """Held by a restore for as long as it runs, journal or not, so the status can say a restore is
+    under way. Other work that holds the application, such as file cleanup, is only busy (FIX-129).
+    A process that dies releases it with its file descriptor."""
+    root = state_root()
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(root / RESTORE_INTENT_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _restore_under_way():
+    path = state_root() / RESTORE_INTENT_FILE
+    if not path.exists():
+        return False
+    fd = os.open(path, os.O_RDWR)
+    try:
+        return not _locked(fd, fcntl.LOCK_SH)
+    finally:
+        os.close(fd)
 
 
 @contextmanager
@@ -537,7 +566,9 @@ def recovery_status():
         with activity_guard():
             return {'maintenance': False, 'phase': 'idle'}
     except RestoreBusy:
-        return {'maintenance': True, 'phase': 'validating'}
+        if _restore_under_way():
+            return {'maintenance': True, 'phase': 'validating'}
+        return {'maintenance': False, 'phase': BUSY_PHASE}
 
 
 def _refusal(exc):
@@ -559,8 +590,9 @@ def init_restore_coordination(app, presents_access_token):
         if request.path == '/api/backup/recovery-status' or not (
                 request.path.startswith('/api/') or request.path.startswith('/uploads/')):
             return
-        exclusive = request.path in {'/api/backup/import', '/api/backup/import/lubelog', '/api/backup/system/import',
-                                      '/api/backup/external/restore'} or request.path.startswith('/api/backup/restore/')
+        restoring = request.path in {'/api/backup/import', '/api/backup/import/lubelog', '/api/backup/system/import',
+                                     '/api/backup/external/restore'} or request.path.startswith('/api/backup/restore/')
+        exclusive = restoring
         # Permanent deletion and its cleanup also need write exclusion, before auth writes.
         exclusive = exclusive or (request.method == 'DELETE' and (
             request.endpoint in {'admin.delete_user', 'auth.delete_account', 'attachments.delete_attachment'} or (request.endpoint == 'vehicles.delete_vehicle'
@@ -578,11 +610,18 @@ def init_restore_coordination(app, presents_access_token):
         except RestoreBusy as exc:
             return _refusal(exc)
         g._restore_activity_lease = lease
+        if restoring and exclusive:
+            intent = restore_intent()
+            intent.__enter__()
+            g._restore_intent = intent
 
     app.before_request_funcs.setdefault(None, []).insert(0, enter)
 
     @app.teardown_request
     def leave(_error):
+        intent = g.pop('_restore_intent', None)
+        if intent:
+            intent.__exit__(None, None, None)
         lease = g.pop('_restore_activity_lease', None)
         if lease:
             lease.__exit__(None, None, None)

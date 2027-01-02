@@ -23,8 +23,8 @@ vi.mock('../hooks/useDateFormat', () => ({ useDateFormat: () => ({ formatDate: v
 vi.mock('../components/ui/ConfirmDialog', () => ({ useConfirm: () => confirm }))
 vi.mock('react-hot-toast', () => ({ default: { success: vi.fn(), error: vi.fn() } }))
 
-const EUR_GROUP = { currency: 'EUR', count: 24, first_date: '2026-01-10', last_date: '2026-07-26' }
-const USD_GROUP = { currency: 'USD', count: 1, first_date: '2026-02-01', last_date: '2026-02-01' }
+const EUR_GROUP = { currency: 'EUR', count: 24, first_date: '2026-01-10', last_date: '2026-07-26', review_token: 'eur-as-shown' }
+const USD_GROUP = { currency: 'USD', count: 1, first_date: '2026-02-01', last_date: '2026-02-01', review_token: 'usd-as-shown' }
 const review = groups => ({ data: { account_currency: 'GBP', groups } })
 const onRelabelled = vi.fn()
 
@@ -67,7 +67,7 @@ describe('currency review prompt', () => {
 
     fireEvent.click((await screen.findAllByRole('button', { name: 'Mark them as GBP' }))[0])
 
-    await waitFor(() => expect(vehicleApi.resolveCurrencyReview).toHaveBeenCalledWith('EUR', 'relabel'))
+    await waitFor(() => expect(vehicleApi.resolveCurrencyReview).toHaveBeenCalledWith('EUR', 'relabel', 'eur-as-shown'))
     expect(confirm).toHaveBeenCalledWith({
       title: 'Mark these records as GBP?',
       message: translations.en.currencyReview.confirmMessage,
@@ -96,7 +96,7 @@ describe('currency review prompt', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'They are in EUR' }))
 
-    await waitFor(() => expect(vehicleApi.resolveCurrencyReview).toHaveBeenCalledWith('EUR', 'keep'))
+    await waitFor(() => expect(vehicleApi.resolveCurrencyReview).toHaveBeenCalledWith('EUR', 'keep', 'eur-as-shown'))
     await waitFor(() => expect(screen.queryByText(/Older records marked EUR/)).toBeNull())
     expect(confirm).not.toHaveBeenCalled()
     expect(toast.success).not.toHaveBeenCalled()
@@ -115,6 +115,24 @@ describe('currency review prompt', () => {
     expect(screen.getByText(/Older records marked EUR/)).toBeTruthy()
     await waitFor(() => expect(screen.getByRole('button', { name: 'They are in EUR' }).disabled).toBe(false))
     expect(onRelabelled).not.toHaveBeenCalled()
+  })
+
+  it('shows the group as it is now when it changed after it was shown, and relabels nothing (FIX-040)', async () => {
+    const changed = { ...EUR_GROUP, count: 25, review_token: 'eur-as-it-is-now' }
+    vehicleApi.resolveCurrencyReview.mockRejectedValueOnce({ response: { data: {
+      error: 'English server text', message_key: 'currencyReview.changed', account_currency: 'RON', groups: [changed] } } })
+    renderPrompt()
+
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Mark them as GBP' }))[0])
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(translations.en.currencyReview.changed))
+    expect(await screen.findByText(/Older records marked EUR: 25\. Your currency is RON\./)).toBeTruthy()
+    expect(onRelabelled).not.toHaveBeenCalled()
+
+    vehicleApi.resolveCurrencyReview.mockResolvedValueOnce({ data: { account_currency: 'RON', groups: [], relabelled: 25 } })
+    fireEvent.click(screen.getByRole('button', { name: 'Mark them as RON' }))
+
+    await waitFor(() => expect(vehicleApi.resolveCurrencyReview).toHaveBeenLastCalledWith('EUR', 'relabel', 'eur-as-it-is-now'))
   })
 
   it('keeps the same placeholders in every language', () => {

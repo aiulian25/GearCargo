@@ -6,7 +6,8 @@ const DELETE_DOCUMENTS_PARAMS = { documents: 'delete' }
 
 export function documentsChoice(record, t) {
   const count = record?.attachments?.length || 0
-  if (!count) return {}
+  // A reminder its service keeps is dismissed, and its documents stay whatever is chosen (FIX-213).
+  if (!count || record?.keeps_documents_on_delete) return {}
   if (count === 1) {
     return { message: t('expenseDocuments.staysOne'), choice: { label: t('expenseDocuments.deleteOne') } }
   }

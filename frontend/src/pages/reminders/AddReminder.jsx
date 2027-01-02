@@ -9,8 +9,12 @@ import { reminderApi, vehicleApi } from '../../services/api'
 import { addDays, addMonths, format } from 'date-fns'
 import { useTranslation } from '../../contexts/LanguageContext'
 import { DEFAULT_REMINDER_TYPE, GLOBAL_REMINDER_TYPES, defaultReminderTitle, reminderCreatePayload } from '../../utils/reminderTypes'
+import { isWholeNumberOrBlank, wholeNumber } from '../../utils/wholeNumber'
+import { normalizeDistanceUnit } from '../../utils/fuelEconomy'
 
 const FALLBACK_TITLE = 'Reminder'
+
+const DISTANCE_UNIT_LABELS = { miles: 'mi', km: 'km' }
 
 export default function AddReminder() {
   const mutation = useMutationIntent()
@@ -69,6 +73,12 @@ export default function AddReminder() {
     }
   }, [reminderType, setValue, watch])
   
+  // FIX-209: a threshold is in the selected vehicle's own unit, so the labels name that unit. With no
+  // vehicle chosen yet, or one whose unit is not set, they name none.
+  const selectedVehicle = vehicles.find(vehicle => String(vehicle.id) === String(watch('vehicle_id')))
+  const distanceUnit = selectedVehicle?.distance_unit
+    ? DISTANCE_UNIT_LABELS[normalizeDistanceUnit(selectedVehicle.distance_unit)] : null
+
   const markSaved = useUnsavedChanges(isDirty)
 
   const onSubmit = async (data) => {
@@ -85,7 +95,7 @@ export default function AddReminder() {
         vehicle_id: parseInt(data.vehicle_id),
         due_mileage: data.due_mileage === '' || data.due_mileage == null ? null : Number(data.due_mileage),
         repeat_interval: data.repeat_interval || null,
-        repeat_mileage: data.repeat_mileage ? parseInt(data.repeat_mileage) : null,
+        repeat_mileage: wholeNumber(data.repeat_mileage),
       }, mutation.options())
       
       if (!markSaved()) return
@@ -227,9 +237,10 @@ export default function AddReminder() {
             <input
               id="due_date"
               type="date"
-              {...register('due_date')}
+              {...register('due_date', { required: t('reminders.dueDateRequired') })}
               className="input"
             />
+            {errors.due_date && <p role="alert" className="text-xs text-red-500 mt-1">{errors.due_date.message}</p>}
             
             {/* Quick dates */}
             <div className="flex flex-wrap gap-2 mt-2">
@@ -248,7 +259,7 @@ export default function AddReminder() {
           
           <div>
             <label htmlFor="due_mileage" className="block text-xs text-(--color-text-muted) mb-1">
-              {t('reminders.dueAtMileage')}
+              {distanceUnit ? t('reminders.dueAtMileage', { unit: distanceUnit }) : t('reminders.dueAtMileagePlain')}
             </label>
             <input
               id="due_mileage"
@@ -284,13 +295,16 @@ export default function AddReminder() {
             
             <div>
               <label htmlFor="repeat_mileage" className="block text-xs text-(--color-text-muted) mb-1">
-                {t('reminders.everyXKm')}
+                {distanceUnit ? t('reminders.everyXKm', { unit: distanceUnit }) : t('reminders.everyXDistance')}
               </label>
               <input
                 id="repeat_mileage"
                 type="number" inputMode="decimal"
                 {...register('repeat_mileage', { min: { value: 1, message: t('validation.invalidNumber') },
-                  validate: value => !value || (watch('repeat_interval') && watch('due_mileage') !== '') || t('reminderDelivery.intervalRequired') })}
+                  validate: {
+                    whole: value => isWholeNumberOrBlank(value) || t('validation.wholeNumber'),
+                    interval: value => !value || (watch('repeat_interval') && watch('due_mileage') !== '') || t('reminderDelivery.intervalRequired'),
+                  } })}
                 className="input"
                 placeholder="e.g., 15000"
               />

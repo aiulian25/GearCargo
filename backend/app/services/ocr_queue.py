@@ -15,6 +15,7 @@ from sqlalchemy import select, update, func, or_
 
 from app import db
 from app.models import Attachment, OcrSlot
+from app.services.attachment_files import publish_staged
 from app.services.scheduler_ownership import ExecutionLock, LostJobOwnership, database_now, insert_for
 from app.services.restore_transaction import guarded_app_context
 
@@ -115,6 +116,27 @@ class Claim:
     deadline: object
 
 
+def _return_lost_scan(row, now):
+    row.ocr_state = 'failed' if row.ocr_attempts >= MAX_ATTEMPTS else 'retry'
+    row.ocr_error = 'worker_lost'
+    row.ocr_next_attempt_at = now
+    row.ocr_owner = row.ocr_lease_until = None
+
+
+def _scans_no_slot_owns(now):
+    """Running scans whose worker is gone and whose slot has since been taken by someone else.
+
+    A web decode that takes an expired slot replaces the slot's owner, so the next worker on that
+    slot no longer finds the scan through it. A live worker's scan always has its owner on a slot.
+    """
+    slot_owners = select(OcrSlot.owner).where(OcrSlot.owner.is_not(None))
+    return Attachment.query.filter(
+        Attachment.ocr_state == 'running',
+        or_(Attachment.ocr_lease_until.is_(None), Attachment.ocr_lease_until <= now),
+        or_(Attachment.ocr_owner.is_(None), Attachment.ocr_owner.not_in(slot_owners)),
+    ).all()
+
+
 def claim(slot):
     connection = admission()
     now = database_now(connection)
@@ -126,12 +148,11 @@ def claim(slot):
     if owner.owner:
         stale = db.session.query(Attachment).filter_by(ocr_owner=owner.owner, ocr_state='running').first()
         if stale:
-            stale.ocr_state = 'failed' if stale.ocr_attempts >= MAX_ATTEMPTS else 'retry'
-            stale.ocr_error = 'worker_lost'
-            stale.ocr_next_attempt_at = now
-            stale.ocr_owner = stale.ocr_lease_until = None
+            _return_lost_scan(stale, now)
         owner.owner = owner.attachment_id = owner.lease_until = None
         db.session.flush()
+    for detached in _scans_no_slot_owns(now):
+        _return_lost_scan(detached, now)
     row = Attachment.query.filter(Attachment.ocr_state.in_(('queued', 'retry')),
         Attachment.ocr_next_attempt_at <= now, Attachment.ocr_attempts < MAX_ATTEMPTS
         ).order_by(Attachment.ocr_next_attempt_at, Attachment.id).first()
@@ -162,8 +183,7 @@ def compute(work, lock):
     """Bound the whole OCR/PDF operation, including memory and child lifetime."""
     path = Path(work.filepath)
     # Recover a committed upload whose process died before its activation callback.
-    if not path.exists() and Path(str(path) + '.tmp').is_file():
-        os.replace(str(path) + '.tmp', path)
+    publish_staged(work.filepath)
     if not path.is_file():
         return None, 'file_missing'
     with db.engine.connect() as connection:

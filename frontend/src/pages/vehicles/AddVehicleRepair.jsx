@@ -13,6 +13,8 @@ import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import { normalizeDistanceUnit } from '../../utils/fuelEconomy'
 import ReceiptUpload from '../../components/ReceiptUpload'
 import ScanReceiptBanner from '../../components/ui/ScanReceiptBanner'
+import { UNKNOWN_CURRENCY_SYMBOL, formCurrency, withoutUnknownCurrency } from '../../utils/entryCurrency'
+import { hasStatedAmount } from '../../utils/statedAmount'
 
 // SVG Icons
 const Icons = {
@@ -62,7 +64,7 @@ function RepairForm({ vehicleId, editId, vehicle, entry, mutation, prefill, owne
       labor_cost: entry?.labor_cost ?? '',
       labor_hours: entry?.labor_hours ?? '',
       total_cost: entry?.amount ?? prefill?.amount ?? '',
-      currency: entry?.currency || prefill?.currency || currency.code,
+      currency: formCurrency(entry, prefill, currency.code),
       shop_name: entry?.garage_name || entry?.provider || prefill?.vendor || '',
       notes: entry?.notes || '',
       warranty_months: entry?.warranty_months ?? '',
@@ -70,7 +72,7 @@ function RepairForm({ vehicleId, editId, vehicle, entry, mutation, prefill, owne
       warranty_covered: entry?.under_warranty || false,
     }
   })
-  const entryCurrencySymbol = symbolFor(watch('currency'))
+  const entryCurrencySymbol = watch('currency') ? symbolFor(watch('currency')) : UNKNOWN_CURRENCY_SYMBOL
   
   const fieldError = name => receipt && errors[name] && (
     <p role="alert" className="text-xs text-red-500 mt-1">{errors[name].message}</p>
@@ -82,14 +84,14 @@ function RepairForm({ vehicleId, editId, vehicle, entry, mutation, prefill, owne
   
   // Opening a saved record must preserve its total, including any adjustments.
   useEffect(() => {
-    if (receipt) return
+    if (receipt || hasStatedAmount(prefill)) return
     if (entry && partsCost === (entry.parts_cost ?? '') && laborCost === (entry.labor_cost ?? '')) return
     const parts = parseFloat(partsCost) || 0
     const labor = parseFloat(laborCost) || 0
     if (parts > 0 || labor > 0) {
       setValue('total_cost', (parts + labor).toFixed(2))
     }
-  }, [partsCost, laborCost, setValue, entry, receipt])
+  }, [partsCost, laborCost, setValue, entry, receipt, prefill])
 
   const [typesDirty, setTypesDirty] = useState(false)
   const markSaved = useUnsavedChanges(isDirty || prefill || receiptFile || uploadedAttachmentId || typesDirty)
@@ -105,7 +107,7 @@ function RepairForm({ vehicleId, editId, vehicle, entry, mutation, prefill, owne
     setError('')
 
     try {
-      const payload = {
+      const payload = withoutUnknownCurrency({
         ...data,
         ...review.link,
         vehicle_id: parseInt(vehicleId),
@@ -120,7 +122,7 @@ function RepairForm({ vehicleId, editId, vehicle, entry, mutation, prefill, owne
         warranty_months: data.warranty_months === '' ? null : parseInt(data.warranty_months),
         warranty_km: data.warranty_km === '' ? null : parseInt(data.warranty_km),
         warranty_covered: !!data.warranty_covered,
-      }
+      })
       
       if (receiptFile || uploadedAttachmentId) {
         await saveExpenseWithReceipt({ resource: 'repairs', editId,

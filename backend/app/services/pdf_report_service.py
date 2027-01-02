@@ -9,6 +9,7 @@ import threading
 from calendar import monthrange
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import re
 from xml.sax.saxutils import escape
 from dateutil.relativedelta import relativedelta
 from reportlab.lib import colors
@@ -19,7 +20,7 @@ from reportlab.platypus import (
     SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle,
     Image, HRFlowable
 )
-from reportlab.lib.enums import TA_CENTER
+from reportlab.lib.enums import TA_CENTER, TA_RIGHT
 from reportlab.pdfbase.pdfmetrics import stringWidth
 from flask import current_app
 
@@ -41,18 +42,57 @@ SUCCESS_COLOR = colors.HexColor('#10B981')
 WARNING_COLOR = colors.HexColor('#F59E0B')
 DANGER_COLOR = colors.HexColor('#EF4444')
 _SHARED_FONT_LOCK = threading.Lock()
+# A font pair covering the supported languages (Romanian Ș/ț included). The release image installs it
+# (fonts-dejavu-core); Helvetica, the fallback, lacks those letters and printed them as boxes (FIX-275).
+REPORT_FONT_DIRECTORY = '/usr/share/fonts/truetype/dejavu'
+REPORT_FONT, REPORT_FONT_BOLD = 'ReportSans', 'ReportSansBold'
+FALLBACK_FONT, FALLBACK_FONT_BOLD = 'Helvetica', 'Helvetica-Bold'
+
+
+def report_fonts():
+    """(regular, bold) font names for both report renderers, registering the packaged pair once."""
+    from pathlib import Path
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    directory = Path(REPORT_FONT_DIRECTORY)
+    regular, bold = directory / 'DejaVuSans.ttf', directory / 'DejaVuSans-Bold.ttf'
+    if not (regular.is_file() and bold.is_file()):
+        return FALLBACK_FONT, FALLBACK_FONT_BOLD
+    with _SHARED_FONT_LOCK:
+        if REPORT_FONT not in pdfmetrics.getRegisteredFontNames():
+            pdfmetrics.registerFont(TTFont(REPORT_FONT, str(regular)))
+        if REPORT_FONT_BOLD not in pdfmetrics.getRegisteredFontNames():
+            pdfmetrics.registerFont(TTFont(REPORT_FONT_BOLD, str(bold)))
+    return REPORT_FONT, REPORT_FONT_BOLD
 
 
 def vehicle_label(vehicle):
-    """Make + model, falling back to the name the owner gave the car.
+    """The name the owner gave the car, with its make and model when they say something more.
 
-    R4-09: `f"{vehicle.make} {vehicle.model}"` rendered "None None" for a vehicle
-    identified only by its name — in the report heading, the per-vehicle total
-    row and the download filename.
+    Make and model alone made two Toyota Yaris cars look the same in headings, totals and
+    filenames (FIX-277). R4-09: never "None None" for a car known only by its name.
     """
-    return (f"{vehicle.make or ''} {vehicle.model or ''}".strip()
-            or vehicle.name
-            or 'Vehicle')
+    model = f"{vehicle.make or ''} {vehicle.model or ''}".strip()
+    name = (vehicle.name or '').strip()
+    if name and model and name.casefold() != model.casefold():
+        return f'{name} ({model})'
+    return name or model or 'Vehicle'
+
+
+def report_vehicle_labels(vehicles):
+    """Labels for one report, keyed by vehicle ID. Cars that would still read alike are numbered in report order."""
+    from collections import Counter
+    plain = {vehicle.id: vehicle_label(vehicle) for vehicle in vehicles}
+    repeated = {label for label, count in Counter(plain.values()).items() if count > 1}
+    seen = Counter()
+    labels = {}
+    for vehicle in vehicles:
+        label = plain[vehicle.id]
+        if label in repeated:
+            seen[label] += 1
+            label = f'{label} #{seen[label]}'
+        labels[vehicle.id] = label
+    return labels
 
 
 def get_period_dates(period, year=None, month=None):
@@ -198,7 +238,10 @@ def get_vehicle_entries(vehicle, start_date, end_date, currency='EUR', rates=Non
             if entry.liters is not None:
                 parts.append(f'{entry.liters:.2f}L')
             if entry.price_per_liter is not None:
-                parts.append(f'{entry.price_per_liter:.2f} {entry.currency or currency}/L')
+                # The price keeps its three stored places, and names a currency only when the fill has
+                # one: the viewer's currency used to be printed for a fill restored without one (FIX-274).
+                price = f'{entry.price_per_liter:.3f}'
+                parts.append(f'{price} {entry.currency}/L' if entry.currency else f'{price}/L')
             description = ' @ '.join(parts) or '-'
         elif row.category == 'charging':
             description = _charge_description(entry, row)
@@ -222,10 +265,22 @@ def get_vehicle_entries(vehicle, start_date, end_date, currency='EUR', rates=Non
         result[row.category].append({'date': row.date.strftime('%d/%m/%Y'),
             'description': description, 'amount': float(amount) if amount is not None else None,
             'unpriced': row.amount is None,
+            'currency_unknown': row.amount is not None and not row.currency,
             'odometer': f'{odometer:,} {vehicle.distance_unit or ""}'.strip() if odometer is not None else '-'})
     if result['charging']:
         result['charging_totals'] = _charging_totals(charging)
     return result
+
+
+def _amount_cell(entry):
+    """The amount column. Why an amount is missing is said here, where the width cannot cut it off."""
+    if entry['amount'] is not None:
+        return f"{entry['amount']:,.2f}"
+    if entry['unpriced']:
+        return 'Unknown'
+    if entry.get('currency_unknown'):
+        return 'Currency unknown'
+    return 'Excluded (FX)'
 
 
 def create_header_footer(canvas, doc, report_data):
@@ -238,7 +293,7 @@ def create_header_footer(canvas, doc, report_data):
     # Footer
     page_num = canvas.getPageNumber()
     footer_text = f"Page {page_num}"
-    canvas.setFont('Helvetica', 9)
+    canvas.setFont(report_fonts()[0], 9)
     canvas.setFillColor(TEXT_MUTED)
     canvas.drawCentredString(doc.width / 2 + doc.leftMargin, 0.5 * inch, footer_text)
     
@@ -292,13 +347,15 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None):
         bottomMargin=0.75 * inch
     )
     
-    # Styles
+    # Styles. Every style and table cell uses the report fonts, so names in any supported language print whole.
+    font, bold = report_fonts()
     styles = getSampleStyleSheet()
     
     # Custom styles
     title_style = ParagraphStyle(
         'CustomTitle',
         parent=styles['Heading1'],
+        fontName=bold,
         fontSize=24,
         textColor=HEADER_BG,
         spaceAfter=6,
@@ -308,6 +365,7 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None):
     subtitle_style = ParagraphStyle(
         'CustomSubtitle',
         parent=styles['Normal'],
+        fontName=font,
         fontSize=12,
         textColor=TEXT_MUTED,
         spaceAfter=20,
@@ -317,6 +375,7 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None):
     section_title_style = ParagraphStyle(
         'SectionTitle',
         parent=styles['Heading2'],
+        fontName=bold,
         fontSize=14,
         textColor=BRAND_COLOR,
         spaceBefore=20,
@@ -328,6 +387,7 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None):
     vehicle_title_style = ParagraphStyle(
         'VehicleTitle',
         parent=styles['Heading2'],
+        fontName=bold,
         fontSize=16,
         textColor=HEADER_BG,
         spaceBefore=25,
@@ -337,6 +397,7 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None):
     normal_style = ParagraphStyle(
         'CustomNormal',
         parent=styles['Normal'],
+        fontName=font,
         fontSize=10,
         textColor=TEXT_COLOR
     )
@@ -344,6 +405,7 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None):
     footer_style = ParagraphStyle(
         'FooterStyle',
         parent=styles['Normal'],
+        fontName=font,
         fontSize=10,
         textColor=TEXT_MUTED,
         alignment=TA_CENTER,
@@ -353,6 +415,7 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None):
     thank_you_style = ParagraphStyle(
         'ThankYou',
         parent=styles['Normal'],
+        fontName=font,
         fontSize=11,
         textColor=BRAND_COLOR,
         alignment=TA_CENTER,
@@ -407,8 +470,9 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None):
     generated_date = datetime.now(timezone.utc).strftime('%d %B %Y at %H:%M')
     
     # Build vehicle names list
+    labels = report_vehicle_labels(vehicles or [])
     if isinstance(vehicles, list) and len(vehicles) > 0:
-        vehicle_names = ', '.join([vehicle_label(v) + (f" ({v.license_plate})" if v.license_plate else '') for v in vehicles])
+        vehicle_names = ', '.join([labels[v.id] + (f" ({v.license_plate})" if v.license_plate else '') for v in vehicles])
         vehicle_count = len(vehicles)
     else:
         vehicle_names = "All Vehicles"
@@ -423,8 +487,8 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None):
     
     info_table = Table(info_data, colWidths=[1.5*inch, 4.5*inch])
     info_table.setStyle(TableStyle([
-        ('FONT', (0, 0), (0, -1), 'Helvetica-Bold', 10),
-        ('FONT', (1, 0), (1, -1), 'Helvetica', 10),
+        ('FONT', (0, 0), (0, -1), bold, 10),
+        ('FONT', (1, 0), (1, -1), font, 10),
         ('TEXTCOLOR', (0, 0), (-1, -1), TEXT_COLOR),
         ('ALIGN', (0, 0), (0, -1), 'RIGHT'),
         ('ALIGN', (1, 0), (1, -1), 'LEFT'),
@@ -445,11 +509,22 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None):
     has_charging = False
     fleet_charging = ChargingSummary() if len(vehicles) > 1 else None
     charging_style = ParagraphStyle('ChargingDetails', parent=normal_style, fontSize=9, leading=11)
+    # Table text wraps within its column. Descriptions were cut at 40 characters and still ran into
+    # the odometer column, and a long vehicle name pushed its total off the page (FIX-276).
+    cell_style = ParagraphStyle('Cell', parent=normal_style, fontSize=9, leading=11, splitLongWords=True)
+    number_style = ParagraphStyle('NumberCell', parent=cell_style, alignment=TA_RIGHT)
+    centred_style = ParagraphStyle('CentredCell', parent=cell_style, alignment=TA_CENTER)
+    total_label_style = ParagraphStyle('TotalLabel', parent=normal_style, fontName=bold, fontSize=11, leading=14,
+                                       textColor=HEADER_BG, alignment=TA_RIGHT, splitLongWords=True)
+    total_amount_style = ParagraphStyle('TotalAmount', parent=total_label_style, textColor=SUCCESS_COLOR)
+
+    def cell(text, style=cell_style):
+        return Paragraph(escape(str(text)), style)
     
     summary_notes = []
     for vehicle in vehicles:
         # Vehicle header
-        vehicle_name = vehicle_label(vehicle)
+        vehicle_name = labels[vehicle.id]
         if vehicle.year:
             vehicle_name += f" ({vehicle.year})"
         if vehicle.license_plate:
@@ -500,16 +575,12 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None):
                 table_data = [['Date', detail, 'Odometer', f'Amount ({currency})']]
                 for entry in entries[cat_key]:
                     description = entry['description']
-                    if charging:
-                        description = _charge_cell(description, charging_style)
-                    elif len(description) > 40:
-                        description = description[:40] + '...'
+                    description = _charge_cell(description, charging_style) if charging else cell(description)
                     table_data.append([
                         entry['date'],
                         description,
-                        entry['odometer'],
-                        f"{entry['amount']:,.2f}" if entry['amount'] is not None
-                        else ('Unknown' if entry['unpriced'] else 'Excluded (FX)')
+                        cell(entry['odometer'], centred_style),
+                        cell(_amount_cell(entry), number_style),
                     ])
                 
                 # Category subtotal
@@ -523,11 +594,11 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None):
                     # Header row
                     ('BACKGROUND', (0, 0), (-1, 0), BRAND_COLOR),
                     ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
-                    ('FONT', (0, 0), (-1, 0), 'Helvetica-Bold', 9),
+                    ('FONT', (0, 0), (-1, 0), bold, 9),
                     ('ALIGN', (0, 0), (-1, 0), 'CENTER'),
                     
                     # Data rows
-                    ('FONT', (0, 1), (-1, -2), 'Helvetica', 9),
+                    ('FONT', (0, 1), (-1, -2), font, 9),
                     ('VALIGN', (0, 1), (-1, -2), 'MIDDLE' if charging else 'BOTTOM'),
                     ('TEXTCOLOR', (0, 1), (-1, -2), TEXT_COLOR),
                     ('ALIGN', (0, 1), (0, -1), 'LEFT'),
@@ -535,7 +606,7 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None):
                     ('ALIGN', (-2, 1), (-2, -1), 'CENTER'),
                     
                     # Subtotal row
-                    ('FONT', (0, -1), (-1, -1), 'Helvetica-Bold', 9),
+                    ('FONT', (0, -1), (-1, -1), bold, 9),
                     ('BACKGROUND', (0, -1), (-1, -1), BRAND_COLOR_LIGHT),
                     ('TEXTCOLOR', (-2, -1), (-1, -1), BRAND_COLOR),
                     
@@ -565,12 +636,12 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None):
         # Vehicle total
         elements.append(Spacer(1, 0.1*inch))
         vehicle_total_data = [[
-            f"Total for {vehicle_label(vehicle)}:",
-            f"{entries['totals']['grand_total']:,.2f} {currency}"
+            Paragraph(escape(f"Total for {labels[vehicle.id]}:"), total_label_style),
+            Paragraph(escape(f"{entries['totals']['grand_total']:,.2f} {currency}"), total_amount_style),
         ]]
         vehicle_total_table = Table(vehicle_total_data, colWidths=[4.5*inch, 1.7*inch])
         vehicle_total_table.setStyle(TableStyle([
-            ('FONT', (0, 0), (-1, -1), 'Helvetica-Bold', 11),
+            ('FONT', (0, 0), (-1, -1), bold, 11),
             ('TEXTCOLOR', (0, 0), (0, 0), HEADER_BG),
             ('TEXTCOLOR', (1, 0), (1, 0), SUCCESS_COLOR),
             ('ALIGN', (0, 0), (0, 0), 'RIGHT'),
@@ -619,17 +690,17 @@ def generate_pdf_report(user, vehicles, period, year=None, month=None):
             # Header
             ('BACKGROUND', (0, 0), (-1, 0), HEADER_BG),
             ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
-            ('FONT', (0, 0), (-1, 0), 'Helvetica-Bold', 10),
+            ('FONT', (0, 0), (-1, 0), bold, 10),
             ('ALIGN', (0, 0), (-1, 0), 'CENTER'),
             
             # Data rows
-            ('FONT', (0, 1), (-1, -2), 'Helvetica', 10),
+            ('FONT', (0, 1), (-1, -2), font, 10),
             ('TEXTCOLOR', (0, 1), (-1, -2), TEXT_COLOR),
             ('ALIGN', (0, 1), (0, -1), 'LEFT'),
             ('ALIGN', (1, 1), (1, -1), 'RIGHT'),
             
             # Grand total row
-            ('FONT', (0, -1), (-1, -1), 'Helvetica-Bold', 12),
+            ('FONT', (0, -1), (-1, -1), bold, 12),
             ('BACKGROUND', (0, -1), (-1, -1), BRAND_COLOR),
             ('TEXTCOLOR', (0, -1), (-1, -1), colors.white),
             
@@ -689,7 +760,8 @@ def get_report_filename(vehicles, period, year=None, month=None):
     timestamp = datetime.now(timezone.utc).strftime('%Y%m%d')
     
     if len(vehicles) == 1:
-        vehicle_part = vehicle_label(vehicles[0]).replace(' ', '_')
+        # Only letters, digits, dashes and underscores: an owner's name can hold anything.
+        vehicle_part = re.sub(r'[^\w-]+', '_', vehicle_label(vehicles[0])).strip('_') or 'Vehicle'
     else:
         vehicle_part = f"{len(vehicles)}_vehicles"
     
@@ -716,25 +788,12 @@ def generate_shared_pdf_report(report):
     Intentionally separate from generate_pdf_report: no user/vehicle ORM object,
     entry accessor, private header, attachment or owner filename is available.
     """
-    from pathlib import Path
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.ttfonts import TTFont
     from app.services.shared_report import SharedReport, SHARED_CATEGORIES
 
     if not isinstance(report, SharedReport):
         raise TypeError('Public PDF requires a SharedReport')
 
-    # Existing Linux runtime fonts cover the supported EN/RO/ES text. Keep the
-    # private export's typography and behavior independent of this renderer.
-    font, bold = 'Helvetica', 'Helvetica-Bold'
-    directory = Path('/usr/share/fonts/truetype/dejavu')
-    if (directory / 'DejaVuSans.ttf').is_file() and (directory / 'DejaVuSans-Bold.ttf').is_file():
-        font, bold = 'SharedSans', 'SharedSansBold'
-        with _SHARED_FONT_LOCK:
-            if font not in pdfmetrics.getRegisteredFontNames():
-                pdfmetrics.registerFont(TTFont(font, str(directory / 'DejaVuSans.ttf')))
-            if bold not in pdfmetrics.getRegisteredFontNames():
-                pdfmetrics.registerFont(TTFont(bold, str(directory / 'DejaVuSans-Bold.ttf')))
+    font, bold = report_fonts()
 
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(buffer, pagesize=A4, leftMargin=48, rightMargin=48,

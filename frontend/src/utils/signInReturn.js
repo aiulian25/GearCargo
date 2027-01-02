@@ -2,8 +2,10 @@ import {
   REMINDER_PARAMETER, reminderAuthPath, reminderIdFromPath, reminderPath, reminderReturnPath,
 } from './reminderRoutes'
 import { PROFILE_PAGE_PATH, profileTabNamed, profileTabPath } from './profileTabs'
+import { shareReturnPath } from './sharedReceipt'
 
-// Sign-in returns the person only to a destination named here: a reminder, or a tab of the Profile page.
+// Sign-in returns the person only to a destination named here: a reminder, a tab of the Profile page, or the
+// share page when a shared file was not kept.
 // The sign-in pages carry the destination's name, never a path, so a crafted address cannot send anyone elsewhere.
 const PROFILE_TAB_PARAMETER = 'profileTab'
 
@@ -24,5 +26,5 @@ export function signInPath(page, { pathname = '', search = '', hash = '' }) {
 /** Where a sign-in page sends the person once they are signed in. */
 export function signInReturnPath(search) {
   const profileTab = new URLSearchParams(search).get(PROFILE_TAB_PARAMETER)
-  return profileTabPath(profileTab) || reminderReturnPath(search)
+  return profileTabPath(profileTab) || shareReturnPath(search) || reminderReturnPath(search)
 }

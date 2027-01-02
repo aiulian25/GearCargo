@@ -25,6 +25,7 @@ from app.utils.entryparse import (
 from app.routes.auth import token_required, token_required_query_param
 from app.utils.timeutils import utc_today
 from app.services import account_storage
+from app.services import attachment_files
 from app.services.attachment_files import UPLOAD_TEMPORARY_SUFFIX
 from app.services.decoder_slots import DecoderBusy
 
@@ -37,6 +38,11 @@ attachments_bp = Blueprint('attachments', __name__)
 TASK_MODELS = {'reminder_id': Reminder, 'todo_id': Todo}
 UNAVAILABLE_LINK = {'kind': 'unavailable'}
 PARENT_MISMATCH_CODE = 'RECEIPT_PARENT_MISMATCH'
+# A link request may name the revision of the expense or policy it was queued for (FIX-264).
+PARENT_REVISION_FIELD = 'parent_revision'
+PARENT_CHANGED_CODE = 'RECEIPT_PARENT_CHANGED'
+# In an attachment's details: this server checks that revision, so the offline queue may link without a person.
+PARENT_CHECK_FIELD = 'link_checks_parent_revision'
 
 
 def _locked_task(field, task_id, owner_id):
@@ -140,6 +146,17 @@ _INLINE_SAFE_MIME_TYPES = frozenset({
 })
 
 
+def stored_encoding_name(attachment):
+    """The display name with the suffix of the bytes actually stored. A HEIC photo is kept as JPEG, and a
+    download named receipt.heic could not be uploaded again (FIX-090); the display name itself is kept."""
+    original = attachment.original_filename or attachment.filename
+    stem, suffix = os.path.splitext(original)
+    stored_suffix = os.path.splitext(attachment.filename)[1]
+    if suffix.lower() == stored_suffix.lower():
+        return original
+    return (stem or original) + stored_suffix
+
+
 def safe_attachment_mime(filename: str) -> str:
     """Return a safe, canonical MIME type for an attachment filename.
 
@@ -176,6 +193,25 @@ def fit_original_filename(name):
     if not dot:
         return name[:ORIGINAL_FILENAME_LENGTH]
     return stem[:ORIGINAL_FILENAME_LENGTH - len(dot + extension)] + dot + extension
+
+
+NEUTRAL_UPLOAD_STEM = 'document'
+LIST_ANCHOR_GONE_CODE = 'LIST_ANCHOR_GONE'
+
+
+def display_name_for_upload(supplied_name, validated_extension):
+    """The name kept for display, always ending in the extension the content was checked against.
+
+    secure_filename drops every character outside ASCII. A name written only in such characters
+    ("票据.jpg") came out as the bare word "jpg": the file was then stored without a type, and
+    preview, scanning and the clean copy all refused it (FIX-222). Such a name gets a neutral stem.
+    """
+    safe_name = secure_filename(supplied_name)
+    stem, dot, extension = safe_name.rpartition('.')
+    kept_its_name = bool(stem and dot) and extension.lower() == validated_extension
+    if not kept_its_name:
+        safe_name = f'{NEUTRAL_UPLOAD_STEM}.{validated_extension}'
+    return fit_original_filename(safe_name)
 
 
 # Magic-byte signatures used to verify actual file content (prevents extension spoofing).
@@ -363,19 +399,34 @@ def get_attachments(current_user):
 
     if len(q) >= 2:
         pattern = f'%{q}%'
-        from app import db as _db
         query = query.filter(
-            _db.or_(
+            db.or_(
                 Attachment.ocr_text.ilike(pattern),
                 Attachment.original_filename.ilike(pattern),
                 Attachment.description.ilike(pattern),
             )
         )
 
-    attachments = query.order_by(Attachment.created_at.desc()).paginate(
-        page=page, per_page=per_page, error_out=False
-    )
-    expense_links = _expense_links(attachments.items, current_user.id) if vehicle_id else None
+    # Newest first; the ID settles files stored in the same instant, so the order never varies.
+    newest_first = (Attachment.created_at.desc(), Attachment.id.desc())
+    after_id = request.args.get('after_id', type=int)
+    if after_id:
+        # FIX-224: "what follows this file" stays right when files are added or removed meanwhile;
+        # a numbered page shifts, repeating one file and skipping another.
+        anchor = Attachment.query.filter_by(id=after_id, user_id=current_user.id).first()
+        if anchor is None:
+            return jsonify({'error': 'The list changed. Load it again.', 'code': LIST_ANCHOR_GONE_CODE}), 409
+        total = query.count()
+        following = query.filter(db.or_(
+            Attachment.created_at < anchor.created_at,
+            db.and_(Attachment.created_at == anchor.created_at, Attachment.id < anchor.id),
+        )).order_by(*newest_first).limit(per_page + 1).all()
+        listed, has_more = following[:per_page], len(following) > per_page
+        pages = -(-total // per_page)
+    else:
+        numbered = query.order_by(*newest_first).paginate(page=page, per_page=per_page, error_out=False)
+        listed, total, pages, has_more = numbered.items, numbered.total, numbered.pages, page < numbered.pages
+    expense_links = _expense_links(listed, current_user.id) if vehicle_id else None
 
     def _with_snippet(a):
         d = a.to_dict()
@@ -395,10 +446,11 @@ def get_attachments(current_user):
         return d
 
     return jsonify({
-        'attachments': [_with_snippet(a) for a in attachments.items],
-        'total': attachments.total,
-        'pages': attachments.pages,
+        'attachments': [_with_snippet(a) for a in listed],
+        'total': total,
+        'pages': pages,
         'current_page': page,
+        'has_more': has_more,
         'query': q,
     })
 
@@ -495,9 +547,7 @@ def upload_attachment(current_user):
             return jsonify({'error': 'Receipt parent has inconsistent vehicle ownership.', 'code': 'RECEIPT_PARENT_MISMATCH'}), 409
 
     # Generate unique filename
-    original_filename = fit_original_filename(secure_filename(file.filename))
-    ext = original_filename.rsplit('.', 1)[1].lower() if '.' in original_filename else ''
-    # ext is also set earlier for the magic-byte check; re-derive from secure name to be safe
+    original_filename = display_name_for_upload(file.filename, ext)
     unique_filename = f"{uuid.uuid4().hex}.{ext}"
     
     # Create user folder
@@ -545,6 +595,11 @@ def upload_attachment(current_user):
             size = os.path.getsize(temp_path)
         except OSError:
             pass
+        try:
+            account_storage.confirm_within_limit(current_user)
+        except account_storage.StorageLimitReached:
+            os.remove(temp_path)
+            raise
     elif ext in {'png', 'jpg', 'jpeg', 'gif', 'webp'}:
         from app.services.image_decoder import ImageDecodeError, validate_image
         try:
@@ -616,19 +671,13 @@ def upload_attachment(current_user):
         return jsonify({'error': 'Failed to save attachment'}), 500
 
     def activate_upload():
-        # DB committed — atomically activate the file at its permanent path
-        try:
-            os.rename(temp_path, filepath)
-        except OSError:
-            import shutil
-            try:
-                shutil.move(temp_path, filepath)
-            except OSError as e2:
-                current_app.logger.error(
-                    f"Attachment file activation failed after successful DB commit "
-                    f"for user {current_user.id}, attachment {attachment.id}: {e2}. "
-                    f"Temp file left at {temp_path}"
-                )
+        # DB committed: give the file its permanent name. The next read repeats this if it fails here.
+        if not attachment_files.publish_staged(filepath):
+            current_app.logger.error(
+                f"Attachment file activation failed after successful DB commit "
+                f"for user {current_user.id}, attachment {attachment.id}. "
+                f"Temp file left at {temp_path}"
+            )
 
 
     defer_after_commit(activate_upload)
@@ -698,6 +747,7 @@ def get_attachment(current_user, attachment_id):
         result['consumable_receipt_revision'] = attachment.revision
     if expense_link is None and attachment.is_insurance_candidate:
         result['insurance_receipt_revision'] = attachment.revision
+    result[PARENT_CHECK_FIELD] = True
     return jsonify(result)
 
 @attachments_bp.route('/<int:attachment_id>/ocr', methods=['GET'])
@@ -747,7 +797,7 @@ def retry_ocr(current_user, attachment_id):
     if not (attachment.is_image or _is_pdf_attachment(attachment)):
         return jsonify({'error': 'OCR retry is only available for image and PDF attachments'}), 400
 
-    if not attachment.filepath or not os.path.exists(attachment.filepath):
+    if not attachment_files.publish_staged(attachment.filepath):
         return jsonify({'error': 'Attachment file not found on server'}), 404
 
     from app.services.ocr_queue import enqueue_attachment
@@ -771,7 +821,7 @@ def download_attachment(current_user, attachment_id):
     if not attachment:
         return jsonify({'error': 'Attachment not found'}), 404
     
-    if not os.path.exists(attachment.filepath):
+    if not attachment_files.publish_staged(attachment.filepath):
         return jsonify({'error': 'File not found on server'}), 404
     
     return send_file(
@@ -785,7 +835,7 @@ def download_attachment(current_user, attachment_id):
         # header already prevents inline rendering; the safe MIME is defence-in-depth.
         mimetype=safe_attachment_mime(attachment.filename),
         as_attachment=True,
-        download_name=attachment.original_filename
+        download_name=stored_encoding_name(attachment)
     )
 
 
@@ -800,6 +850,7 @@ def download_clean_attachment(current_user, attachment_id):
     if not attachment:
         return jsonify(error='Attachment not found'), 404
 
+    attachment_files.publish_staged(attachment.filepath)
     source = Path(attachment.filepath)
     folder = Path(get_upload_folder()) / str(current_user.id)
     if (source.parent.absolute() != folder.absolute() or folder.is_symlink()
@@ -877,7 +928,7 @@ def view_attachment(current_user, attachment_id):
     if not attachment:
         return jsonify({'error': 'Attachment not found'}), 404
     
-    if not os.path.exists(attachment.filepath):
+    if not attachment_files.publish_staged(attachment.filepath):
         return jsonify({'error': 'File not found on server'}), 404
 
     # S13: Re-derive the MIME type from the STORED filename extension using the
@@ -898,7 +949,7 @@ def view_attachment(current_user, attachment_id):
         attachment.filepath,
         mimetype=safe_mime if inline else 'application/octet-stream',
         as_attachment=not inline,
-        download_name=attachment.original_filename
+        download_name=stored_encoding_name(attachment)
     )
 
 
@@ -930,6 +981,10 @@ def update_attachment(current_user, attachment_id):
     if any(item.user_id != current_user.id for item in linked_policies):
         return jsonify({'error': 'This document has inconsistent ownership. Review its links.', 'code': 'RECEIPT_PARENT_MISMATCH'}), 409
     retained_policies = [] if unlink_policies else linked_policies
+    parent_revision = data.get(PARENT_REVISION_FIELD)
+    names_a_parent = data.get('entry_id') is not None or data.get('insurance_id') is not None
+    if parent_revision is not None and (type(parent_revision) is not int or not names_a_parent):
+        return jsonify({'error': 'Invalid receipt parent.'}), 400
     parent = policy = None
     entry_id = data.get('entry_id', attachment.entry_id)
     parent_key = 'insurance_id' if data.get('insurance_id') is not None else 'entry_id'
@@ -942,6 +997,11 @@ def update_attachment(current_user, attachment_id):
         parent = model.query.filter_by(id=parent_id, user_id=current_user.id).with_for_update().first()
         if parent is None:
             return jsonify({'error': 'Receipt parent not found.'}), 404
+        if parent_revision is not None and parent.revision != parent_revision:
+            # FIX-264: the upload was queued for the record as it was acknowledged. It has been edited
+            # since, or deleted and its number given to another record: a person decides, not a retry.
+            return jsonify({'error': 'The record this file was saved with has changed. Review it before linking.',
+                            'code': PARENT_CHANGED_CODE}), 409
         if vehicle_id is not None and vehicle_id != parent.vehicle_id:
             return jsonify({'error': 'Receipt vehicle does not match its parent.', 'code': 'RECEIPT_PARENT_MISMATCH'}), 409
         vehicle_id = parent.vehicle_id
@@ -985,7 +1045,10 @@ def update_attachment(current_user, attachment_id):
                 value = parse_optional_date(value)
             except InvalidFieldError as invalid:
                 return invalid_field_response(invalid)
-            updates['expiry_notified'] = False
+            # Only a different date rearms the reminder. The details form sends the date with every save,
+            # and a note edit sent a second reminder for the same deadline (FIX-225).
+            if value != attachment.expires_at:
+                updates['expiry_notified'] = False
         elif field == 'category':
             if value and value not in ATTACHMENT_CATEGORIES:
                 return jsonify({'error': 'Invalid category', 'message_key': 'validation.invalidValue', 'field': 'category'}), 400
@@ -1027,6 +1090,8 @@ def remove_attachments(attachments):
     operation_id = uuid.uuid4().hex
     queued = set()
     for attachment in attachments:
+        # A file still under its temporary name would be left behind: the cleanup looks for the final one.
+        attachment_files.publish_staged(attachment.filepath)
         queue_file(operation_id, 'attachments', attachment.filepath, queued)
         db.session.delete(attachment)
     return operation_id

@@ -188,3 +188,27 @@ def test_upgrade_resets_only_ambiguous_measurements_and_dependent_caches(user):
     reset_pending(db.session.connection())
     db.session.expire_all()
     assert pending.revision == original_revision + 1
+
+
+# FIX-171: search shows the saved cost, as the timeline does, and a recorded zero as zero.
+def test_search_uses_the_saved_cost_with_explicit_nulls(user, client, auth_headers):
+    from sqlalchemy import update
+    car = _car(user)
+    pairs = [(5, Decimal('4.99')), (0, Decimal('4.99')), (None, 0), (None, None), (None, Decimal('2.50'))]
+    ids = []
+    for index, (total, amount) in enumerate(pairs):
+        entry = _fill(car, 100 + index, liters='9', fuel='electric', amount=amount or 1, total=total)
+        entry.title = f'Legacy charge {index}'
+        ids.append(entry.id)
+    db.session.commit()
+    # Stored as a legacy import leaves them: the amount column's default would hide a missing amount.
+    fills, entries = FuelEntry.__table__, FuelEntry.__mapper__.base_mapper.local_table
+    for entry_id, (total, amount) in zip(ids, pairs):
+        db.session.execute(update(entries).where(entries.c.id == entry_id).values(amount=amount))
+        db.session.execute(update(fills).where(fills.c.id == entry_id).values(total_price=total))
+    db.session.commit()
+
+    results = client.get('/api/search?q=Legacy charge', headers=auth_headers(user.id)).json['results']['entries']
+    by_id = {row['id']: row['amount'] for row in results}
+
+    assert [by_id[entry_id] for entry_id in ids] == [5, 0, 0, None, 2.5]

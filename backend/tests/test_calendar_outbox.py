@@ -432,3 +432,112 @@ def test_calendar_outbox_migration_upgrade_and_downgrade():
         with Operations.context(MigrationContext.configure(conn)): migration.downgrade()
         assert 'calendar_outbox' not in inspect(conn).get_table_names()
     engine.dispose()
+
+
+# FIX-057: the single-entry answer says what the request led to, and `queued` only when work exists.
+def dated_reminder(user, reminder_type='inspection'):
+    from app.models import Reminder
+    vehicle = Vehicle(user_id=user.id, name='Reminder car')
+    db.session.add(vehicle); db.session.flush()
+    reminder = Reminder(user_id=user.id, vehicle_id=vehicle.id, title='Inspection', due_date=date(2028, 3, 1),
+                        reminder_type=reminder_type)
+    db.session.add(reminder); db.session.commit()
+    return reminder
+
+
+def sync_one(client, auth_headers, user, reminder):
+    answer = client.post('/api/calendar/sync/entry', headers=auth_headers(user.id),
+                         json={'type': 'reminder', 'id': reminder.id, 'action': 'update'})
+    assert answer.status_code == 200, answer.get_json()
+    body = answer.get_json()
+    return body['outcome'], body['success'], body['queued'], body['message_key']
+
+
+def outbox_rows(user):
+    from app.models import CalendarOutbox
+    return [(row.status, row.generation) for row in CalendarOutbox.query.filter_by(user_id=user.id)]
+
+
+def test_single_entry_without_a_destination_is_not_reported_as_queued(client, user, auth_headers):
+    reminder = dated_reminder(user)
+
+    assert sync_one(client, auth_headers, user, reminder) == ('no_destination', False, False, 'calendar.sync.no_destination')
+
+    configure(user)
+    sources = user.preferences['calendar_sources']
+    set_user_calendar_sources(user, [{**source, 'enabled': False} for source in sources])
+    db.session.commit()
+    assert sync_one(client, auth_headers, user, reminder) == ('no_destination', False, False, 'calendar.sync.no_destination')
+    assert outbox_rows(user) == []
+
+
+def test_single_entry_reports_queued_then_pending_then_applied(app, client, user, auth_headers, dav):
+    from app.services.calendar_outbox import process_calendar_outbox
+    reminder = dated_reminder(user)
+    configure(user)
+
+    assert sync_one(client, auth_headers, user, reminder) == ('queued', True, True, 'calendar.sync.entry_success')
+    assert outbox_rows(user) == [('pending', 1)]
+    assert sync_one(client, auth_headers, user, reminder) == ('already_pending', True, True, 'calendar.sync.entry_pending')
+    assert outbox_rows(user) == [('pending', 1)]
+
+    process_calendar_outbox(app)
+    assert sync_one(client, auth_headers, user, reminder) == ('already_applied', True, False, 'calendar.sync.entry_current')
+    assert outbox_rows(user) == [('synced', 1)]
+    assert process_calendar_outbox(app) == 0
+
+
+def test_single_entry_for_a_reminder_the_appointment_owns_is_ineligible(client, user, auth_headers):
+    configure(user)
+    reminder = dated_reminder(user, reminder_type='workshop_preparation')
+
+    assert sync_one(client, auth_headers, user, reminder) == ('ineligible', False, False, 'calendar.sync.entry_ineligible')
+    assert outbox_rows(user) == []
+
+
+def test_the_two_value_helper_reports_the_same_outcome(user):
+    from app.services.calendar_service import sync_entry_to_calendar
+    reminder = dated_reminder(user)
+
+    assert sync_entry_to_calendar(user, 'reminder', reminder, 'update') == (False, 'No calendar is set up to receive this entry')
+    configure(user)
+    assert sync_entry_to_calendar(user, 'reminder', reminder, 'update') == (True, 'Calendar change queued')
+
+
+# FIX-257: each item of a batch is claimed with its own full lease.
+@pytest.mark.parametrize('transport_seconds', [1, 299, 301])
+def test_a_later_item_starts_with_a_full_lease_and_is_not_taken_by_another_drain(app, user, monkeypatch, transport_seconds):
+    from app.models import CalendarOutbox
+    from app.services import calendar_outbox as queue
+    configure(user); service_entry(user); service_entry(user)
+    clock = [queue.utc_naive_now() + timedelta(seconds=1)]
+    monkeypatch.setattr(queue, 'utc_naive_now', lambda: clock[0])
+    leases_left, taken_by_another, sent = [], [], []
+
+    def update_event(service, uid, **payload):
+        row = CalendarOutbox.query.filter_by(uid=uid).populate_existing().one()
+        leases_left.append(row.lease_until - clock[0])
+        taken_by_another.append(queue.claim(row.id, clock[0]) is not None)
+        sent.append(uid)
+        clock[0] += timedelta(seconds=transport_seconds)
+        return True, 'accepted'
+    monkeypatch.setattr(CalendarService, 'update_event', update_event)
+
+    assert queue.process_calendar_outbox(app) == 2
+
+    assert leases_left == [queue.LEASE, queue.LEASE]
+    assert taken_by_another == [False, False]
+    assert len(set(sent)) == 2
+    assert [row.status for row in CalendarOutbox.query.populate_existing()] == ['synced', 'synced']
+
+
+def test_a_claim_whose_lease_ran_out_can_be_recovered(app, user):
+    from app.models import CalendarOutbox
+    from app.services import calendar_outbox as queue
+    configure(user); service_entry(user)
+    job = CalendarOutbox.query.one()
+    started = queue.utc_naive_now()
+
+    assert queue.claim(job.id, started) is not None
+    assert queue.claim(job.id, started + queue.LEASE - timedelta(seconds=1)) is None
+    assert queue.claim(job.id, started + queue.LEASE + timedelta(seconds=1)) is not None

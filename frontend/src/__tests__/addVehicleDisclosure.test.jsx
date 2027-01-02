@@ -128,3 +128,26 @@ it('opens More details on a hidden field the server refused', async () => {
   expect(details.open).toBe(true)
   expect(document.activeElement).toBe(control(view, 'tank_capacity'))
 })
+
+// FIX-163: the fields are locked while the save is on its way, and open again if it fails.
+it.each([
+  ['succeeds', true],
+  ['fails', false],
+])('locks the fields while a save that %s is on its way', async (_name, succeeds) => {
+  const answer = Promise.withResolvers()
+  vehicleApi.create.mockReturnValueOnce(answer.promise)
+  const view = render(<AddVehicle />)
+  await fill(view, { name: 'Submitted', make: 'Skoda', model: 'Octavia', year: '2019', current_mileage: '42000' })
+  await save()
+
+  expect(control(view, 'name').matches(':disabled')).toBe(true)
+
+  await act(async () => {
+    if (succeeds) answer.resolve({ data: { vehicle: SAVED_VEHICLE } })
+    else answer.reject({ response: { status: 500, data: {} } })
+  })
+  if (succeeds) return navigated()
+  expect(control(view, 'name').matches(':disabled')).toBe(false)
+  expect(control(view, 'name').value).toBe('Submitted')
+  expect(state.navigate).not.toHaveBeenCalled()
+})

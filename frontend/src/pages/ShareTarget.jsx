@@ -15,6 +15,7 @@ import { useTranslation } from '../contexts/LanguageContext'
 import ScanReceiptBanner from '../components/ui/ScanReceiptBanner'
 
 import { workerMessage } from '../utils/offlineIdentity'
+import { sharedReceiptRequest } from '../utils/sharedReceipt'
 
 export default function ShareTarget() {
   const [params] = useSearchParams()
@@ -29,9 +30,17 @@ export default function ShareTarget() {
   return savedPath ? <Navigate to={savedPath} replace /> : <SharedReceipt />
 }
 
+// Reading the shared file is its own step: the vehicle list says nothing about whether the file has arrived.
+const READING = 'reading', READ_FAILED = 'failed', READ_DONE = 'done'
+
 function SharedReceipt() {
   const { t } = useTranslation()
   const navigate = useNavigate()
+  const [params] = useSearchParams()
+  // The redirect that brought the file here names it, so this page reads that file and no other.
+  const [{ handle: sharedHandle, refused }] = useState(() => sharedReceiptRequest(params))
+  const [reading, setReading] = useState(refused ? READ_DONE : READING)
+  const [readAttempt, setReadAttempt] = useState(0)
 
   const [file, setFile] = useState(null)
   const [previewUrl, setPreviewUrl] = useState(null)
@@ -53,23 +62,26 @@ function SharedReceipt() {
         // The worker consumes this handoff once. Let StrictMode's first cleanup
         // run before the surviving mount asks for the shared file.
         await Promise.resolve()
-        if (cancelled) return
-        const result = await workerMessage('TAKE_SHARED_RECEIPT')
+        if (cancelled || refused) return
+        const result = await workerMessage('TAKE_SHARED_RECEIPT', { handle: sharedHandle })
         const receipt = result?.receipt
-        if (!cancelled && receipt?.blob?.size) {
+        if (cancelled) return
+        if (receipt?.blob?.size) {
           setFile(new File([receipt.blob], receipt.name, { type: receipt.blob.type || 'image/jpeg' }))
           objectUrl = URL.createObjectURL(receipt.blob)
           setPreviewUrl(objectUrl)
         }
+        setReading(READ_DONE)
       } catch {
-        // Ignore — empty state is shown when no file is available.
+        // The worker did not answer or refused. The file may still be waiting, so reading can be tried again.
+        if (!cancelled) setReading(READ_FAILED)
       }
     })()
     return () => {
       cancelled = true
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [])
+  }, [sharedHandle, refused, readAttempt])
 
   // Load the user's vehicles; auto-select when there is only one.
   useEffect(() => {
@@ -93,14 +105,38 @@ function SharedReceipt() {
 
   const selectedVehicle = vehicles.find((v) => String(v.id) === String(vehicleId))
 
-  // Empty state — nothing was shared (e.g. direct navigation or after reload).
-  if (!loading && !file) {
+  if (reading === READING) {
+    return (
+      <div className="p-4 pb-24 max-w-lg mx-auto">
+        <h1 className="text-lg font-semibold mb-2">{t('shareTarget.title')}</h1>
+        <p role="status" className="card text-center py-10 text-sm text-(--color-text-muted)">{t('shareTarget.reading')}</p>
+      </div>
+    )
+  }
+
+  if (reading === READ_FAILED) {
+    return (
+      <div className="p-4 pb-24 max-w-lg mx-auto">
+        <h1 className="text-lg font-semibold mb-2">{t('shareTarget.title')}</h1>
+        <div role="alert" className="card text-center py-10">
+          <p className="text-sm mb-4">{t('shareTarget.readFailed')}</p>
+          <button type="button" className="btn btn-primary min-h-11" onClick={() => {
+            setReading(READING)
+            setReadAttempt(n => n + 1)
+          }}>{t('common.retry')}</button>
+        </div>
+      </div>
+    )
+  }
+
+  // Nothing to show: the share was refused, or nothing was shared (direct navigation, or after a reload).
+  if (!file) {
     return (
       <div className="p-4 pb-24 max-w-lg mx-auto">
         <h1 className="text-lg font-semibold mb-2">{t('shareTarget.title')}</h1>
         <div className="card text-center py-10">
-          <p className="text-sm text-(--color-text-muted) mb-4">
-            {t('shareTarget.noReceiptDesc')}
+          <p role={refused ? 'alert' : undefined} className="text-sm text-(--color-text-muted) mb-4">
+            {refused ? t(`shareTarget.refused.${refused}`) : t('shareTarget.noReceiptDesc')}
           </p>
           <button onClick={() => navigate('/vehicles')} className="btn btn-primary">
             {t('shareTarget.browseVehicles')}

@@ -1,10 +1,11 @@
+import { sameIdentity } from '../utils/offlinePolicy'
 import { createContext, useContext, useState, useEffect, useCallback } from 'react'
 import api from '../services/api'
-import { migratePrivateStorage, readPrivateProfile, savePrivateProfile, privateSessionValid, clearPrivatePageStorage } from '../utils/privateStorage'
+import { forgetPrivateProfile, migratePrivateStorage, readPrivateProfile, savePrivateProfile, privateSessionValid, clearPrivatePageStorage } from '../utils/privateStorage'
 import { getQueueState, settleSignOut } from '../db/mutationQueue'
 import { beginIdentityTransition, establishOfflineIdentity, restoreOfflineIdentity, forgetBoundIdentity, getBoundIdentity } from '../utils/offlineIdentity'
 import { LOWEST_SERVER_ERROR, REQUEST_TIMEOUT, TOO_MANY_REQUESTS } from '../config/httpStatus'
-import { SIGN_OUT_URL } from '../config/session'
+import { PROFILE_CONFIRMED_EVENT, SIGN_OUT_URL } from '../config/session'
 import { sameLayout, supportsLayout } from '../utils/dashboardLayout'
 
 const AuthContext = createContext(null)
@@ -211,6 +212,23 @@ export function AuthProvider({ children }) {
     setIsAuthenticated(false)
   }, [])
   
+  /**
+   * Shows a profile the server confirmed, then keeps it for offline use. The local copy used to be
+   * written first, so a full or failing store reported a saved change as failed and left the old
+   * profile on screen (FIX-134). A copy that cannot be written is dropped rather than left outdated.
+   * A profile that arrives after a change of account is not shown.
+   */
+  const keepConfirmedProfile = useCallback(async (confirmed, identity) => {
+    const accountChanged = identity && (!sameIdentity(identity, getBoundIdentity()) || confirmed?.id !== identity.owner_id)
+    if (accountChanged) throw new Error('Sign-in changed.')
+    setUser(confirmed)
+    try {
+      await savePrivateProfile(confirmed, identity)
+    } catch {
+      await forgetPrivateProfile().catch(() => {})
+    }
+  }, [])
+
   const updateUser = useCallback(async (data) => {
     const identity = getBoundIdentity()
     if (data.expected_dashboard_layout) {
@@ -225,27 +243,44 @@ export function AuthProvider({ children }) {
       }
       // A layout save does not need the extra private fields returned by PUT.
       const next = { ...user, dashboard_layout: confirmed.dashboard_layout }
-      await savePrivateProfile(next, identity)
-      setUser(next)
+      await keepConfirmedProfile(next, identity)
       return next
     }
     const response = await api.put('/auth/me', data)
-    await savePrivateProfile(response.data.user, identity)
-    setUser(response.data.user)
+    await keepConfirmedProfile(response.data.user, identity)
     return response.data.user
-  }, [user])
+  }, [user, keepConfirmedProfile])
   
+  // A profile the server confirmed elsewhere, such as a language chosen in Settings, replaces this
+  // account's copy and its offline cache (FIX-067). Another account's answer is ignored.
+  useEffect(() => {
+    const keep = async event => {
+      const confirmed = event.detail
+      if (!confirmed?.id || confirmed.id !== user?.id) return
+      const identity = getBoundIdentity()
+      await savePrivateProfile(confirmed, identity)
+      setUser(current => (current?.id === confirmed.id ? confirmed : current))
+    }
+    window.addEventListener(PROFILE_CONFIRMED_EVENT, keep)
+    return () => window.removeEventListener(PROFILE_CONFIRMED_EVENT, keep)
+  }, [user?.id])
+
   const refreshUser = useCallback(async () => {
     try {
       const identity = getBoundIdentity()
       const response = await api.get('/auth/me')
-      await savePrivateProfile(response.data, identity)
-      setUser(response.data)
+      await keepConfirmedProfile(response.data, identity)
       return response.data
     } catch (error) {
       console.error('Failed to refresh user:', error)
       return null
     }
+  }, [keepConfirmedProfile])
+
+  // The server confirmed two-factor activation but the account could not be read again: show it as
+  // on, so no screen offers to set it up a second time. The next successful read replaces it (FIX-099).
+  const confirmTwoFactorEnabled = useCallback(() => {
+    setUser(current => (current ? { ...current, two_factor_enabled: true } : current))
   }, [])
 
   // S05 — token refresh is handled transparently by api.js interceptor via
@@ -265,6 +300,7 @@ export function AuthProvider({ children }) {
     logout,
     updateUser,
     refreshUser,
+    confirmTwoFactorEnabled,
     refreshToken,
   }
   

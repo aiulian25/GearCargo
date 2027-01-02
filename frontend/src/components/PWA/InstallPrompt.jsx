@@ -82,25 +82,28 @@ export default function InstallPrompt() {
       return () => clearTimeout(timer)
     }
 
-    // Other platforms: listen for beforeinstallprompt event
+    // Other platforms: listen for beforeinstallprompt event. Both listeners and the delay end with the
+    // component, which now lives as long as the page (FIX-155).
+    let showTimer = null
     const handler = (e) => {
       e.preventDefault()
       setDeferredPrompt(e)
       // Show prompt after a short delay
-      setTimeout(() => setShowPrompt(true), 2000)
+      showTimer = setTimeout(() => setShowPrompt(true), 2000)
     }
-
-    window.addEventListener('beforeinstallprompt', handler)
-
-    // Listen for successful installation
-    window.addEventListener('appinstalled', () => {
+    const installed = () => {
       setIsInstalled(true)
       setShowPrompt(false)
       setDeferredPrompt(null)
-    })
+    }
+
+    window.addEventListener('beforeinstallprompt', handler)
+    window.addEventListener('appinstalled', installed)
 
     return () => {
       window.removeEventListener('beforeinstallprompt', handler)
+      window.removeEventListener('appinstalled', installed)
+      clearTimeout(showTimer)
     }
   }, [])
 

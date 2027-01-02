@@ -22,9 +22,8 @@ def init_scheduler(app):
     if logging.getLogger().getEffectiveLevel() == logging.INFO:
         logging.getLogger(APSCHEDULER_LOGGER_NAME).setLevel(logging.WARNING)
     from app.services.scheduler_registry import job_definitions
-    from app.services.scheduler_ownership import seed_jobs, run_due_job
+    from app.services.scheduler_ownership import run_due_job
     definitions = job_definitions(app)
-    seed_jobs(app, definitions)
     app.config.setdefault('SCHEDULER_EXECUTORS', {'default': {'type': 'threadpool', 'max_workers': 4}})
     scheduler.init_app(app)
     for name in definitions:
@@ -101,35 +100,52 @@ def check_consumables_due(app):
                 continue  # only push on the replace crossing (not 'monitor')
 
             try:
-                from app.routes.push import send_push_to_user
-                vehicle_name = vehicle.name or f"{vehicle.make or ''} {vehicle.model or ''}".strip() or 'Vehicle'
-                label = (c.consumable_type or 'part').replace('_', ' ')
-                percent = wear.get('wear_percent')
-                send_push_to_user(
-                    vehicle.user_id,
-                    f"\U0001f527 {vehicle_name}: {label} due for replacement",
-                    (f"Estimated {percent:.0f}% worn — consider replacing soon."
-                     if percent is not None else "This part is due for replacement."),
-                    data={
-                        'type': 'consumable_due',
-                        'consumable_id': c.id,
-                        'vehicle_id': vehicle.id,
-                        'url': f'/vehicles/{vehicle.id}/consumables',
-                    },
-                    tag=f'consumable-due-{c.id}',
-                )
+                # A savepoint: a refused insert undoes this alert only, not the records before it.
+                with db.session.begin_nested():
+                    from app.routes.push import send_push_to_user
+                    vehicle_name = vehicle.name or f"{vehicle.make or ''} {vehicle.model or ''}".strip() or 'Vehicle'
+                    label = (c.consumable_type or 'part').replace('_', ' ')
+                    send_push_to_user(
+                        vehicle.user_id,
+                        f"\U0001f527 {vehicle_name}: {label} due for replacement",
+                        wear_text(wear.get('wear_percent')),
+                        data={
+                            'type': 'consumable_due',
+                            'consumable_id': c.id,
+                            'vehicle_id': vehicle.id,
+                            'url': f'/vehicles/{vehicle.id}/consumables',
+                        },
+                        tag=f'consumable-due-{c.id}',
+                    )
             except Exception as push_exc:
                 app.logger.warning(
                     f'Consumable-due push failed for consumable {c.id}: {push_exc}'
                 )
+                continue  # not queued: the flag stays unset and the next pass tries again (FIX-251)
 
-            # Mark notified regardless of push outcome — prevents re-spam.
+            # Set only with the queued alert: one commit holds both.
             c.replace_notified = True
             notified += 1
 
         if notified:
             db.session.commit()
             app.logger.info(f'Sent {notified} consumable-due push notifications')
+
+
+WARRANTY_HORIZON_DAYS = 30
+
+
+def wear_text(percent):
+    return f"Estimated {percent:.0f}% worn — consider replacing soon." if percent is not None else "This part is due for replacement."
+
+
+def warranty_text(item):
+    return f"{item['label']} warranty expires in {item['days_left']} day(s)."
+
+
+def warranty_sources():
+    from app.models import ServiceEntry, RepairEntry, ConsumableEntry
+    return {'service': ServiceEntry, 'repair': RepairEntry, 'consumable': ConsumableEntry}
 
 
 def check_warranty_expiry(app):
@@ -140,14 +156,12 @@ def check_warranty_expiry(app):
     same item. Mirrors check_due_reminders / check_consumables_due.
     """
     with guarded_app_context(app):
-        from app.models import Vehicle, ServiceEntry, RepairEntry, ConsumableEntry
+        from app.models import Vehicle
         from app.services.warranty import compute_item
         from app import db
 
         today = utc_today()
-        HORIZON_DAYS = 30
-        specs = (('service', ServiceEntry), ('repair', RepairEntry),
-                 ('consumable', ConsumableEntry))
+        specs = tuple(warranty_sources().items())
 
         notified = 0
         for source_type, Model in specs:
@@ -168,29 +182,32 @@ def check_warranty_expiry(app):
                                     current_mileage=vehicle.current_mileage, today=today)
                 if not item or not item['in_force'] or item['days_left'] is None:
                     continue
-                if not (0 <= item['days_left'] <= HORIZON_DAYS):
+                if not (0 <= item['days_left'] <= WARRANTY_HORIZON_DAYS):
                     continue
 
                 try:
-                    from app.routes.push import send_push_to_user
-                    vehicle_name = vehicle.name or f"{vehicle.make or ''} {vehicle.model or ''}".strip() or 'Vehicle'
-                    send_push_to_user(
-                        vehicle.user_id,
-                        f"\U0001f6e1️ {vehicle_name}: warranty expiring soon",
-                        f"{item['label']} warranty expires in {item['days_left']} day(s).",
-                        data={
-                            'type': 'warranty_expiry',
-                            'source_type': source_type,
-                            'entry_id': entry.id,
-                            'vehicle_id': vehicle.id,
-                            'url': f'/vehicles/{vehicle.id}/health',
-                        },
-                        tag=f'warranty-{source_type}-{entry.id}',
-                    )
+                    # A savepoint: a refused insert undoes this alert only, not the records before it.
+                    with db.session.begin_nested():
+                        from app.routes.push import send_push_to_user
+                        vehicle_name = vehicle.name or f"{vehicle.make or ''} {vehicle.model or ''}".strip() or 'Vehicle'
+                        send_push_to_user(
+                            vehicle.user_id,
+                            f"\U0001f6e1️ {vehicle_name}: warranty expiring soon",
+                            warranty_text(item),
+                            data={
+                                'type': 'warranty_expiry',
+                                'source_type': source_type,
+                                'entry_id': entry.id,
+                                'vehicle_id': vehicle.id,
+                                'url': f'/vehicles/{vehicle.id}/health',
+                            },
+                            tag=f'warranty-{source_type}-{entry.id}',
+                        )
                 except Exception as push_exc:
                     app.logger.warning(
                         f'Warranty-expiry push failed for {source_type} {entry.id}: {push_exc}'
                     )
+                    continue  # not queued: the flag stays unset and the next pass tries again (FIX-251)
 
                 entry.warranty_notified = True
                 notified += 1
@@ -198,6 +215,17 @@ def check_warranty_expiry(app):
         if notified:
             db.session.commit()
             app.logger.info(f'Sent {notified} warranty-expiry push notifications')
+
+
+DOCUMENT_EXPIRY_HORIZON_DAYS = 14
+
+
+def document_expiry_text(attachment, vehicle, days_left):
+    label = attachment.original_filename or attachment.filename or attachment.category or 'Document'
+    where = f' ({vehicle.name})' if vehicle and vehicle.name else ''
+    if days_left >= 0:
+        return f'{label}{where} expires in {days_left} day(s).'
+    return f'{label}{where} expired {abs(days_left)} day(s) ago.'
 
 
 def check_document_expiry(app):
@@ -214,8 +242,7 @@ def check_document_expiry(app):
         from app import db
 
         today = utc_today()
-        HORIZON_DAYS = 14
-        cutoff = today + timedelta(days=HORIZON_DAYS)
+        cutoff = today + timedelta(days=DOCUMENT_EXPIRY_HORIZON_DAYS)
 
         candidates = (
             Attachment.query
@@ -231,36 +258,36 @@ def check_document_expiry(app):
         notified = 0
         for att in candidates:
             days_left = (att.expires_at - today).days
-            label = att.original_filename or att.filename or att.category or 'Document'
             vehicle = db.session.get(Vehicle, att.vehicle_id) if att.vehicle_id else None
             # A document on an archived vehicle is not actionable.
             if vehicle is not None and vehicle.archived:
                 continue
             try:
-                from app.routes.push import send_push_to_user
-                where = f' ({vehicle.name})' if vehicle and vehicle.name else ''
-                body = (
-                    f'{label}{where} expires in {days_left} day(s).'
-                    if days_left >= 0 else
-                    f'{label}{where} expired {abs(days_left)} day(s) ago.'
-                )
-                send_push_to_user(
-                    att.user_id,
-                    "\U0001f4c4 Document expiring soon",
-                    body,
-                    data={
-                        'type': 'document_expiry',
-                        'attachment_id': att.id,
-                        'vehicle_id': att.vehicle_id,
-                        'url': (f'/vehicles/{att.vehicle_id}/documents'
-                                if att.vehicle_id else '/settings'),
-                    },
-                    tag=f'doc-expiry-{att.id}',
-                )
+                # A savepoint: a refused insert undoes this alert only, not the records before it.
+                with db.session.begin_nested():
+                    from app.routes.push import send_push_to_user
+                    body = document_expiry_text(att, vehicle, days_left)
+                    send_push_to_user(
+                        att.user_id,
+                        "\U0001f4c4 Document expiring soon",
+                        body,
+                        data={
+                            'type': 'document_expiry',
+                            'attachment_id': att.id,
+                            # The deadline this reminder is about; delivery checks it is still the one (FIX-226).
+                            'expires_at': att.expires_at.isoformat(),
+                            'vehicle_id': att.vehicle_id,
+                            # The vehicle's documents with this file open; /documents was no route (FIX-066).
+                            'url': (f'/vehicles/{att.vehicle_id}/search?open={att.id}'
+                                    if att.vehicle_id else '/settings'),
+                        },
+                        tag=f'doc-expiry-{att.id}',
+                    )
             except Exception as push_exc:
                 app.logger.warning(
                     f'Document-expiry push failed for attachment {att.id}: {push_exc}'
                 )
+                continue  # not queued: the flag stays unset and the next pass tries again (FIX-251)
 
             att.expiry_notified = True
             notified += 1
@@ -532,16 +559,25 @@ def process_due_services(app):
             app.logger.info(f'Auto-created {created} maintenance reminders from due services')
 
 
+# Everything a person chooses on a reminder. Two rows are the same reminder only if all of it agrees.
+SAME_REMINDER_FIELDS = (
+    'user_id', 'vehicle_id', 'due_date', 'due_mileage', 'description', 'reminder_type', 'priority',
+    'recurring', 'frequency', 'frequency_value', 'recurrence_end', 'repeat_mileage',
+    'notify_days_before', 'notify_email', 'notify_push', 'calendar_sync', 'snoozed_until',
+)
+
+
 def dedupe_duplicate_reminders(app):
     """Self-heal: collapse EXACT duplicate active reminders.
 
     The pre-fix LubeLog importer created reminders without any deduplication
     (unlike the ZIP restore), so re-running an import multiplied every reminder
-    — e.g. three identical "MOT" rows per due date. Groups active reminders by
-    (user, vehicle, title, due_date, due_mileage), keeps the OLDEST row and
-    dismisses the extras (non-destructive: they stay visible under the
-    Reminders "dismissed" filter and can be restored there). Idempotent; runs
-    as a startup self-heal.
+    — e.g. three identical "MOT" rows per due date. Keeps the OLDEST of the rows
+    that agree on the title and on every field in SAME_REMINDER_FIELDS, and
+    dismisses the extras (non-destructive). A reminder that differs in a note,
+    a schedule or a notification choice, or that is linked to a service, an
+    earlier occurrence, a calendar event or a document, is somebody's own
+    reminder and is left alone. Idempotent; runs as a startup self-heal.
     """
     with guarded_app_context(app):
         from app.models import Reminder
@@ -550,6 +586,10 @@ def dedupe_duplicate_reminders(app):
         rows = Reminder.query.filter(
             active_vehicle_condition(Reminder),
             Reminder.maintenance_component.is_(None),
+            Reminder.source_service_id.is_(None),
+            Reminder.completed_from_id.is_(None),
+            Reminder.external_calendar_id.is_(None),
+            ~Reminder.documents.any(),
             Reminder.completed == False,   # noqa: E712
             Reminder.dismissed == False,   # noqa: E712
         ).order_by(Reminder.id.asc()).all()
@@ -557,8 +597,7 @@ def dedupe_duplicate_reminders(app):
         seen = set()
         dismissed = 0
         for r in rows:
-            key = (r.user_id, r.vehicle_id, (r.title or '').strip().casefold(),
-                   r.due_date, r.due_mileage)
+            key = ((r.title or '').strip().casefold(), *(getattr(r, field) for field in SAME_REMINDER_FIELDS))
             if key in seen:
                 r.dismissed = True
                 dismissed += 1
@@ -686,11 +725,13 @@ def process_scheduled_backups(app):
                     # second archive or losing the upload after a process crash.
                     # A schedule with no enabled destination only saves locally:
                     # it asks for no transfer, so nothing can fail or retry.
-                    from app.services.scheduled_effects import enqueue_effect
+                    from app.services.restore_transaction import digest
+                    from app.services.scheduled_effects import ARCHIVE_DIGEST_FIELD, enqueue_effect
                     from app.routes.backup import enabled_external_destinations, send_to_all_external_destinations
                     sends_externally = bool(enabled_external_destinations(schedule))
+                    # The digest ties the delivery to these bytes, whatever is stored under the name later.
                     queued = sends_externally and enqueue_effect('backup', user.id, schedule.id,
-                        {'backup_id': backup.id, 'schedule_id': schedule.id})
+                        {'backup_id': backup.id, 'schedule_id': schedule.id, ARCHIVE_DIGEST_FIELD: digest(filepath)})
                     if sends_externally and not queued:
                         try:
                             zip_buffer.seek(0)
@@ -733,7 +774,9 @@ def process_scheduled_backups(app):
                     if schedule.notify_on_failure and user is not None:
                         send_backup_notification(user, None, 'failure', app, str(e))
                     
-                    app.logger.error(f'Scheduled backup failed for user {schedule.user_id}: {e}')
+                    # WARNING, not ERROR: an ERROR marks the whole job failed, and after five attempts no
+                    # account is backed up any more. This account's failure is in its history and its notice.
+                    app.logger.warning(f'Scheduled backup failed for user {schedule.user_id}: {e}')
                 finally:
                     if zip_buffer is not None:
                         zip_buffer.close()
@@ -769,7 +812,8 @@ def send_backup_notification(user, backup, status, app, error_message=None):
             tag='backup-notification'
         )
     except Exception as e:
-        app.logger.error(f'Failed to send backup notification: {e}')
+        # WARNING for the same reason: a notice that cannot be sent must not stop the backups of every account.
+        app.logger.warning(f'Failed to send backup notification: {e}')
 
 
 def format_size(size):
@@ -792,12 +836,18 @@ DIGEST_SEVERITY_ORDER = ('urgent', 'warning', 'info')
 DIGEST_PRESSING = ('urgent', 'warning')
 
 
+WEEKLY_ALERTS_PER_TYPE = 3
+WEEKLY_ALERTS_SHOWN = 5
+
+
 def _daily_digest(alerts_by_category):
     """(alerts with the most pressing first, heading category) for one account's daily e-mail.
 
     The categories arrive in heading precedence: the first one holding a
     pressing item names the e-mail, or the first non-empty one when none is pressing.
     """
+    from app.services.email_service import without_repeated_reminders
+    alerts_by_category = without_repeated_reminders(alerts_by_category)
     alerts = sorted((alert for _, found in alerts_by_category for alert in found),
                     key=lambda alert: DIGEST_SEVERITY_ORDER.index(alert['severity']))
     if not alerts:
@@ -870,7 +920,7 @@ def send_weekly_reports(app):
         from app.models import User
         from app import db
         from app.services.email_service import (
-            EmailService, get_user_weekly_summary, get_all_alerts_for_user
+            EmailService, get_user_weekly_summary, get_all_alerts_for_user, without_repeated_reminders
         )
         
         users = User.query.filter(
@@ -885,12 +935,12 @@ def send_weekly_reports(app):
                 summary = get_user_weekly_summary(user.id)
                 all_alerts = get_all_alerts_for_user(user.id, 14)
                 
-                # Combine all upcoming alerts
+                # Combine all upcoming alerts, each reminder once, before the per-type cut.
                 upcoming = []
-                for alert_type, alerts in all_alerts.items():
-                    upcoming.extend(alerts[:3])  # Max 3 per type
+                for alert_type, alerts in without_repeated_reminders(all_alerts.items(), WEEKLY_ALERTS_PER_TYPE):
+                    upcoming.extend(alerts)
                 
-                if EmailService.send_weekly_report(user, summary, upcoming[:5]):
+                if EmailService.send_weekly_report(user, summary, upcoming[:WEEKLY_ALERTS_SHOWN]):
                     user.last_weekly_report = datetime.now(timezone.utc)
                     sent_count += 1
                     
@@ -1019,6 +1069,7 @@ def process_recurring_tax_entries(app):
                 anchor, count = _series_position(series_start, entry.next_due_date, step)
                 next_date = anchor + step * count
                 generated_for_entry = 0
+                unexamined = (None, None)
 
                 # Iterate: create an entry for each missed period up to today
                 while next_date <= today:
@@ -1066,14 +1117,19 @@ def process_recurring_tax_entries(app):
                             created_count += 1
                             generated_for_entry += 1
 
+                    else:
+                        unexamined = (unexamined[0] or next_date, next_date)
                     # Always advance, even past the cap, so the series reaches the future.
                     count += 1
                     next_date = anchor + step * count
 
-                if generated_for_entry >= _MAX_RECURRING_BACKFILL:
+                # The walk goes oldest first, so what the cap leaves is the newest dates, and only those
+                # that were never checked: no warning when nothing was left (FIX-262).
+                if unexamined[0]:
                     app.logger.warning(
-                        f'Recurring tax entry {entry.id} hit the backfill cap '
-                        f'({_MAX_RECURRING_BACKFILL}); older occurrences were skipped.'
+                        f'Recurring tax entry {entry.id} reached the backfill cap '
+                        f'({_MAX_RECURRING_BACKFILL}): payments due from {unexamined[0]} to {unexamined[1]} '
+                        f'were not checked or booked; add any that were paid by hand.'
                     )
 
                 # Update the original entry's next_due_date to the next future date
@@ -1349,6 +1405,7 @@ def process_recurring_parking_entries(app):
                 anchor, count = _series_position(entry.permit_expires or entry.date, entry.next_due_date, step)
                 next_date = anchor + step * count
                 generated_for_entry = 0
+                unexamined = (None, None)
 
                 while next_date <= today:
                     next_occurrence = anchor + step * (count + 1)
@@ -1387,14 +1444,19 @@ def process_recurring_parking_entries(app):
                             db.session.add(new_entry)
                             created_count += 1
                             generated_for_entry += 1
+                    else:
+                        unexamined = (unexamined[0] or next_date, next_date)
                     # Always advance, even past the cap, so the series reaches the future.
                     count += 1
                     next_date = next_occurrence
 
-                if generated_for_entry >= _MAX_RECURRING_BACKFILL:
+                # The walk goes oldest first, so what the cap leaves is the newest dates, and only those
+                # that were never checked: no warning when nothing was left (FIX-262).
+                if unexamined[0]:
                     app.logger.warning(
-                        f'Recurring parking entry {entry.id} hit the backfill cap '
-                        f'({_MAX_RECURRING_BACKFILL}); older occurrences were skipped.'
+                        f'Recurring parking entry {entry.id} reached the backfill cap '
+                        f'({_MAX_RECURRING_BACKFILL}): payments due from {unexamined[0]} to {unexamined[1]} '
+                        f'were not checked or booked; add any that were paid by hand.'
                     )
 
                 # Advance the template to its next future occurrence.

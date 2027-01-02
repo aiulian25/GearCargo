@@ -76,3 +76,40 @@ it('does not delete a nonexistent original when a new selection is cancelled', a
   expect(vehicleApi.uploadPhoto).not.toHaveBeenCalled()
   expect(vehicleApi.deletePhoto).not.toHaveBeenCalled()
 })
+
+// FIX-162: a car without a model year keeps none when only its name changes.
+it.each([
+  ['an unknown year stays unknown', null, null, null],
+  ['a known year is kept', 2001, null, 2001],
+  ['a cleared year is sent as unknown', 2001, '', null],
+])('%s', async (_name, stored, typed, sent) => {
+  vehicleApi.getById.mockResolvedValue({ data: { ...car, year: stored } })
+  const { container } = edit()
+  const name = await screen.findByLabelText(/vehicles.vehicleName/)
+  await waitFor(() => expect(name.value).toBe('My car'))
+  expect(container.querySelector('#year').value).toBe(stored === null ? '' : String(stored))
+  fireEvent.change(name, { target: { value: 'Renamed' } })
+  if (typed !== null) fireEvent.change(container.querySelector('#year'), { target: { value: typed } })
+
+  fireEvent.click(screen.getByRole('button', { name: 'common.save' }))
+  await screen.findByText('Saved')
+
+  expect(vehicleApi.update.mock.calls[0][1]).toMatchObject({ name: 'Renamed', year: sent })
+})
+
+// FIX-163: the fields are locked while the save is on its way.
+it('locks the fields while the save is on its way and keeps them after a failure', async () => {
+  const answer = Promise.withResolvers()
+  vehicleApi.update.mockReturnValueOnce(answer.promise)
+  edit()
+  const name = await screen.findByLabelText(/vehicles.vehicleName/)
+  await waitFor(() => expect(name.value).toBe('My car'))
+  fireEvent.change(name, { target: { value: 'Submitted' } })
+  fireEvent.click(screen.getByRole('button', { name: 'common.save' }))
+
+  await waitFor(() => expect(name.matches(':disabled')).toBe(true))
+  answer.reject({ response: { status: 500, data: {} } })
+  await waitFor(() => expect(name.matches(':disabled')).toBe(false))
+  expect(name.value).toBe('Submitted')
+  expect(screen.queryByText('Saved')).toBeNull()
+})

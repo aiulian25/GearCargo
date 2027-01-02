@@ -77,6 +77,9 @@ ARG APP_VERSION=0.0.0
 # ------------------------------------------------------------
 # System packages: PostgreSQL 16 (PGDG), Redis, cron, OCR, s6-overlay.
 # ------------------------------------------------------------
+# A pipe fails when any command in it fails, so a broken download cannot reach the checksum step
+# unnoticed; the optional package list keeps its own `|| true` (FIX-077).
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN set -eux; \
     # Created before the packages, which then keep them. Left to the packages, the IDs follow
     # the package version: 1.10.0 was built with postgres as 997 instead of 101 and could not
@@ -89,7 +92,8 @@ RUN set -eux; \
             --shell /bin/bash postgres; \
     apt-get update; \
     mkdir -p /app; \
-    apt-get -s upgrade 2>/dev/null | awk '/^Inst /{v=$3; gsub(/[()[\]]/,"",v); print $2" "v}' > /app/patched-packages.txt || true; \
+    # "Inst name [old] (new release [arch])": the version after "(" is the one installed (FIX-116).
+    apt-get -s upgrade 2>/dev/null | sed -n 's/^Inst \([^ ]*\) [^(]*(\([^ ]*\) .*/\1 \2/p' > /app/patched-packages.txt || true; \
     apt-get upgrade -y; \
     # The -nogui variant omits Calc's inputbar.ui, required by LibreOfficeKit
     # even when rendering a spreadsheet without a display.
@@ -97,7 +101,7 @@ RUN set -eux; \
         ca-certificates curl gnupg xz-utils \
         gcc libpq-dev \
         redis-server cron \
-        libheif1 poppler-utils fonts-liberation libseccomp2 \
+        libheif1 poppler-utils fonts-liberation fonts-dejavu-core libseccomp2 \
         libreoffice-writer libreoffice-calc libreoffice-impress \
         tesseract-ocr tesseract-ocr-eng tesseract-ocr-ron tesseract-ocr-spa; \
     # --- PostgreSQL 16 from the official PGDG apt repository ---
@@ -193,8 +197,9 @@ RUN set -eux; \
     chmod +x /install/print-installer.sh /install/setup.sh /usr/local/bin/gearcargo-entrypoint.sh
 
 # Restart-oriented liveness only; deployment traffic gates use /health/ready.
+# The same probe as the Compose files; curl -f exits non-zero on an error status (FIX-077).
 HEALTHCHECK --interval=30s --timeout=10s --start-period=90s --retries=3 \
-    CMD curl -f http://localhost:5000/health/live || exit 1
+    CMD ["curl", "-f", "http://localhost:5000/health/live"]
 
 EXPOSE 5000
 

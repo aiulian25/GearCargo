@@ -93,7 +93,7 @@ def homepage_widget(current_user):
               - field: next_reminder
                 label: Next Reminder
               - field: due_soon
-                label: Due (14d)
+                label: Due soon
               - field: next_due
                 label: Next Due
               - field: fines_owed
@@ -101,9 +101,13 @@ def homepage_widget(current_user):
               - field: fuel_price
                 label: Fuel Price
 
-    F38 fields: `due_soon` counts unified due items (reminders, service
-    next-due, tax/insurance/document expiry, permits, consumable wear, fines)
-    in the next 14 days; `next_due` describes the most urgent one;
+    F38 fields: `due_soon` counts the actionable due groups (reminders, service
+    next-due, tax/insurance/document expiry, permits, consumable wear, fines) that
+    are overdue or due within the account's alert window (Settings, 14 days unless
+    changed), snoozed ones left out, alike ones grouped, at most 60; `reminders`
+    is the separate inventory of open reminders. `next_due` describes the most
+    urgent group; `due_available` is false when those could not be read, so a
+    0 and "None" then mean "unknown" (FIX-284);
     `fines_owed` sums outstanding parking fines; `fuel_price` is this week's
     national DIESEL price for the user's preferred country (one line is all
     Gethomepage shows — diesel chosen as the documented default). Each field
@@ -159,9 +163,10 @@ def homepage_widget(current_user):
     #     failure degrades to 'None'/'N/A' — the widget must never 500 a
     #     homelab homepage.
 
-    # Unified due items in the next 14 days (F4 feed).
+    # Unified due items within the account's alert window (F4 feed).
     due_soon = 0
     next_due = 'None'
+    due_available = False
     try:
         from app.services.due import build_due_items
         # F53 — follow the user's alert_days_before horizon (default 14).
@@ -175,6 +180,7 @@ def homepage_widget(current_user):
             if top.get('days_left') is not None:
                 label += f" ({top['days_left']}d)"
             next_due = label
+        due_available = True
     except Exception:
         pass
 
@@ -191,8 +197,16 @@ def homepage_widget(current_user):
                 ParkingEntry.fine_status.is_(None),
             ),
         ).all()
-        total_owed = sum(float(r.amount or 0) for r in fine_rows)
-        fines_owed = f"{total_owed:.2f} {getattr(current_user, 'currency', 'GBP') or 'GBP'}"
+        # Each fine keeps the currency it was recorded in. They are converted to the profile currency
+        # with one rate snapshot; raw numbers were added and given the profile's code (FIX-063). A fine
+        # that cannot be converted leaves the total unknown rather than wrong.
+        from flask import current_app
+        from app.services.currency import get_rates_cached, sum_to_display
+        display_currency = (getattr(current_user, 'currency', None) or 'GBP').upper()
+        total_owed, converted, _ = sum_to_display(((row.currency, row.amount) for row in fine_rows), display_currency,
+                                                  get_rates_cached(current_app._get_current_object()))
+        if converted:
+            fines_owed = f"{total_owed:.2f} {display_currency}"
     except Exception:
         pass
 
@@ -205,7 +219,7 @@ def homepage_widget(current_user):
         country = (current_user.country_preference or 'UK').upper()
         prices = get_prices(country, current_app._get_current_object())
         if prices and prices.get('diesel') is not None:
-            fuel_price = f"diesel {prices['diesel']} {prices.get('currency', '')}/L"
+            fuel_price = f"diesel {prices['diesel']} {prices.get('currency', '')}/L{_price_age(prices)}"
     except Exception:
         pass
 
@@ -218,9 +232,19 @@ def homepage_widget(current_user):
         # F38 — actionable fleet state.
         'due_soon': due_soon,
         'next_due': next_due,
+        'due_available': due_available,
         'fines_owed': fines_owed,
         'fuel_price': fuel_price,
     })
+
+
+def _price_age(prices):
+    """What the widget adds to a quote that is not this week's published price (FIX-278)."""
+    if prices.get('baseline') or 'diesel' in (prices.get('estimated') or []):
+        return ' (estimate)'
+    if prices.get('stale'):
+        return f" (as of {prices.get('last_update')})"
+    return ''
 
 
 # Entry.type discriminators (models/entry.py polymorphic_identity), used to read

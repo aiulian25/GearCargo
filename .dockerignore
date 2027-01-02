@@ -51,6 +51,9 @@ docker-compose.*.yml
 # Frontend build output — the frontend-builder stage produces the real /app/static.
 # Excluding it here stops `COPY backend/ .` from carrying stale bundles into the image.
 backend/static
+# A local frontend build is not an input either: Tailwind scans the frontend folder, so an old dist
+# changed the image's CSS and asset names (FIX-118). The builder stage writes its own.
+frontend/dist
 
 # Test files
 tests

@@ -24,7 +24,10 @@ data unchanged. The result remains visible until an explicit refresh.
 For changed source data, **Keep existing and import new records** acknowledges the
 new source version while retaining destination fields and files. It explicitly
 links an untracked vehicle with the same VIN or plate. Previously deleted targets
-and their children stay deleted. A distance-unit mismatch blocks this decision.
+and their children stay deleted. That includes a document linked to an expense or
+task that was deleted here: it is listed in the review as missing with its parent,
+it is not imported and its file is not stored. A document filed under the vehicle
+alone still arrives. A distance-unit mismatch blocks this decision.
 To apply a source correction instead, cancel and review/edit the destination
 record first. There is no automatic overwrite, destructive deduplication or
 batch-wide delete. The compatibility `replace` option uses these same safe rules.
@@ -142,6 +145,25 @@ carry active source aliases, allowing a restored account to recognize its origin
 source again. Deleted-target receipts remain local operational tombstones and are
 included in full database snapshots, not personal exports. Deleting the account
 removes its batches and source payloads. Protect exports as vehicle/financial data.
+
+An imported vehicle is proposed for an existing one only when exactly one can be
+meant. Candidates are the vehicles with the same VIN or the same licence plate; a
+vehicle whose VIN differs from the imported one is never a candidate, whatever its
+plate. With one candidate the review shows it and "keep existing" links to it.
+With several candidates, or when two imported vehicles would go to the same
+existing one, the review is blocked and nothing can be applied until the VIN or
+plate of the vehicles is corrected, or the file is imported into another account.
+
+A backup can travel to another account and come back. The copy that returns names
+the record it descends from, and when that record still exists in this account it
+is recognised as that record: unchanged it is an exact repeat, changed elsewhere it
+is a conflict to review, never a second record. If the record was deleted here in
+the meantime, the copy arrives as a new one. A record's own number is its identity
+in its own account, so no other record is ever linked to it. Links of that kind
+written by versions before this rule are left out of exports, and the export then
+carries the warning `competing_source_links` with their count; the records they
+point at are still exported. A backup in which two rows claim one source identity
+is refused with a validation error.
 
 Downgrade refuses to discard populated source mappings. Preserve a full database
 snapshot and stop import clients before rollback; an older snapshot cannot

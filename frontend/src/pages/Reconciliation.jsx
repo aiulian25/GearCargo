@@ -3,6 +3,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { reconciliationApi, vehicleApi } from '../services/api';
 import { useAuth } from '../contexts/AuthContext';
 import { useUnsavedChanges } from '../hooks/useUnsavedChanges';
+import useUnsavedExit from '../hooks/useUnsavedExit';
 import { useTranslation } from '../contexts/LanguageContext';
 import { useConfirm } from '../components/ui/ConfirmDialog';
 import AttachmentViewer from '../components/ui/AttachmentViewer';
@@ -286,6 +287,12 @@ function ReconciliationPage() {
   const { t } = useTranslation();
   const tr = key => t(`reconciliation.${key}`);
   const confirm = useConfirm();
+  const confirmExit = useUnsavedExit();
+  // Switching or closing the open row drops what was typed in it: ask first (FIX-203).
+  const chooseRow = async next => {
+    if (next?.id === row?.id) return;
+    if (await confirmExit()) setRow(next);
+  };
   const [params, setParams] = useSearchParams();
   const batchId = params.get('batch');
   const [batches, setBatches] = useState([]);
@@ -369,8 +376,8 @@ function ReconciliationPage() {
     {error && <div role="alert" className="text-red-500">{error} <button className="btn btn-secondary" onClick={loaded}>{tr('reload')}</button></div>}
     {loading ? <p role="status">{tr('loading')}</p> : batch ? <>
       <section className="card p-4 space-y-3"><h2 className="text-xl font-semibold">{batch.name} · {tr(batch.effective_status)}</h2><p>{tr('totalsHelp')}</p>{Object.entries(batch.totals).map(([currency, totals]) => <p key={currency}><strong>{currency}</strong> · {['statement', 'allocated', 'excluded', 'remaining'].map(k => `${tr(k)}: ${totals[k]}`).join(' · ')}</p>)}<div className="flex flex-wrap gap-3"><button className="btn btn-primary" disabled={busy || !batch.resolved || !!row} onClick={() => action('complete')}>{tr('complete')}</button><button className="btn btn-secondary" onClick={download}>{tr('export')}</button><button className="btn btn-secondary" disabled={busy} onClick={() => action('delete')}>{tr('delete')}</button><button className="btn btn-secondary" onClick={() => setParams({})}>{tr('back')}</button></div></section>
-      <div className="card overflow-x-auto"><table className="w-full text-sm"><thead><tr>{['date', 'vendor', 'amount', 'allocated', 'remaining', 'status', 'review'].map(k => <th className="text-left p-3" key={k}>{tr(k)}</th>)}</tr></thead><tbody>{batch.transactions.map(r => <tr key={r.id}><td className="p-3">{r.date}</td><td className="p-3">{r.vendor}</td><td className="p-3">{r.amount} {r.currency}</td><td className="p-3">{r.allocated}</td><td className="p-3">{r.remaining}</td><td className="p-3">{tr(r.status)}{r.exclusion_reason && <p>{r.exclusion_reason}</p>}</td><td className="p-3"><button className="btn btn-secondary" disabled={busy} onClick={() => setRow(r)}>{tr('review')}</button></td></tr>)}</tbody></table></div>
-      {row && <RowReview key={`${batch.id}:${row.id}:${batch.revision}`} batch={batch} row={row} vehicles={vehicles} onSaved={loaded} onClose={() => setRow(null)} />}
+      <div className="card overflow-x-auto"><table className="w-full text-sm"><thead><tr>{['date', 'vendor', 'amount', 'allocated', 'remaining', 'status', 'review'].map(k => <th className="text-left p-3" key={k}>{tr(k)}</th>)}</tr></thead><tbody>{batch.transactions.map(r => <tr key={r.id}><td className="p-3">{r.date}</td><td className="p-3">{r.vendor}</td><td className="p-3">{r.amount} {r.currency}</td><td className="p-3">{r.allocated}</td><td className="p-3">{r.remaining}</td><td className="p-3">{tr(r.status)}{r.exclusion_reason && <p>{r.exclusion_reason}</p>}</td><td className="p-3"><button className="btn btn-secondary" disabled={busy} onClick={() => chooseRow(r)}>{tr('review')}</button></td></tr>)}</tbody></table></div>
+      {row && <RowReview key={`${batch.id}:${row.id}:${batch.revision}`} batch={batch} row={row} vehicles={vehicles} onSaved={loaded} onClose={() => chooseRow(null)} />}
     </> : <><ImportStatement onCreated={id => {
         setParams({
           batch: String(id)

@@ -341,3 +341,38 @@ def test_a_monthly_cost_due_on_the_31st_is_forecast_in_every_month(app, client, 
                           headers=auth_headers(user.id)).get_json()
 
     assert [bucket['breakdown']['tax'] for bucket in forecast['buckets']] == [QUARTERLY_TAX] * DEFAULT_FORECAST_MONTHS
+
+
+# FIX-177: a premium whose monthly share ends in exactly half a penny rounds up.
+def _policy_on(user, vehicle, premium, currency='GBP'):
+    db.session.add(InsurancePolicy(
+        user_id=user.id, vehicle_id=vehicle.id, provider='Insurer', premium=premium, payment_frequency='annual',
+        currency=currency, status='active', start_date=_first_of_this_month() - relativedelta(months=1),
+        end_date=_first_of_this_month() + relativedelta(months=18)))
+    db.session.commit()
+
+
+@pytest.mark.parametrize(('premium', 'monthly'), [('100.01', 8.33), ('100.02', 8.34), ('100.03', 8.34)])
+def test_a_half_penny_monthly_premium_rounds_up(app, client, user, auth_headers, premium, monthly):
+    with app.app_context():
+        user.currency = 'GBP'
+        vehicle = _mk_vehicle(user.id)
+        _policy_on(user, vehicle, premium)
+        vehicle_id = vehicle.id
+
+    body = client.get(f'/api/vehicles/{vehicle_id}/forecast', headers=auth_headers(user.id)).get_json()
+
+    assert {bucket['breakdown']['insurance'] for bucket in body['buckets']} == {monthly}
+
+
+def test_two_such_premiums_go_over_two_budgets_in_every_month(app, client, user, auth_headers):
+    with app.app_context():
+        user.currency = 'GBP'
+        for name in ('A', 'B'):
+            _policy_on(user, _mk_vehicle(user.id, name, budget=8.33), '100.02')
+
+    body = client.get('/api/forecast', headers=auth_headers(user.id)).get_json()
+
+    assert {bucket['breakdown']['insurance'] for bucket in body['buckets']} == {16.68}
+    assert body['monthly_budget'] == 16.66
+    assert all(bucket['over_budget'] for bucket in body['buckets'])

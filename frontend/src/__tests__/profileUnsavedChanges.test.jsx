@@ -18,7 +18,7 @@ vi.mock('../contexts/LanguageContext', () => {
     if (typeof value !== 'string') throw new Error(`Missing translation: ${key}`)
     return value.replace(/\{(\w+)\}/g, (_, name) => params[name] ?? `{${name}}`)
   }
-  return { useTranslation: () => ({ t, language: 'en' }) }
+  return { useTranslation: () => ({ t, language: 'en' }), useCurrency: () => ({ symbolFor: code => code }) }
 })
 vi.mock('../services/api', () => ({
   default: { get: vi.fn() },
@@ -175,8 +175,8 @@ it('keeps an edit made while the save is in flight and stays guarded until it is
   const distanceUnit = await field(view, 'distance_unit', EDITED_DISTANCE_UNIT)
   await act(async () => { finishSave(fixtureUser) })
   expect(await screen.findByText(en.profile.profileUpdated)).toBeTruthy()
-  expect(auth.updateUser).toHaveBeenLastCalledWith(
-    expect.objectContaining({ currency: EDITED_CURRENCY, distance_unit: fixtureUser.distance_unit }))
+  // Only the field changed before the save is sent (FIX-067).
+  expect(auth.updateUser).toHaveBeenLastCalledWith({ currency: EDITED_CURRENCY })
   expect([currency.value, distanceUnit.value]).toEqual([EDITED_CURRENCY, EDITED_DISTANCE_UNIT])
   expect(unloadIsBlocked()).toBe(true)
 
@@ -240,9 +240,8 @@ it('keeps a manual location without saved coordinates clean until a real edit, a
   await field(view, 'location_lat', String(SAVED_LATITUDE))
   await choose(en.profile.saveChanges)
   expect(await screen.findByText(en.profile.profileUpdated)).toBeTruthy()
-  // The server reads '' as "no coordinate".
-  expect(auth.updateUser).toHaveBeenLastCalledWith(
-    expect.objectContaining({ location_lat: SAVED_LATITUDE, location_lon: '' }))
+  // Only the typed coordinate is sent; the untouched one stays as saved (FIX-067).
+  expect(auth.updateUser).toHaveBeenLastCalledWith({ location_lat: SAVED_LATITUDE })
   expect(unloadIsBlocked()).toBe(false)
   await leave()
   await expectLeftWithoutPrompt()
@@ -314,4 +313,90 @@ it('does not treat a half-typed account-deletion password as an unsaved edit', a
   expect(unloadIsBlocked()).toBe(false)
   await leave()
   await expectLeftWithoutPrompt()
+})
+
+
+// FIX-067 and FIX-072: a save sends what changed, a saved zero coordinate is shown, and the languages offered are the app's.
+it('sends only the changed field, so a language chosen elsewhere and a zero longitude are not written back', async () => {
+  auth.user = { ...fixtureUser, language: 'es', location_auto_detect: false, location_lat: 51.48, location_lon: 0 }
+  auth.updateUser.mockResolvedValueOnce({ ...auth.user, currency: EDITED_CURRENCY })
+  const view = mount()
+
+  expect((await field(view, 'location_lon')).value).toBe('0')
+  await field(view, 'currency', EDITED_CURRENCY)
+  await choose(en.profile.saveChanges)
+
+  expect(await screen.findByText(en.profile.profileUpdated)).toBeTruthy()
+  expect(auth.updateUser).toHaveBeenCalledWith({ currency: EDITED_CURRENCY })
+})
+
+it('offers the app languages and keeps a language saved before them', async () => {
+  auth.user = { ...fixtureUser, language: 'de' }
+  const view = mount()
+
+  const language = await field(view, 'language')
+  expect([...language.options].map(option => option.value)).toEqual(['en', 'ro', 'es', 'de'])
+  expect(language.value).toBe('de')
+})
+
+// FIX-152: an edit made while saving is compared with what was saved, not with the old values.
+it.each([
+  ['back to the old value', 'EUR'],
+  ['to a third value', 'GBP'],
+])('keeps a currency changed %s during the save, and guards it', async (_name, during) => {
+  let finishSave
+  auth.updateUser.mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve }))
+  const view = mount()
+  const currency = await field(view, 'currency', EDITED_CURRENCY)
+  await choose(en.profile.saveChanges)
+  await field(view, 'currency', during)
+
+  await act(async () => { finishSave({ ...fixtureUser, currency: EDITED_CURRENCY }) })
+
+  expect(await screen.findByText(en.profile.profileUpdated)).toBeTruthy()
+  expect(currency.value).toBe(during)
+  expect(unloadIsBlocked()).toBe(true)
+
+  auth.updateUser.mockResolvedValueOnce({ ...fixtureUser, currency: during })
+  await choose(en.profile.saveChanges)
+  expect(auth.updateUser).toHaveBeenLastCalledWith({ currency: during })
+  await waitFor(() => expect(unloadIsBlocked()).toBe(false))
+})
+
+it('finishes clean when nothing changed during the save', async () => {
+  let finishSave
+  auth.updateUser.mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve }))
+  const view = mount()
+  const currency = await field(view, 'currency', EDITED_CURRENCY)
+  await choose(en.profile.saveChanges)
+
+  await act(async () => { finishSave({ ...fixtureUser, currency: EDITED_CURRENCY }) })
+
+  expect(await screen.findByText(en.profile.profileUpdated)).toBeTruthy()
+  expect(currency.value).toBe(EDITED_CURRENCY)
+  expect(unloadIsBlocked()).toBe(false)
+})
+
+// FIX-156: a saved currency outside the usual four is shown as such and kept by a save of another field.
+it.each(['CHF', 'JPY'])('shows a saved %s and keeps it when only the distance changes', async code => {
+  auth.user = { ...fixtureUser, currency: code }
+  auth.updateUser.mockResolvedValueOnce({ ...auth.user, distance_unit: 'mi' })
+  const view = mount()
+
+  const currency = await field(view, 'currency')
+  await waitFor(() => expect(currency.value).toBe(code))
+  expect([...currency.options].map(option => option.value)).toEqual(['EUR', 'USD', 'GBP', 'RON', code])
+  await field(view, 'distance_unit', 'mi')
+  await choose(en.profile.saveChanges)
+
+  const changes = auth.updateUser.mock.calls.at(-1)[0]
+  expect(changes.distance_unit).toBe('mi')
+  expect(changes.currency).toBeUndefined()
+})
+
+it('offers only the usual four when the saved currency is one of them', async () => {
+  const view = mount()
+  const currency = await field(view, 'currency')
+  await waitFor(() => expect(currency.value).toBe('EUR'))
+  expect(currency.options).toHaveLength(4)
 })

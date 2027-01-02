@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { calendarApi } from '../../services/api'
 import { useTranslation } from '../../contexts/LanguageContext'
+import { parseInstant } from '../../utils/dateFormat'
 
 export default function CalendarSyncStatus() {
   const { t } = useTranslation()
@@ -8,13 +9,18 @@ export default function CalendarSyncStatus() {
   const [error, setError] = useState(false)
   const [version, setVersion] = useState(0)
   const [retrying, setRetrying] = useState(null)
+  // Polls can answer out of order: only the newest one started may change what is shown, success or
+  // failure, so an old answer cannot bring back a retry already done (FIX-261).
+  const newestPoll = useRef(0)
   useEffect(() => {
     let active = true
     const load = async () => {
+      const poll = ++newestPoll.current
+      const current = () => active && poll === newestPoll.current
       try {
         const response = await calendarApi.getSyncJobStatus()
-        if (active) { setStatus(response.data); setError(false) }
-      } catch { if (active) setError(true) }
+        if (current()) { setStatus(response.data); setError(false) }
+      } catch { if (current()) setError(true) }
     }
     load()
     const timer = setInterval(load, 10000)
@@ -36,7 +42,8 @@ export default function CalendarSyncStatus() {
       <p>{t('calendarQueue.applied')}: {source.synced} · {t('calendarQueue.waiting')}: {source.pending}</p>
       {(source.retrying > 0 || source.failed > 0) && <p>{t('calendarQueue.retrying')}: {source.retrying} · {t('calendarQueue.failed')}: {source.failed}</p>}
       {source.paused > 0 && <p>{t('calendarQueue.paused')}: {source.paused}</p>}
-      {source.next_attempt_at && <p>{t('calendarQueue.nextRetry')}: {new Date(`${source.next_attempt_at}Z`).toLocaleString()}</p>}
+      {/* The server's time already carries its zone; another "Z" made it Invalid Date (FIX-071). */}
+      {source.next_attempt_at && <p>{t('calendarQueue.nextRetry')}: {parseInstant(source.next_attempt_at)?.toLocaleString()}</p>}
       {(source.retrying > 0 || source.failed > 0 || source.paused > 0) && <button type="button" className="btn btn-secondary btn-sm"
         disabled={!source.enabled || retrying === source.id} onClick={() => retry(source.id)}>{t('calendarQueue.retry')}</button>}
     </div>)}

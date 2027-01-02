@@ -22,8 +22,9 @@ it seals the value with the deployment's runtime `ENCRYPTION_KEY`. API responses
 expose only whether a key is saved. Empty passphrase fields retain an existing key;
 disabling encryption removes it. An unavailable saved key fails the job instead
 of producing plaintext. Save a replacement after runtime-key loss. Runtime key
-rotation with `scripts/reencrypt_pii.py --execute` includes saved schedule keys;
-keep `ENCRYPTION_KEYS_OLD` until all fields have been re-encrypted successfully.
+rotation with `scripts/reencrypt_pii.py --execute` includes saved schedule keys and
+the queued deliveries of scheduled backups; keep `ENCRYPTION_KEYS_OLD` until it says
+`Done` and exits 0.
 
 Changing a passphrase affects **future files only**. Keep old passphrases for old
 backups. Store recovery passphrases separately from archives, preferably in a

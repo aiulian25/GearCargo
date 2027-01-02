@@ -169,3 +169,45 @@ it('ignores the answer of a tab the user has already left', async () => {
   await new Promise(resolve => setTimeout(resolve, 0))
   expect(shownIds()).toEqual([50])
 })
+
+// FIX-082: a save that finishes after the tab changed refreshes the tab that is selected then.
+it.each([
+  ['completion', () => reminderApi.complete, () => screen.getAllByTitle(en.reminders.markComplete)[0]],
+  ['snooze', () => reminderApi.snooze, () => screen.getAllByTitle(en.reminders.snooze7Days)[0]],
+])('refreshes the selected tab after a delayed %s', async (_name, action, control) => {
+  serve({ upcoming: [1, 2], completed: [30] })
+  mount()
+  await waitFor(() => expect(shownIds()).toEqual([1, 2]))
+  const held = Promise.withResolvers()
+  action().mockReturnValueOnce(held.promise)
+  fireEvent.click(control())
+  press(en.reminders.completed)
+  await waitFor(() => expect(shownIds()).toEqual([30]))
+
+  serve({ upcoming: [2], completed: [30, 1] })
+  held.resolve({ data: {} })
+
+  await waitFor(() => expect(shownIds()).toEqual([30, 1]))
+  expect(lastCall()).toMatchObject({ status: 'completed', page: 1 })
+  expect(action()).toHaveBeenCalledTimes(1)
+})
+
+it('settles on the selected tab when the old tab lost its last page during a delayed completion', async () => {
+  const ids = range(1, 21)
+  serve({ upcoming: ids, completed: [30] })
+  mount()
+  await waitFor(() => expect(shownIds()).toHaveLength(20))
+  press(en.common.next)
+  await waitFor(() => expect(shownIds()).toEqual([21]))
+  const held = Promise.withResolvers()
+  reminderApi.complete.mockReturnValueOnce(held.promise)
+  fireEvent.click(screen.getByTitle(en.reminders.markComplete))
+  press(en.reminders.completed)
+  await waitFor(() => expect(shownIds()).toEqual([30]))
+
+  serve({ upcoming: ids.slice(0, 20), completed: [30, 21] })
+  held.resolve({ data: {} })
+
+  await waitFor(() => expect(shownIds()).toEqual([30, 21]))
+  expect(screen.queryByRole('navigation', { name: en.reminders.pages })).toBeNull()
+})

@@ -63,6 +63,9 @@ def photo_folder(app, tmp_path, monkeypatch):
     """Vehicle photos live in uploads/vehicles beside the application's root: move that root into the test's folder."""
     application_root = tmp_path / APPLICATION_ROOT
     application_root.mkdir(parents=True)
+    # The uploads folder exists on every install (the image creates it). Without it a deletion cannot
+    # tell a file that is gone from storage that is away, and refuses (FIX-126).
+    (application_root.parent / 'uploads').mkdir(exist_ok=True)
     monkeypatch.setattr(app, 'root_path', str(application_root))
     return tmp_path / PHOTO_FOLDER
 

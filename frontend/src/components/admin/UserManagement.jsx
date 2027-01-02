@@ -1,5 +1,5 @@
 import { notifyPendingCleanup } from '../../utils/deletionFeedback'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { adminApi } from '../../services/api'
 import { useTranslation } from '../../contexts/LanguageContext'
 import { useDateFormat } from '../../hooks/useDateFormat'
@@ -114,23 +114,25 @@ export default function UserManagement() {
     }
   }
   
+  // Only the newest answer is shown: an earlier query answering last replaced the current one (FIX-096).
+  const newestRequest = useRef(0)
   const fetchUsers = async () => {
+    const request = ++newestRequest.current
     setIsLoading(true)
     try {
       const response = await adminApi.getUsers(currentPage, 10, search)
+      if (request !== newestRequest.current) return
       setUsers(response.data.users)
       setTotalPages(response.data.pages)
     } catch (error) {
       console.error('Failed to fetch users:', error)
     } finally {
-      setIsLoading(false)
+      if (request === newestRequest.current) setIsLoading(false)
     }
   }
   
   const handleSearch = (e) => {
     e.preventDefault()
-    setCurrentPage(1)
-    fetchUsers()
   }
   
   const handleEditUser = (user) => {
@@ -241,7 +243,7 @@ export default function UserManagement() {
             aria-label={t('admin.searchUsers')}
             type="text"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => { setSearch(e.target.value); setCurrentPage(1) }}
             placeholder={t('admin.searchUsers') || 'Search users...'}
             className="w-full pl-10 pr-4 py-3 rounded-xl bg-(--color-bg-tertiary) border border-(--color-border) text-sm focus:outline-hidden focus:border-(--color-accent)"
           />

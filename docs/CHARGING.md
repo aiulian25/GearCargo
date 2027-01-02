@@ -1,6 +1,6 @@
 # Charging sessions, energy and historical fuel records
 
-**[Charging roadmap](../PERFORMANCE_AND_FEATURE_ROADMAP.md#f05-electric-and-plug-in-hybrid-vehicles).**
+**Feature F05: electric and plug-in hybrid vehicles.**
 F05-B added storage, an online API and personal backups. F05-C includes
 saved sessions in expenses, recent activity, history and report totals.
 F05-D adds [online review](#historical-review-and-one-expense) of old

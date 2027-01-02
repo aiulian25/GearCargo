@@ -91,11 +91,14 @@ def invalidate_coverage(entry, replacement=None):
         ChargingEntry.id != entry.id)
     if replacement and entry.date == replacement['date']:
         order = replacement['session_order']
-        if order is None or entry.session_order is None:
-            return False
         # Supplying missing order or resolving ties establishes order for the
         # first time. It does not remove a previously known session.
-        if others.filter_by(date=entry.date, session_order=entry.session_order).first():
+        if entry.session_order is None:
+            return False
+        # Clearing a known place does remove the session from between its neighbours (FIX-192):
+        # cleared and then placed elsewhere, it kept every confirmation made for the old order.
+        is_cleared = order is None
+        if not is_cleared and others.filter_by(date=entry.date, session_order=entry.session_order).first():
             return False
     affected = _successors(others, entry.date, entry.session_order)
     if replacement:

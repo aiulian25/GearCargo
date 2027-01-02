@@ -126,3 +126,43 @@ def test_revoking_the_link_stops_it_and_keeps_the_choices(client, user, auth_hea
     assert client.delete(FEED_TOKEN_URL, headers=auth).status_code == 200
     assert client.get(f'/api/calendar/feed/{token}').status_code == 401
     assert set(events(client, subscribe(client, auth))) == {chosen['id']}
+
+
+# FIX-258: a workshop visit's own preparation reminder is never a calendar entry of its own.
+def preparation_of_a_visit(user, vehicle, *, chosen):
+    """The internal reminder a visit keeps for its preparation time, as an earlier bulk inclusion left it."""
+    from datetime import date
+    internal = Reminder(user_id=user.id, vehicle_id=vehicle.id, title='Prepare for the workshop', due_date=date(2030, 3, 1),
+                        reminder_type='workshop_preparation', calendar_sync=chosen, dismissed=False)
+    db.session.add(internal)
+    db.session.commit()
+    return internal.id
+
+
+def manual_export(client, auth):
+    response = client.get('/api/calendar/export', headers=auth)
+    assert response.status_code == 200, response.data[:200]
+    return {int(uid) for uid in re.findall(r'UID:reminder-(\d+)@gearcargo', response.data.decode())}
+
+
+def test_a_visits_preparation_is_in_no_count_feed_bulk_inclusion_or_export(client, user, auth_headers):
+    auth = auth_headers(user.id)
+    vehicle = car(user)
+    token = subscribe(client, auth)
+    own = create(client, auth, vehicle, 'My own reminder', calendar_sync=True)
+    addable = create(client, auth, vehicle, 'Not chosen yet')
+    chosen_earlier = preparation_of_a_visit(user, vehicle, chosen=True)
+    never_chosen = preparation_of_a_visit(user, vehicle, chosen=False)
+
+    assert status(client, auth) == (1, 1)
+    assert set(events(client, token)) == {own['id']}
+    assert manual_export(client, auth) == {own['id'], addable['id']}
+
+    included = client.post(INCLUDE_ALL_URL, headers=auth)
+    assert included.status_code == 200, included.json
+
+    db.session.remove()
+    assert set(events(client, token)) == {own['id'], addable['id']}
+    assert status(client, auth) == (2, 0)
+    assert db.session.get(Reminder, never_chosen).calendar_sync is False
+    assert db.session.get(Reminder, chosen_earlier).calendar_sync is True  # filtered on read, not rewritten

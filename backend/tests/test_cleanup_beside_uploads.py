@@ -52,8 +52,16 @@ def _upload(app, headers):
     return app.test_client().post(UPLOAD_URL, headers=headers, data={'file': (BytesIO(DOCUMENT), DOCUMENT_NAME)})
 
 
-def _clean_up(app, headers, preview=False):
-    return app.test_client().post(CLEANUP_URL, headers=headers, json={'preview': preview})
+def _preview_selection(app, headers):
+    return app.test_client().post(CLEANUP_URL, headers=headers, json={'preview': True}).get_json()['selection']
+
+
+def _clean_up(app, headers, preview=False, selection=None):
+    """A preview, or a run of what a preview shows (FIX-097): by default the preview just before it."""
+    if preview:
+        return app.test_client().post(CLEANUP_URL, headers=headers, json={'preview': True})
+    reviewed = selection or _preview_selection(app, headers)
+    return app.test_client().post(CLEANUP_URL, headers=headers, json={'preview': False, 'selection': reviewed})
 
 
 def _orphans_counted(cleanup):
@@ -164,10 +172,11 @@ def test_cleanup_beside_an_upload_leaves_its_document(app, uploader_headers, adm
 def test_an_upload_that_finishes_while_cleanup_lists_the_files_keeps_its_document(
         app, uploader_headers, admin_headers):
     uploads = []
+    reviewed = _preview_selection(app, admin_headers)
 
     with _cleanup_interrupted_as_it_lists_the_files(
             app, lambda: uploads.append(_meanwhile(lambda: _upload(app, uploader_headers)))):
-        cleanup = _clean_up(app, admin_headers)
+        cleanup = _clean_up(app, admin_headers, selection=reviewed)
 
     [uploaded] = uploads
     assert uploaded.status_code == CREATED, uploaded.get_json()

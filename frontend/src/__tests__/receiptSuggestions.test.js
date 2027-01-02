@@ -381,6 +381,37 @@ describe('vehicle tax receipts', () => {
     expect(review.purchaseDate.reason).toBe('unclear')
   })
 
+  // FIX-227: a standalone date belongs to the heading above it, whatever digits that heading holds.
+  it.each([
+    ['a split invoice date before a renewal', ['Invoice date:', '2026-04-01', 'Renew by:', '2027-04-24']],
+    ['a split Romanian invoice date', ['Data facturii:', '2026-04-01']],
+    ['a split Spanish invoice date', ['Fecha de factura:', '2026-04-01']],
+    ['a deadline with a duration', ['Due date (12 months):', '2027-04-24']],
+    ['a deadline without a duration', ['Due date:', '2027-04-24']],
+  ])('offers no payment date for %s on a tax receipt', (_name, lines) => {
+    const { suggestions } = parseReceiptSuggestions(['Road tax receipt', ...lines, 'Total EUR 12.50'].join('\n'))
+    expect(suggestions.purchaseDate).toBeUndefined()
+  })
+
+  it.each([
+    ['parking validity', 'Parking ticket', 'Valid for (2 hours):'],
+    ['a service warranty', 'Service invoice', 'Warranty (12 months):'],
+  ])('offers no date for %s with a duration', (_name, kind, heading) => {
+    const { suggestions } = parseReceiptSuggestions([kind, heading, '2027-04-01', 'Total EUR 12.50'].join('\n'))
+    expect(suggestions.purchaseDate).toBeUndefined()
+  })
+
+  it('still prefers a split payment date after a split invoice date', () => {
+    const { suggestions } = parseReceiptSuggestions(
+      ['Road tax receipt', 'Invoice date:', '2026-04-01', 'Payment date:', '2026-04-24', 'Total EUR 12.50'].join('\n'))
+    expect(suggestions.purchaseDate.value).toBe('2026-04-24')
+  })
+
+  it('reads a date after a line that carries its own renewal date', () => {
+    const { suggestions } = parseReceiptSuggestions(['Service invoice', 'Next service 2027-04-01', '2026-04-01', 'Total EUR 80'].join('\n'))
+    expect(suggestions.purchaseDate.value).toBe('2026-04-01')
+  })
+
   it('withholds conflicting dates and descriptions even if valid-until is clear', () => {
     const { suggestions, review } = parseReceiptSuggestions([
       'Tax description: Vehicle licence', 'Tax description: Registration', 'Validity: 2027-01-31',

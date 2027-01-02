@@ -10,6 +10,7 @@ import VehicleExpenses from '../pages/vehicles/VehicleExpenses'
 import VehicleConsumables from '../pages/vehicles/VehicleConsumables'
 import VehicleDocuments from '../pages/vehicles/VehicleDocuments'
 import Dashboard from '../pages/Dashboard'
+import VehicleCharts from '../pages/vehicles/VehicleCharts'
 
 vi.mock('../contexts/AuthContext', () => ({ useAuth: () => ({ user: { id: 7, currency: 'GBP' } }) }))
 vi.mock('../hooks/useFuelPrices', () => ({ useFuelPrices: () => ({}) }))
@@ -228,4 +229,26 @@ it('refreshes dashboard feeds on a replayed expense, and policy badges only for 
   expect(recent).toHaveBeenCalledTimes(3)
   expect(due).toHaveBeenCalledTimes(3)
   expect(badges).toHaveBeenCalledTimes(2)
+})
+
+
+// FIX-194: the charts page reads its summary, analytics and forecast again on one accepted burst.
+it('refreshes every charts read once per burst for this vehicle, and none for another', async () => {
+  const reads = { summary: 0, analytics: 0, forecast: 0 }
+  vi.spyOn(vehicleApi, 'getExpenseSummary').mockImplementation(async () => { reads.summary++; return { data: { totals: { grand_total: 0 }, monthly: [] } } })
+  vi.spyOn(vehicleApi, 'getCostAnalytics').mockImplementation(async () => { reads.analytics++; return { data: { series: [] } } })
+  vi.spyOn(vehicleApi, 'getForecast').mockImplementation(async () => { reads.forecast++; return { data: {} } })
+  await open('/vehicles/7/charts', <VehicleCharts />)
+  await flush()
+  expect(reads).toEqual({ summary: 1, analytics: 1, forecast: 1 })
+
+  emit('parent', 'fuel', 9)
+  emit('linked')
+  await flush()
+  expect(reads).toEqual({ summary: 1, analytics: 1, forecast: 1 })
+
+  emit('parent', 'services')
+  emit('parent', 'services')
+  await flush()
+  expect(reads).toEqual({ summary: 2, analytics: 2, forecast: 2 })
 })

@@ -26,7 +26,8 @@ class Config:
     # Operators can pause online charging writes during a mixed-version rollout.
     CHARGING_WRITES_ENABLED = os.environ.get('CHARGING_WRITES_ENABLED', 'true').lower() == 'true'
     PROCESS_ROLE = os.environ.get('GEARCARGO_PROCESS_ROLE', 'web')
-    SCHEDULER_ENABLED = os.environ.get('SCHEDULER_ENABLED', 'true').lower() == 'true'
+    # Read as the scheduler wrapper reads it: an empty value means the default, true (FIX-108).
+    SCHEDULER_ENABLED = (os.environ.get('SCHEDULER_ENABLED') or 'true').lower() == 'true'
     SYSTEM_BACKUP_ENABLED = os.environ.get('BACKUP_ENABLED', 'true').lower() == 'true'
     SYSTEM_BACKUP_KEEP_LAST = int(os.environ.get('BACKUP_KEEP_LAST', '7'))
     

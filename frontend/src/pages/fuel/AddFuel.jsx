@@ -11,9 +11,10 @@ import { useTranslation } from '../../contexts/LanguageContext'
 import { useAuth } from '../../contexts/AuthContext'
 import {
   normalizeDistanceUnit,
-  displayVolumeToLiters, volumeUnitLabel, displayPriceToPerLiter,
+  displayVolumeToLiters, volumeUnitLabel, displayPriceToPerLiter, inferredFuelTotal,
 } from '../../utils/fuelEconomy'
 import { ODOMETER_HINT_ID, announceFuelWarnings, belowLatestReadingHint } from '../../utils/fuelMeasurement'
+import { isWholeNumberOrBlank, wholeNumber } from '../../utils/wholeNumber'
 
 export default function AddFuel() {
   const { t } = useTranslation()
@@ -76,10 +77,9 @@ function FuelForm({ vehicle: selectedVehicle, sourceControls, onDirtyChange, onS
   // Auto-calculate total cost
   useEffect(() => {
     if (liters && pricePerLiter) {
-      const total = (parseFloat(liters) * parseFloat(pricePerLiter)).toFixed(2)
-      setValue('total_cost', total)
+      setValue('total_cost', inferredFuelTotal(displayVolumeToLiters(liters, user), displayPriceToPerLiter(pricePerLiter, user)))
     }
-  }, [liters, pricePerLiter, setValue])
+  }, [liters, pricePerLiter, setValue, user])
   
   useEffect(() => { onDirtyChange(isDirty) }, [isDirty, onDirtyChange])
   useEffect(() => { onSavingChange(isSubmitting) }, [isSubmitting, onSavingChange])
@@ -93,7 +93,7 @@ function FuelForm({ vehicle: selectedVehicle, sourceControls, onDirtyChange, onS
       const response = await fuelApi.create({
         ...data,
         vehicle_id: selectedVehicle.id,
-        mileage: parseInt(data.mileage),
+        mileage: wholeNumber(data.mileage),
         // F27 — storage is always litres; convert from the user's unit.
         liters: displayVolumeToLiters(parseFloat(data.liters), user),
         price_per_liter: displayPriceToPerLiter(parseFloat(data.price_per_liter), user),
@@ -176,6 +176,7 @@ function FuelForm({ vehicle: selectedVehicle, sourceControls, onDirtyChange, onS
                 {...register('mileage', {
                   required: t('addFuel.mileageRequired') || 'Mileage is required',
                   min: { value: 0, message: t('addFuel.invalidMileage') || 'Invalid mileage' },
+                  validate: value => isWholeNumberOrBlank(value) || t('addFuel.invalidMileage') || 'Invalid mileage',
                   // Checked on blur: every prefix of a normal reading is below the latest one.
                   onBlur: event => setEnteredOdometer(event.target.value),
                 })}

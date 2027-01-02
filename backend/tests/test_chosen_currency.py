@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import null
 
 from app import db
-from app.models import FuelEntry, ParkingEntry, TaxEntry, User, Vehicle
+from app.models import Entry, FuelEntry, ParkingEntry, TaxEntry, User, Vehicle
 from app.models.insurance import InsurancePolicy
 from app.models.reconciliation import StatementBatch, StatementMatch, StatementTransaction
 from app.models.user import DEFAULT_CURRENCY
@@ -147,10 +147,26 @@ def _review(client, headers):
     return client.get(REVIEW_URL, headers=headers).json
 
 
+def _shown(review):
+    """A review as the person sees it: without the token that ties a decision to it."""
+    return {**review, 'groups': [{key: value for key, value in group.items() if key != 'review_token'}
+                                 for group in review['groups']]}
+
+
+def _token(client, headers, currency):
+    return next(group['review_token'] for group in _review(client, headers)['groups'] if group['currency'] == currency)
+
+
+def _relabel(client, headers, currency, review_token=None):
+    """Confirm the group as it is shown right now, or under an earlier review's token."""
+    return client.post(REVIEW_URL, headers=headers, json={
+        'currency': currency, 'action': 'relabel', 'review_token': review_token or _token(client, headers, currency)})
+
+
 def test_the_review_lists_records_still_carrying_a_built_in_label(client, auth_headers, legacy_garage):
     user, _vehicle_row = legacy_garage
 
-    assert _review(client, auth_headers(user.id)) == {'account_currency': 'GBP', 'groups': [
+    assert _shown(_review(client, auth_headers(user.id))) == {'account_currency': 'GBP', 'groups': [
         {'currency': 'EUR', 'count': 2, 'first_date': '2026-01-10', 'last_date': '2026-07-26'},
         {'currency': 'USD', 'count': 1, 'first_date': '2026-02-01', 'last_date': '2026-02-01'},
     ]}
@@ -169,7 +185,7 @@ def test_relabelling_changes_the_label_and_never_the_amount(client, auth_headers
     headers = auth_headers(user.id)
     revisions_before = {entry.id: entry.revision for entry in FuelEntry.query.all()}
 
-    response = client.post(REVIEW_URL, json={'currency': 'EUR', 'action': 'relabel'}, headers=headers)
+    response = _relabel(client, headers, 'EUR')
 
     assert response.status_code == 200, response.json
     assert response.json['relabelled'] == 2
@@ -187,8 +203,7 @@ def test_relabelling_changes_the_label_and_never_the_amount(client, auth_headers
 def test_relabelling_a_policy_group_corrects_its_built_in_label(client, auth_headers, legacy_garage):
     user, _vehicle_row = legacy_garage
 
-    response = client.post(REVIEW_URL, json={'currency': 'USD', 'action': 'relabel'},
-                           headers=auth_headers(user.id))
+    response = _relabel(client, auth_headers(user.id), 'USD')
 
     assert response.json['relabelled'] == 1
     policy = InsurancePolicy.query.one()
@@ -224,9 +239,9 @@ def test_an_expense_matched_to_a_statement_keeps_its_recorded_currency(client, a
     db.session.commit()
     headers = auth_headers(user.id)
 
-    assert _review(client, headers)['groups'][0] == {
+    assert _shown(_review(client, headers))['groups'][0] == {
         'currency': 'EUR', 'count': 1, 'first_date': '2026-01-10', 'last_date': '2026-01-10'}
-    client.post(REVIEW_URL, json={'currency': 'EUR', 'action': 'relabel'}, headers=headers)
+    _relabel(client, headers, 'EUR')
 
     assert TaxEntry.query.one().currency == 'EUR'
 
@@ -239,7 +254,7 @@ def test_another_accounts_records_are_never_relabelled(client, auth_headers, leg
                                 amount=5, currency='EUR'))
     db.session.commit()
 
-    client.post(REVIEW_URL, json={'currency': 'EUR', 'action': 'relabel'}, headers=auth_headers(user.id))
+    _relabel(client, auth_headers(user.id), 'EUR')
 
     assert ParkingEntry.query.one().currency == 'EUR'
 
@@ -263,3 +278,164 @@ def test_an_unknown_action_or_currency_is_refused_without_changing_anything(clie
 def test_the_review_requires_a_signed_in_account(client):
     assert client.get(REVIEW_URL).status_code == 401
     assert client.post(REVIEW_URL, json={'currency': 'EUR', 'action': 'relabel'}).status_code == 401
+
+
+# FIX-040: a decision is about the records and the destination that were shown, and nothing else.
+
+def _currencies():
+    db.session.expire_all()
+    return sorted(entry.currency for entry in Entry.query.all())
+
+
+def test_a_decision_made_before_another_record_appeared_changes_nothing(client, auth_headers, legacy_garage):
+    user, vehicle = legacy_garage
+    headers = auth_headers(user.id)
+    reviewed = _token(client, headers, 'EUR')
+    db.session.add(FuelEntry(user_id=user.id, vehicle_id=vehicle.id, date=date(2026, 1, 10), amount=70, currency='EUR'))
+    db.session.commit()
+
+    response = _relabel(client, headers, 'EUR', reviewed)
+
+    assert response.status_code == 409, response.json
+    assert response.json['message_key'] == 'currencyReview.changed'
+    assert response.json['groups'][0]['count'] == 3
+    assert _currencies() == ['EUR', 'EUR', 'EUR', 'GBP']
+
+    assert _relabel(client, headers, 'EUR', response.json['groups'][0]['review_token']).json['relabelled'] == 3
+
+
+def test_a_decision_is_refused_when_one_record_was_swapped_for_another_of_the_same_date_and_amount(
+        client, auth_headers, legacy_garage):
+    """The count and the dates shown stay the same; only the records behind them differ."""
+    user, vehicle = legacy_garage
+    headers = auth_headers(user.id)
+    before = _review(client, headers)['groups'][0]
+    corrected_elsewhere = FuelEntry.query.filter_by(currency='EUR').one()
+    corrected_elsewhere.currency = 'GBP'
+    db.session.add(FuelEntry(user_id=user.id, vehicle_id=vehicle.id, date=corrected_elsewhere.date,
+                             amount=corrected_elsewhere.amount, currency='EUR'))
+    db.session.commit()
+    after = _review(client, headers)['groups'][0]
+
+    response = _relabel(client, headers, 'EUR', before['review_token'])
+
+    assert _shown({'groups': [before]}) == _shown({'groups': [after]})
+    assert response.status_code == 409
+    assert _currencies().count('EUR') == 2
+
+
+def test_a_decision_is_refused_when_the_accounts_currency_changed(client, auth_headers, legacy_garage):
+    user, _vehicle_row = legacy_garage
+    headers = auth_headers(user.id)
+    reviewed = _token(client, headers, 'EUR')
+    user.currency = 'RON'
+    db.session.commit()
+
+    response = _relabel(client, headers, 'EUR', reviewed)
+
+    assert response.status_code == 409
+    assert response.json['account_currency'] == 'RON'
+    assert 'RON' not in _currencies()
+
+
+def test_a_decision_is_refused_when_a_reviewed_record_was_edited(client, auth_headers, legacy_garage):
+    user, _vehicle_row = legacy_garage
+    headers = auth_headers(user.id)
+    reviewed = _token(client, headers, 'EUR')
+    edited = TaxEntry.query.one()
+    edited.notes, edited.revision = 'edited in another tab', edited.revision + 1
+    db.session.commit()
+
+    assert _relabel(client, headers, 'EUR', reviewed).status_code == 409
+    assert TaxEntry.query.one().currency == 'EUR'
+
+
+def test_a_decision_is_refused_when_a_reviewed_expense_was_matched_to_a_statement(client, auth_headers, legacy_garage):
+    user, _vehicle_row = legacy_garage
+    headers = auth_headers(user.id)
+    reviewed = _token(client, headers, 'EUR')
+    matched = TaxEntry.query.one()
+    batch = StatementBatch(user_id=user.id, name='Card', source_key='s' * 64, selection_hash='h' * 64)
+    db.session.add(batch)
+    db.session.flush()
+    transaction = StatementTransaction(batch_id=batch.id, user_id=user.id, row_number=1, fingerprint='t' * 64,
+                                       date=matched.date, amount=180, currency='EUR', vendor='DVLA')
+    db.session.add(transaction)
+    db.session.flush()
+    db.session.add(StatementMatch(user_id=user.id, transaction_id=transaction.id, entry_id=matched.id,
+                                  amount=180, entry_signature='e' * 64))
+    db.session.commit()
+
+    assert _relabel(client, headers, 'EUR', reviewed).status_code == 409
+    assert _currencies().count('EUR') == 2
+
+
+def test_a_decision_without_a_review_is_refused(client, auth_headers, legacy_garage):
+    """What a page loaded before this rule sends."""
+    user, _vehicle_row = legacy_garage
+
+    response = client.post(REVIEW_URL, json={'currency': 'EUR', 'action': 'relabel'}, headers=auth_headers(user.id))
+
+    assert response.status_code == 409
+    assert _currencies().count('EUR') == 2
+
+
+def _statement_row(user, entry):
+    batch = StatementBatch(user_id=user.id, name='Card', source_key='s' * 64, selection_hash='h' * 64)
+    db.session.add(batch)
+    db.session.flush()
+    transaction = StatementTransaction(batch_id=batch.id, user_id=user.id, row_number=1, fingerprint='t' * 64,
+                                       date=entry.date, amount=entry.amount, currency='EUR', vendor='DVLA')
+    db.session.add(transaction)
+    db.session.commit()
+    return transaction
+
+
+def test_a_statement_match_after_the_relabel_is_refused_by_the_match(client, auth_headers, legacy_garage):
+    """The other order of the two writers: the match checks the currency under its own lock."""
+    from app.services.reconciliation import replace_matches
+    user, _vehicle_row = legacy_garage
+    expense = TaxEntry.query.one()
+    row = _statement_row(user, expense)
+    _relabel(client, auth_headers(user.id), 'EUR')
+    db.session.refresh(expense)
+
+    with pytest.raises(Exception):
+        replace_matches(user.id, row, {'matches': [
+            {'entry_id': expense.id, 'revision': expense.revision, 'amount': str(expense.amount)}]})
+    db.session.rollback()
+
+    assert StatementMatch.query.count() == 0 and TaxEntry.query.one().currency == 'GBP'
+
+
+def test_a_relabel_waits_for_a_match_in_flight_and_then_asks_again(app, client, auth_headers, legacy_garage):
+    """FIX-040 on PostgreSQL: both used to succeed, leaving a GBP expense matched to a EUR statement row."""
+    if db.engine.dialect.name != 'postgresql':
+        pytest.skip('Needs row locks between two connections')
+    from concurrent.futures import ThreadPoolExecutor
+    from sqlalchemy import insert, select
+    user, _vehicle_row = legacy_garage
+    headers = auth_headers(user.id)
+    expense = TaxEntry.query.one()
+    row = _statement_row(user, expense)
+    reviewed = _token(client, headers, 'EUR')
+    user_id, expense_id, row_id, amount = user.id, expense.id, row.id, expense.amount
+    db.session.remove()
+
+    matcher = db.engine.connect()
+    match_in_flight = matcher.begin()
+    matcher.execute(select(Entry.__table__.c.id).where(Entry.__table__.c.id == expense_id).with_for_update())
+    matcher.execute(insert(StatementMatch.__table__).values(
+        user_id=user_id, transaction_id=row_id, entry_id=expense_id, amount=amount, entry_signature='e' * 64))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        relabel = pool.submit(_relabel, client, headers, 'EUR', reviewed)
+        with pytest.raises(TimeoutError):
+            relabel.result(timeout=2)
+        match_in_flight.commit()
+        matcher.close()
+        response = relabel.result(timeout=30)
+
+    assert response.status_code == 409, response.json
+    db.session.remove()
+    assert db.session.get(Entry, expense_id).currency == 'EUR'
+    assert StatementMatch.query.count() == 1

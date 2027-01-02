@@ -5,6 +5,7 @@ committed tasks through an independent session. All participating application
 activity is excluded during deletion/cleanup by the shared restore lease.
 """
 from pathlib import Path
+import contextlib
 import uuid
 
 import click
@@ -14,15 +15,38 @@ from sqlalchemy.orm import Session
 
 from app import db
 from app.models import (Attachment, Backup, DeletionTask, User, Vehicle)
-from app.services import backup_mirror, dashboard_layout
+from app.services import attachment_files, backup_mirror, dashboard_layout
 from app.services.restore_transaction import activity_guard, digest, sync_dir
 
 # A deleted account's copies in the backup mirror. DeletionTask.kind holds 20 characters.
-MIRROR_ACCOUNT_TASK = 'mirror_account'
+# The task names the mirror folder. A release that cannot check it does not know this kind and leaves the task.
+MIRROR_ACCOUNT_TASK = 'mirror_destination'
+# Queued before tasks named their folder: nothing proves where those copies are.
+UNBOUND_MIRROR_ACCOUNT_TASK = 'mirror_account'
+MIRROR_TASKS = (MIRROR_ACCOUNT_TASK, UNBOUND_MIRROR_ACCOUNT_TASK)
 
 
 class DeletionConflict(ValueError):
     """Data needs repair before deletion can safely proceed."""
+
+
+class StorageUnavailable(DeletionConflict):
+    """The folder that holds the files is not there, so nothing can be said about one file in it."""
+
+
+STORAGE_UNAVAILABLE_MESSAGE = ('Stored files cannot be reached right now, so nothing was deleted. '
+                               'Try again when storage is available.')
+
+
+def _require_storage(storage):
+    """A file missing from a folder that is there is gone; a file missing with its folder is unknown.
+
+    Planning a deletion skips files that no longer exist. With the whole storage folder away, as
+    when a volume is not mounted, every file looked gone: the records were deleted, no cleanup was
+    planned, and the files were still there when the folder came back (FIX-126).
+    """
+    if not storage_roots()[storage].is_dir():
+        raise StorageUnavailable(STORAGE_UNAVAILABLE_MESSAGE)
 
 
 def storage_roots():
@@ -69,6 +93,7 @@ def queue_file(operation_id, storage, value, seen):
         return
     seen.add((storage, relative))
     path = safe_path(storage, relative)
+    _require_storage(storage)
     if not path.exists():
         return
     if not path.is_file():
@@ -90,6 +115,7 @@ def queue_vehicle_photo(operation_id, photo, seen):
 def _queue_folder(operation_id, storage, relative, seen):
     """Every file left in a folder that belonged to the account, whether a record names it or not."""
     folder = safe_path(storage, relative)
+    # A sweep for leftovers no record names: an installation that never stored such a file has no folder.
     if not folder.exists():
         return
     for path in folder.rglob('*'):
@@ -210,6 +236,8 @@ def _delete_owned_data(user_id, *, vehicle_id=None, actor_id=None):
                 enqueue(user, kind, entry, 'delete')
     operation_id, seen = uuid.uuid4().hex, set()
     for attachment in Attachment.query.filter(Attachment.id.in_(chosen['attachments'])):
+        # Publishing changes no content: it gives a saved upload the name this cleanup will look for.
+        attachment_files.publish_staged(attachment.filepath)
         queue_file(operation_id, 'attachments', attachment.filepath, seen)
     for vehicle in vehicles:
         queue_vehicle_photo(operation_id, vehicle.photo, seen)
@@ -227,7 +255,8 @@ def _delete_owned_data(user_id, *, vehicle_id=None, actor_id=None):
         }))
         if backup_mirror.mirror_root() is not None:
             db.session.add(DeletionTask(operation_id=operation_id, kind=MIRROR_ACCOUNT_TASK,
-                                        payload={'user_id': user_id}))
+                                        payload={'user_id': user_id,
+                                                 'destination': backup_mirror.known_destination()}))
         for name in ('blocked_ips', 'blocked_devices'):
             table = _table(name)
             # Keep the instance block effective, but erase the deleted target's
@@ -271,42 +300,51 @@ def _delete_owned_data(user_id, *, vehicle_id=None, actor_id=None):
     return operation_id
 
 
-def _referenced(session, storage, relative):
-    """A historical duplicate path must not erase another surviving record."""
-    from app.services.vehicle_photos import THUMBNAIL_FOLDER_NAME, thumbnail_references
+class _SurvivingReferences:
+    """Every file a surviving record names, read once per exclusive cleanup pass (FIX-128).
 
-    target = safe_path(storage, relative).resolve()
-    values = [('attachments', value) for value in session.execute(select(Attachment.filepath)).scalars()]
-    values.extend(('backups', value) for value in session.execute(select(Backup.filepath)).scalars())
-    # Variants have no database column. Check the actual destination even when
-    # an overlapping attachment or backup root supplied the deletion task.
-    thumbnail = None
-    if target.parent == storage_roots()['uploads'].resolve() / THUMBNAIL_FOLDER_NAME:
-        thumbnail = f'/uploads/{THUMBNAIL_FOLDER_NAME}/{target.name}'
-    for photo in session.scalars(select(Vehicle.photo).where(Vehicle.photo.is_not(None))):
-        if thumbnail and thumbnail in thumbnail_references(photo).values():
+    The pass holds the exclusive lease, so no record changes meanwhile; reading attachments,
+    backups, photos, thumbnails and avatars again for every file repeated the same scan.
+    A historical duplicate path must not erase another surviving record.
+    """
+
+    def __init__(self, session):
+        from app.services.vehicle_photos import thumbnail_references
+
+        values = [('attachments', value) for value in session.execute(select(Attachment.filepath)).scalars()]
+        values.extend(('backups', value) for value in session.execute(select(Backup.filepath)).scalars())
+        self.thumbnails = set()
+        for photo in session.scalars(select(Vehicle.photo).where(Vehicle.photo.is_not(None))):
+            # Variants have no database column: the photo names them.
+            self.thumbnails.update(thumbnail_references(photo).values())
+            values.append(('uploads', photo))
+        for avatar, preferences in session.execute(select(User.avatar, User.preferences)):
+            values.extend(('uploads', value) for value in [avatar, *(preferences or {}).get('avatar_history', [])])
+        self.paths = set()
+        for namespace, value in values:
+            if not value:
+                continue
+            # Operators can configure overlapping storage roots: compare actual paths across categories.
+            with contextlib.suppress(DeletionConflict):  # A malformed record cannot name a safe path.
+                self.paths.add(safe_path(namespace, relative_path(namespace, value)).resolve())
+
+    def name(self, storage, relative):
+        from app.services.vehicle_photos import THUMBNAIL_FOLDER_NAME
+
+        target = safe_path(storage, relative).resolve()
+        # Check the actual destination even when an overlapping attachment or backup root supplied the task.
+        is_thumbnail = target.parent == storage_roots()['uploads'].resolve() / THUMBNAIL_FOLDER_NAME
+        if is_thumbnail and f'/uploads/{THUMBNAIL_FOLDER_NAME}/{target.name}' in self.thumbnails:
             return True
-        values.append(('uploads', photo))
-    for avatar, preferences in session.execute(select(User.avatar, User.preferences)):
-        values.extend(('uploads', value) for value in [avatar, *(preferences or {}).get('avatar_history', [])])
-    for namespace, value in values:
-        if value:
-            try:
-                # Operators can configure overlapping storage roots. Compare
-                # actual paths across categories, not just same-kind strings.
-                if safe_path(namespace, relative_path(namespace, value)).resolve() == target:
-                    return True
-            except DeletionConflict:
-                continue  # Malformed unrelated record cannot name this safe path.
-    return False
+        return target in self.paths
 
 
-def _remove_file(session, payload):
+def _remove_file(references, payload):
     storage, relative = payload['storage'], payload['path']
     if not storage_roots()[storage].is_dir():
         raise OSError('Media storage is unavailable')
     path = safe_path(storage, relative)
-    if _referenced(session, storage, relative):
+    if references.name(storage, relative):
         return  # Still owned: retain the shared file, retire this cleanup request.
     if not path.exists():
         # A crash/failure can happen after unlink but before the directory fsync.
@@ -331,7 +369,7 @@ def _remove_mirrored_account(session, payload):
     # The mirror job copies back whatever the local folder still holds, so those files go first.
     if any(path.is_file() for path in safe_path('backups', str(user_id)).rglob('*')):
         raise DeletionConflict('Local backups of the deleted account are still pending removal')
-    backup_mirror.remove_mirrored_account(user_id)
+    backup_mirror.remove_mirrored_account(user_id, payload['destination'])
 
 
 def _remove_redis_user(session, payload):
@@ -359,20 +397,24 @@ def cleanup_pending(operation_id=None, limit=100):
         with Session(db.engine) as session:
             # A deleted account's mirror copies wait for its local files: see _remove_mirrored_account.
             statement = select(DeletionTask).order_by(
-                DeletionTask.attempts, DeletionTask.kind == MIRROR_ACCOUNT_TASK,
+                DeletionTask.attempts, DeletionTask.kind.in_(MIRROR_TASKS),
                 DeletionTask.created_at, DeletionTask.id).limit(limit)
             if operation_id:
                 statement = statement.where(DeletionTask.operation_id == operation_id)
             tasks = session.execute(statement).scalars().all()
             completed = 0
+            references = None
             for task in tasks:
                 try:
                     if task.kind == 'file':
-                        _remove_file(session, task.payload)
+                        references = references or _SurvivingReferences(session)
+                        _remove_file(references, task.payload)
                     elif task.kind == 'redis_user':
                         _remove_redis_user(session, task.payload)
                     elif task.kind == MIRROR_ACCOUNT_TASK:
                         _remove_mirrored_account(session, task.payload)
+                    elif task.kind == UNBOUND_MIRROR_ACCOUNT_TASK:
+                        raise backup_mirror.MirrorDestinationUnknown()
                     else:
                         raise DeletionConflict('Unknown cleanup task kind')
                 except Exception as exc:
@@ -399,13 +441,26 @@ def finish_cleanup(operation_id):
         return {'state': 'pending'}
 
 
+def cleanup_is_pending():
+    # A connection of its own, closed at once. Asked through the job's session it would open that
+    # session's transaction, which holds the job's row; the cleanup works in another session that
+    # then waits for that row for ever (seen on PostgreSQL).
+    with db.engine.connect() as connection:
+        return connection.execute(select(DeletionTask.id).limit(1)).first() is not None
+
+
 def scheduled_cleanup(app):
-    from app.services.restore_transaction import RestoreBusy
+    """The scheduled retry. The scheduler runs it under the exclusive lease when cleanup is pending.
+
+    It used to ask for that lease itself, inside the shared one every job holds; a lease is never
+    upgraded, so the request was refused, the refusal was swallowed, and the job reported success
+    without having tried anything (FIX-127).
+    """
     with app.app_context():
+        if not cleanup_is_pending():
+            return
         try:
             cleanup_pending()
-        except RestoreBusy:
-            return  # Retry next interval; never interrupt restore or active work.
         except Exception:
             app.logger.exception('Deletion cleanup deferred')
 

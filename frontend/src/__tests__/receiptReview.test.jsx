@@ -829,3 +829,44 @@ it('does not load a noncanonical vehicle or document identifier', async () => {
   expect(vehicleApi.getHeader).not.toHaveBeenCalled()
   expect(attachmentApi.get).not.toHaveBeenCalled()
 })
+
+// FIX-228: a fuel receipt can be an electricity bill, and a genuine zero bill passes review only as one.
+const electricityBill = ready('Merchant: Home Energy\nFecha: 2026-05-20\nTOTAL 0,00 €')
+
+it.each([
+  ['zero', '0', 'electricity', true],
+  ['zero', '0', 'liquid', false],
+  ['blank', '', 'electricity', false],
+  ['paid', '12.50', 'electricity', true],
+])('takes a %s amount as %s only when allowed', async (_name, amount, energy, passes) => {
+  attachmentApi.getOcr.mockResolvedValue(electricityBill)
+  const router = open()
+  await screen.findByDisplayValue('Home Energy')
+  change('category', 'fuel')
+  if (energy === 'electricity') fireEvent.click(screen.getByRole('radio', { name: 'Electricity' }))
+  change('totalPaid', amount)
+
+  fireEvent.click(button('Continue to fuel form'))
+
+  if (!passes) {
+    await waitFor(() => expect(screen.queryByText('Expense form')).toBeNull())
+    expect(router.state.location.pathname).toBe(path)
+    return
+  }
+  await screen.findByText('Expense form')
+  const destination = router.state.location
+  expect(destination).toMatchObject({ pathname: '/vehicles/4/fuel/add', search: '?receipt=17&energy=charging' })
+  const handoff = readPrivateNavigationState(destination.state)
+  expect(handoff.prefill).toMatchObject({ amount, receipt: { vehicleId: 4, attachmentId: 17 } })
+  expect(handoff.prefill.receipt).not.toHaveProperty('fuelVolume')
+})
+
+it('hides the liquid fuel measurements while electricity is chosen', async () => {
+  open()
+  await screen.findByDisplayValue('Estación Norte')
+  expect(field('fuelVolume')).toBeTruthy()
+
+  fireEvent.click(screen.getByRole('radio', { name: 'Electricity' }))
+
+  expect(field('fuelVolume')).toBeNull()
+})

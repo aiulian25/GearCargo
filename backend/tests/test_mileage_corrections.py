@@ -1,4 +1,6 @@
 
+import pytest
+
 from app import db
 from app.models import FuelEntry, Vehicle
 from app.utils.timeutils import utc_today
@@ -179,3 +181,66 @@ def test_update_vehicle_mileage_requires_a_value(app, client, user, auth_headers
     assert response.get_json()["message_key"] == "validation.required"
     with app.app_context():
         assert db.session.get(Vehicle, vehicle_id).current_mileage == 5000
+
+
+# FIX-043: a mileage the owner entered above every recorded odometer survives edits of the entries.
+
+OWNER_ENTERED = 19000
+
+
+def _vehicle_with_fills_and_an_owner_reading(user_id):
+    vehicle_id, entry_ids = _create_vehicle_and_entries(user_id, vehicle_mileage=OWNER_ENTERED, odometers=[15000, 18000])
+    return vehicle_id, entry_ids
+
+
+def _mileage(vehicle_id):
+    db.session.expire_all()
+    return db.session.get(Vehicle, vehicle_id).current_mileage
+
+
+@pytest.mark.parametrize('edited', [0, 1], ids=['the older fill', 'the latest fill'])
+def test_editing_only_the_notes_of_a_fill_keeps_the_owner_reading(app, client, user, auth_headers, edited):
+    vehicle_id, entry_ids = _vehicle_with_fills_and_an_owner_reading(user.id)
+
+    response = client.put(f'/api/fuel/{entry_ids[edited]}', headers=auth_headers(user.id), json={'notes': 'Only a note'})
+
+    assert response.status_code == 200, response.get_json()
+    assert _mileage(vehicle_id) == OWNER_ENTERED
+
+
+@pytest.mark.parametrize('deleted, left', [([0], OWNER_ENTERED), ([1], OWNER_ENTERED), ([0, 1], OWNER_ENTERED)],
+                         ids=['an older fill', 'the latest fill', 'every fill'])
+def test_deleting_fills_keeps_the_owner_reading(app, client, user, auth_headers, deleted, left):
+    vehicle_id, entry_ids = _vehicle_with_fills_and_an_owner_reading(user.id)
+
+    for position in deleted:
+        assert client.delete(f'/api/fuel/{entry_ids[position]}', headers=auth_headers(user.id)).status_code == 200
+
+    assert _mileage(vehicle_id) == left
+
+
+def test_a_new_highest_reading_on_a_fill_raises_the_mileage(app, client, user, auth_headers):
+    vehicle_id, entry_ids = _vehicle_with_fills_and_an_owner_reading(user.id)
+
+    response = client.put(f'/api/fuel/{entry_ids[1]}', headers=auth_headers(user.id), json={'odometer': 19500})
+
+    assert response.status_code == 200, response.get_json()
+    assert _mileage(vehicle_id) == 19500
+
+
+def test_lowering_a_fill_below_the_owner_reading_keeps_the_owner_reading(app, client, user, auth_headers):
+    vehicle_id, entry_ids = _vehicle_with_fills_and_an_owner_reading(user.id)
+
+    client.put(f'/api/fuel/{entry_ids[1]}', headers=auth_headers(user.id), json={'odometer': 17500})
+
+    assert _mileage(vehicle_id) == OWNER_ENTERED
+
+
+def test_a_mileage_that_followed_the_fills_still_follows_a_deletion(app, client, user, auth_headers):
+    vehicle_id, entry_ids = _create_vehicle_and_entries(user.id, vehicle_mileage=18000, odometers=[15000, 18000])
+
+    client.delete(f'/api/fuel/{entry_ids[1]}', headers=auth_headers(user.id))
+    after_the_latest = _mileage(vehicle_id)
+    client.delete(f'/api/fuel/{entry_ids[0]}', headers=auth_headers(user.id))
+
+    assert (after_the_latest, _mileage(vehicle_id)) == (15000, 0)

@@ -7,6 +7,20 @@ import { useState, useEffect, useCallback } from 'react'
 import { pushApi } from '../services/api'
 import { useTranslation } from '../contexts/LanguageContext'
 import { pushTestResult } from '../utils/pushTest'
+import { NOT_FOUND } from '../config/httpStatus'
+
+// What is known about the server's copy of this browser's subscription.
+const REGISTRATION = { NONE: 'none', REGISTERED: 'registered', MISSING: 'missing', UNKNOWN: 'unknown' }
+
+async function registrationOf(browserSubscription) {
+  try {
+    const { data } = await pushApi.isRegistered(browserSubscription.endpoint)
+    return data?.registered === true ? REGISTRATION.REGISTERED : REGISTRATION.MISSING
+  } catch (error) {
+    // A server from before this check cannot be asked; it is taken at its word, as it was then.
+    return error.response?.status === NOT_FOUND ? REGISTRATION.REGISTERED : REGISTRATION.UNKNOWN
+  }
+}
 
 /**
  * Convert a base64 string to Uint8Array for VAPID key
@@ -60,6 +74,9 @@ export function usePushNotifications() {
   const [permission, setPermission] = useState('default')
   const [isSubscribed, setIsSubscribed] = useState(false)
   const [subscription, setSubscription] = useState(null)
+  // Whether the server holds the browser's subscription. On means both agree (FIX-147).
+  const [registration, setRegistration] = useState(REGISTRATION.NONE)
+  const [checkAttempt, setCheckAttempt] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
 
@@ -86,11 +103,18 @@ export function usePushNotifications() {
       }
 
       try {
-        const registration = await navigator.serviceWorker.ready
-        const existingSub = await registration.pushManager.getSubscription()
-        
+        const worker = await navigator.serviceWorker.ready
+        const existingSub = await worker.pushManager.getSubscription()
         setSubscription(existingSub)
-        setIsSubscribed(!!existingSub)
+        if (!existingSub) {
+          setIsSubscribed(false)
+          setRegistration(REGISTRATION.NONE)
+          return
+        }
+        // The browser's subscription alone does not deliver anything: the server must hold it too.
+        const state = await registrationOf(existingSub)
+        setRegistration(state)
+        setIsSubscribed(state === REGISTRATION.REGISTERED)
       } catch (err) {
         console.error('Failed to check push subscription:', err)
         setError(err.message)
@@ -100,7 +124,13 @@ export function usePushNotifications() {
     }
 
     checkSubscription()
-  }, [isSupported])
+  }, [isSupported, checkAttempt])
+
+  const recheckRegistration = useCallback(() => {
+    setLoading(true)
+    setError(null)
+    setCheckAttempt(attempt => attempt + 1)
+  }, [])
 
   /**
    * Request notification permission
@@ -132,6 +162,7 @@ export function usePushNotifications() {
 
     setLoading(true)
     setError(null)
+    let browserSubscription = null
 
     try {
       // First, ensure we have permission
@@ -161,12 +192,15 @@ export function usePushNotifications() {
         applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
       })
 
+      browserSubscription = pushSubscription
+
       // Send subscription to server
       const deviceInfo = getDeviceInfo()
       await pushApi.subscribe(pushSubscription.toJSON(), deviceInfo)
 
       setSubscription(pushSubscription)
       setIsSubscribed(true)
+      setRegistration(REGISTRATION.REGISTERED)
       
       console.log('[Push] Successfully subscribed to push notifications')
       return true
@@ -176,6 +210,12 @@ export function usePushNotifications() {
       // language (e.g. the endpoint already belongs to another account).
       const data = err.response?.data
       setError((data?.message_key && t(data.message_key)) || data?.error || err.message)
+      // The browser subscribed and the server did not store it: say so now, as a reload would.
+      if (browserSubscription) {
+        setSubscription(browserSubscription)
+        setIsSubscribed(false)
+        setRegistration(REGISTRATION.MISSING)
+      }
       return false
     } finally {
       setLoading(false)
@@ -194,14 +234,20 @@ export function usePushNotifications() {
     setError(null)
 
     try {
-      // Unsubscribe from browser
+      // The server first: if it cannot be told, nothing has changed and the switch stays as it is.
+      // The browser first left the server delivering to a subscription the device had dropped.
+      try {
+        await pushApi.unsubscribe(subscription.endpoint)
+      } catch (serverError) {
+        if (serverError.response?.status !== NOT_FOUND) throw serverError
+      }
+      setIsSubscribed(false)
+      setRegistration(REGISTRATION.MISSING)
+
       await subscription.unsubscribe()
 
-      // Notify server
-      await pushApi.unsubscribe(subscription.endpoint)
-
       setSubscription(null)
-      setIsSubscribed(false)
+      setRegistration(REGISTRATION.NONE)
       
       console.log('[Push] Successfully unsubscribed from push notifications')
       return true
@@ -244,6 +290,7 @@ export function usePushNotifications() {
 
       setSubscription(null)
       setIsSubscribed(false)
+      setRegistration(REGISTRATION.NONE)
     } catch (err) {
       console.error('[Push] Re-subscribe teardown failed:', err)
       // Continue to subscribe() anyway — a fresh subscribe may still succeed.
@@ -314,6 +361,11 @@ export function usePushNotifications() {
     subscription,
     loading,
     error,
+    // The browser holds a subscription the server does not: turning on again registers it.
+    needsRegistration: registration === REGISTRATION.MISSING,
+    // The server could not be asked: nothing is known about delivery until the check is repeated.
+    registrationUnknown: registration === REGISTRATION.UNKNOWN,
+    recheckRegistration,
     
     // Permission states
     isGranted: permission === 'granted',

@@ -343,3 +343,36 @@ it.each(interruptions)('aborts the active request and discards late results on %
   expect(screen.queryByText('Previous result')).toBeNull()
   expect(dialog.requests[0].signal.aborted).toBe(true)
 })
+
+// FIX-171: a recorded zero is shown as zero, and an unknown cost as no amount.
+it('shows a zero cost and leaves an unknown one out', async () => {
+  const { requests } = openSearch()
+  type('charge')
+  await advance()
+  await act(async () => requests[0].resolve({ data: { scope: 'quick', results: { entries: [
+    { id: 1, type: 'fuel', title: 'Free charge', date: '2026-12-01', amount: 0, currency: 'GBP', vehicle_id: 7 },
+    { id: 2, type: 'fuel', title: 'Unknown charge', date: '2026-12-02', amount: null, currency: 'GBP', vehicle_id: 7 },
+  ] } } }))
+
+  expect(screen.getByText(/Free charge/).closest('button, a, li').textContent).toMatch(/£0\.00/)
+  expect(screen.getByText(/Unknown charge/).closest('button, a, li').textContent).not.toMatch(/£/)
+})
+
+// FIX-230: a document of a task without a vehicle opens its file; a vehicle's document keeps its page.
+it('opens a vehicle-free task document, which did nothing before', async () => {
+  const opened = vi.spyOn(window, 'open').mockImplementation(() => null)
+  const { requests } = openSearch()
+  type('taskdocument')
+  await advance()
+  await result(requests[0])
+  fireEvent.click(screen.getByRole('button', { name: translations.en.search.documentAction }))
+  await act(async () => requests[1].resolve({ data: { results: { attachments: [
+    { id: 5, vehicle_id: null, filename: 'taskdocument.png', ocr_snippet: null },
+  ] } } }))
+
+  // A button activated by keyboard or pointer fires the same click.
+  fireEvent.click(screen.getByText('taskdocument.png').closest('button'))
+
+  expect(opened).toHaveBeenCalledWith('/api/attachments/5/view', '_blank', 'noopener')
+  expect(screen.queryByRole('searchbox')).toBeNull()
+})

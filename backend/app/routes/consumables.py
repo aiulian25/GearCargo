@@ -49,7 +49,7 @@ def get_consumable_entries(current_user):
     # R4-15: batch the attachments the rows serialize — one query for the
     # page instead of one per entry.
     entries = query.options(selectinload(ConsumableEntry.attachments)) \
-        .order_by(ConsumableEntry.date.desc()).paginate(
+        .order_by(ConsumableEntry.date.desc(), ConsumableEntry.id.desc()).paginate(
         page=page, per_page=per_page, error_out=False
     )
 

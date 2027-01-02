@@ -1,3 +1,5 @@
+import { normalizeDistanceUnit } from '../../utils/fuelEconomy'
+import { projectedMonthlyAverage } from '../../utils/forecast'
 import useExpenseFilters, { expensePath } from '../../hooks/useExpenseFilters'
 import useExpenseSummary from '../../hooks/useExpenseSummary'
 import ForecastChart from '../../components/charts/ForecastChart'
@@ -254,6 +256,10 @@ function VehicleChartsPage({ id }) {
     return () => { active = false }
   }, [id, navigate])
 
+  // A confirmed receipt save changes the summary, the analytics and the forecast alike; all three read
+  // again on the same signal. Only the summary used to, so it disagreed with the ownership cost (FIX-194).
+  const refresh = useReceiptRefresh(id)
+
   // Cost-trend / forecast analytics — fetched independently so a failure here
   // never breaks the rest of the Charts page (graceful degradation).
   useEffect(() => {
@@ -262,7 +268,7 @@ function VehicleChartsPage({ id }) {
       .then((res) => { if (active) setAnalytics(res.data) })
       .catch((err) => { console.error('Failed to load cost analytics:', err) })
     return () => { active = false }
-  }, [id])
+  }, [id, refresh])
 
   // F11 — forward-looking cost forecast (recurring costs vs budget).
   // Independent fetch so a failure never breaks the rest of the Charts page.
@@ -272,7 +278,7 @@ function VehicleChartsPage({ id }) {
       .then((res) => { if (active) setForecast(res.data) })
       .catch((err) => { console.error('Failed to load forecast:', err) })
     return () => { active = false }
-  }, [id])
+  }, [id, refresh])
 
   // Short, locale-aware month label from a 'YYYY-MM' key (numeric construction
   // avoids the date-only-string UTC parsing bug noted elsewhere in this file).
@@ -285,14 +291,15 @@ function VehicleChartsPage({ id }) {
     }
   }
 
-  const refresh = useReceiptRefresh(id)
   const expenseState = useExpenseSummary(id, selectedYear, refresh, true)
   const expenseSummary = expenseState.data
-  const hasAnalytics = analytics?.series?.some(s => s.cost > 0 || s.cost_complete != null)
+  // A purchase alone is worth showing: ownership waited for a first running cost (FIX-199).
+  const hasAnalytics = analytics?.series?.some(s => s.cost > 0 || s.cost_complete != null) || Boolean(analytics?.ownership)
   const analyticsComplete = analytics?.cost_complete !== false && analytics?.converted !== false
   const ownership = hasAnalytics ? analytics.ownership : null
   const projection = forecast?.buckets && forecastSummary(forecast)
-  const hasForecast = projection?.buckets.some(b => b.projected == null || b.projected > 0)
+  // Any nonzero or unknown month is shown, refunds included: a refund-only projection vanished (FIX-286).
+  const hasForecast = projection?.buckets.some(b => b.projected == null || b.projected !== 0)
   const formatAnalyticsAmount = amount => formatCurrency(amount, { currency: analytics?.display_currency })
   const formatPerDistance = amount => formatCurrency(amount, { currency: analytics?.display_currency, decimals: UNIT_PRICE_FRACTION_DIGITS })
   const formatForecastAmount = amount => formatCurrency(amount, { currency: forecast?.display_currency })
@@ -305,6 +312,7 @@ function VehicleChartsPage({ id }) {
     const years = [...new Set([selectedYear, ...(expenseSummary.available_years || [])])].sort((a, b) => b - a)
     const { grand_total: totalExpenses, ...categoryTotals } = expenseSummary.totals
     const hasCharging = expenseSummary.entry_counts?.charging > 0 || Boolean(categoryTotals.charging)
+    const recordCount = expenseSummary.entry_counts?.total
     // Keep known subtotals alongside the exclusion notice, but never call a missing price free.
     const displayCost = (value, coverage, category) => incompleteCostLabel(t, value, coverage, category)
       ?? formatCurrency(value, { currency: expenseSummary.display_currency })
@@ -328,7 +336,8 @@ function VehicleChartsPage({ id }) {
     }
     
     // A credit can make a positive category exceed 100% of net spending.
-    const showDonut = totalExpenses > 0 && expenseSummary.cost_complete !== false
+    // An older answer without coverage falls back to its conversion state.
+    const showDonut = totalExpenses > 0 && (expenseSummary.cost_complete ?? expenseSummary.converted) !== false
       && !Object.values(categoryTotals).some(value => value < 0)
     const donutData = Object.entries(categoryTotals)
       .filter(([key, value]) => value !== 0 || (key === 'charging' && hasCharging)
@@ -345,8 +354,14 @@ function VehicleChartsPage({ id }) {
       years,
       totalExpenses,
       displayTotal: displayCost(totalExpenses, expenseSummary),
-      empty: totalExpenses === 0 && !hasCharging && !expenseSummary.unpriced_fuel_count,
+      // Counted records, not the net amount: +£10 and −£10, or one free fill, are not "no expenses".
+      // An older answer without counts keeps the amount rule (FIX-074).
+      empty: recordCount != null ? recordCount === 0
+        : totalExpenses === 0 && !hasCharging && !expenseSummary.unpriced_fuel_count,
       categoryTotals,
+      // Quick Stats share the chart's labels, so an unknown fuel cost is never printed as £0.00.
+      categoryDisplay: Object.fromEntries(Object.entries(categoryTotals).map(([key, value]) => [
+        key, displayCost(value, ['fuel', 'charging'].includes(key) ? expenseSummary : null, key)])),
       monthlyData,
       donutData,
       showDonut,
@@ -409,11 +424,12 @@ function VehicleChartsPage({ id }) {
             Shown above the year-scoped charts and independent of the year selector. */}
         {analytics && <FinancialTotalsStatus data={analytics} />}
         {hasAnalytics && (() => {
-          const unit = analytics.distance_unit === 'miles' ? (t('common.miles') || 'mi') : (t('common.km') || 'km')
+          const unit = normalizeDistanceUnit(analytics.distance_unit) === 'miles' ? (t('common.miles') || 'mi') : (t('common.km') || 'km')
           const cpdPoints = analytics.series.map(s => ({
             label: monthShort(s.month), value: s.cost_complete === false ? null : s.cost_per_distance,
           }))
-          const hasCpd = cpdPoints.some(point => point.value != null)
+          // One month is a value, not a trend: the chart needs two and showed nothing (FIX-287).
+          const knownCpd = cpdPoints.filter(point => point.value != null)
           return (
             <>
             <div className="grid md:grid-cols-2 gap-4">
@@ -426,17 +442,24 @@ function VehicleChartsPage({ id }) {
                   {analyticsComplete && analytics.cost_per_distance_lifetime != null && (
                     <span className="text-lg font-bold whitespace-nowrap shrink-0">
                       {formatPerDistance(analytics.cost_per_distance_lifetime)}
-                      <span className="text-xs text-(--color-text-secondary) font-normal">/{unit}</span>
+                      <span className="text-xs text-(--color-text-secondary) font-normal">/{unit} {t('charts.costPerDistanceLifetime')}</span>
                     </span>
                   )}
                 </div>
-                {hasCpd ? (
+                {knownCpd.length > 1 && (
                   <LineChart
                     points={cpdPoints}
                     formatValue={formatPerDistance}
                     ariaLabel={(t('charts.costPerDistance') || 'Cost per {unit}').replace('{unit}', unit)}
                   />
-                ) : (
+                )}
+                {knownCpd.length === 1 && (
+                  <p className="text-sm">
+                    {t('charts.costPerDistanceOneMonth').replace('{month}', knownCpd[0].label)
+                      .replace('{value}', formatPerDistance(knownCpd[0].value)).replace('{unit}', unit)}
+                  </p>
+                )}
+                {knownCpd.length === 0 && (
                   <p className="text-xs text-(--color-text-muted)">
                     {analyticsComplete ? t('charts.costPerDistanceNoOdo') : t('financial.unavailable')}
                   </p>
@@ -453,7 +476,7 @@ function VehicleChartsPage({ id }) {
                     <div>
                       <p className="text-3xl font-bold">{formatAnalyticsAmount(analytics.forecast.projected_next_12_total)}</p>
                       <p className="text-xs text-(--color-text-secondary)">
-                        {(t('charts.forecastAvg') || '~{v}/month').replace('{v}', formatAnalyticsAmount(analytics.forecast.avg_monthly))}
+                        {(t('charts.forecastAvg') || '~{v}/month').replace('{v}', formatAnalyticsAmount(projectedMonthlyAverage(analytics.forecast)))}
                       </p>
                     </div>
                     <TrendBadge trend={analytics.forecast.trend} t={t} />
@@ -670,7 +693,7 @@ function VehicleChartsPage({ id }) {
                     </span>
                   </div>
                   <p className="text-lg font-semibold text-amber-500">
-                    {formatExpenseCurrency(chartData.categoryTotals.fuel)}
+                    {chartData.categoryDisplay.fuel ?? formatExpenseCurrency(0)}
                   </p>
                 </div>
                 
@@ -682,7 +705,7 @@ function VehicleChartsPage({ id }) {
                     </span>
                   </div>
                   <p className="text-lg font-semibold text-blue-500">
-                    {formatExpenseCurrency(chartData.categoryTotals.service)}
+                    {chartData.categoryDisplay.service ?? formatExpenseCurrency(0)}
                   </p>
                 </div>
                 
@@ -694,7 +717,7 @@ function VehicleChartsPage({ id }) {
                     </span>
                   </div>
                   <p className="text-lg font-semibold text-red-500">
-                    {formatExpenseCurrency(chartData.categoryTotals.repair)}
+                    {chartData.categoryDisplay.repair ?? formatExpenseCurrency(0)}
                   </p>
                 </div>
                 
@@ -706,7 +729,7 @@ function VehicleChartsPage({ id }) {
                     </span>
                   </div>
                   <p className="text-lg font-semibold text-rose-500">
-                    {formatExpenseCurrency(chartData.categoryTotals.tax)}
+                    {chartData.categoryDisplay.tax ?? formatExpenseCurrency(0)}
                   </p>
                 </div>
               </div>

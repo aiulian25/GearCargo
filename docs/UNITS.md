@@ -16,6 +16,9 @@ still use the fuel fields. Their original energy unit needs
   next-due mileage, reminder due mileage, consumable lifespans
   and warranty distances all follow the vehicle unit. Historical names such as
   `warranty_km` and `expected_lifespan_km` do not imply an independent conversion.
+- Fixed health thresholds are physical distances: the "limited service history"
+  check applies past 10,000 km, read from the vehicle's mileage in its own unit
+  (about 6,214 miles). A vehicle with an unrecognised unit is not measured against it.
 - A vehicle with mileage, average trip distance, maintenance overrides or any
   expense/reminder/task/insurance history cannot switch distance
   units. The API returns **409 `DISTANCE_UNIT_LOCKED`**, and the edit form disables
@@ -110,6 +113,13 @@ JSON/ZIP, LubeLogger and CSV) recalculate derived metrics. Personal backups reta
 source quantities, costs and timestamps; imported stale derived fuel values
 are rebuilt. Fuel CSV uses litres and prices per litre. Charging CSV uses
 kWh and prices per kWh. Both use the destination vehicle's odometer unit.
+Every CSV export states that unit in a `distance_unit` column. On import, a row
+that carries a distance and states a unit must agree with the vehicle it goes to
+(`mi` and `miles` are one unit); a row in another unit is refused for that row
+and nothing is converted. A file without the column, such as one exported by an
+earlier version, is read in each vehicle's own unit, and the review says which.
+A review ends when the unit of a vehicle whose distances the file sets changes
+before Apply: review the file again.
 LubeLogger electric flags put gas records into review without converting
 their quantity. See [supported formats and charging fields](CHARGING.md#export-and-report-charging).
 

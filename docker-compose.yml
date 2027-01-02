@@ -30,6 +30,9 @@ services:
       - "${APP_BIND_IP:-0.0.0.0}:${APP_PORT:-5000}:5000"
     environment:
       - FLASK_ENV=production
+      # Optional newer-release check, off unless .env turns it on (FIX-093, FIX-117).
+      - UPDATE_CHECK_ENABLED=${UPDATE_CHECK_ENABLED:-false}
+      - UPDATE_CHECK_REPO=${UPDATE_CHECK_REPO:-aiulian25/GearCargo}
       # Embedded datastores on loopback. A DATABASE_URL / REDIS_URL line in .env does
       # not change these: for an external host add the override file of DEPLOY.md §15.2
       # (the embedded PG/Redis then stay dormant).

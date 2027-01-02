@@ -16,6 +16,8 @@ LIMIT_REACHED_CODE = 'STORAGE_LIMIT_REACHED'
 LOCK_FILE_NAME = 'storage-{user_id}.lock'
 LOCK_FILE_MODE = 0o600
 LOCK_FOLDER_MODE = 0o700
+# A file can be renamed or removed while the folders are being counted; the count is then taken again.
+COUNT_ATTEMPTS = 5
 
 
 class StorageLimitReached(Exception):
@@ -41,11 +43,35 @@ def _file_size(path):
         return 0  # removed while counting
 
 
-def used_bytes(user_id):
-    """Every file in the account's attachment and backup folders, files still being written included."""
+def _count_once(user_id):
+    """The bytes found, and whether every listed file was still there when it was measured."""
     folders = (os.path.join(current_app.config[setting], str(user_id)) for setting in ACCOUNT_FOLDER_SETTINGS)
-    return sum(_file_size(os.path.join(root, name))
-               for folder in folders for root, _, names in os.walk(folder) for name in names)
+    total, complete = 0, True
+    for folder in folders:
+        for root, _, names in os.walk(folder):
+            for name in names:
+                try:
+                    total += os.lstat(os.path.join(root, name)).st_size
+                except FileNotFoundError:
+                    complete = False
+    return total, complete
+
+
+def used_bytes(user_id):
+    """Every file in the account's attachment and backup folders, files still being written included.
+
+    An upload gets its final name outside the account's lock. A count that listed the temporary name
+    and measured it after the rename would miss the file under both names, so a count that lost a
+    file is taken again; if that keeps happening the largest count stands, which refuses rather
+    than admits.
+    """
+    largest = 0
+    for _ in range(COUNT_ATTEMPTS):
+        total, complete = _count_once(user_id)
+        if complete:
+            return total
+        largest = max(largest, total)
+    return largest
 
 
 @contextmanager
@@ -93,3 +119,20 @@ def reserved_room(user, new_bytes, replacing=None):
     with _account_lock(user.id):
         _ensure_room(user.id, limit, new_bytes, replacing)
         yield
+
+
+def confirm_within_limit(user):
+    """Refuse a file that was stored at a size its reservation could not know.
+
+    A photo is converted after its upload was admitted and the result can be larger than what was
+    sent. Call this once the result is in the account's folder and what it replaces is gone: it
+    raises StorageLimitReached when the account now keeps more than its limit, and the caller
+    removes the result.
+    """
+    limit = limit_for(user)
+    if not limit:
+        return
+    with _account_lock(user.id):
+        used = used_bytes(user.id)
+    if used > limit:
+        raise StorageLimitReached(used, limit)

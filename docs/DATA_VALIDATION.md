@@ -18,6 +18,15 @@ number. Evidence:
 [CSV import budget](../backend/tests/test_csv_import_budget.py),
 [unreadable CSV line](../backend/tests/test_csv_unreadable_line.py).
 
+A file whose header names a column twice is refused whole, in the preview and on
+apply: the reader would keep only the last of the two cells. A row with more
+cells than the header has columns is an error for that row, as happens with an
+amount written `29,95` without quotes. A `currency` column with an empty cell
+means the amount has no known currency and it is stored that way; a file without
+a `currency` column takes the account's currency. Evidence:
+[ambiguous amounts](../backend/tests/test_csv_ambiguous_amounts.py),
+[unknown currency](../backend/tests/test_csv_unknown_currency.py).
+
 ## Client contract
 
 - Numbers may be JSON numbers or decimal strings with a dot separator. Booleans,
@@ -97,6 +106,16 @@ stored in a currency whose minor unit exceeds two decimal places are listed with
 `validation.unsupportedCurrencyPrecision` and need no repair: keep their recorded
 code, which is the source currency. Their amounts hold two decimals, so any
 further decimals entered before this check survive only in the source document.
+
+An expense is stored as a base row in `entries` plus a detail row in the table
+of its type. A base row without its detail row is listed with
+`validation.missingExpenseDetails`, table `entries` and the expense's type. The
+application cannot write such a record; an incomplete database restore can.
+Totals still count its amount, while the lists of its type do not show it. A
+personal backup of that account is refused until the record is repaired, in
+every format and on the schedule, because the backup would leave the expense out
+and a restore would lose it. Restore the detail row from a complete database
+backup, or remove the base row once its amount is known to be recorded elsewhere.
 
 The scanner reads raw database values so malformed historical SQLite numerics
 can be reported without failing in the ORM's numeric decoder. Missing tables/columns are listed separately in `schema_gaps`, allowing older

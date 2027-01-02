@@ -1,3 +1,4 @@
+import { isCoordinatePair } from '../utils/coordinates'
 import { REMINDER_STATS_PATH, reminderListPath } from '../utils/reminderUrls'
 import { signInPath } from '../utils/signInReturn'
 import axios from 'axios'
@@ -219,7 +220,8 @@ api.interceptors.response.use(
       error.config._csrfRetry = true
       return api(error.config)
     }
-    if (['REVISION_CONFLICT', 'OPERATION_KEY_REUSED'].includes(error.response?.data?.code)) {
+    // A caller that shows the conflict itself, next to what was typed, sets _handlesConflict.
+    if (!error.config?._handlesConflict && ['REVISION_CONFLICT', 'OPERATION_KEY_REUSED'].includes(error.response?.data?.code)) {
       toast.error(error.response.data.error, { duration: 8000, id: 'mutation-conflict' })
     }
     return handleAuthError(error, {
@@ -266,13 +268,15 @@ export const vehicleApi = {
   reviewElectric: (id, entryId, decision, options) =>
     api.put(`/vehicles/${id}/electric-review/${entryId}`, decision, options),
   getCurrencyReview: () => api.get('/vehicles/currency-review'),
-  resolveCurrencyReview: (currency, action) => api.post('/vehicles/currency-review', { currency, action }),
+  resolveCurrencyReview: (currency, action, reviewToken) =>
+    api.post('/vehicles/currency-review', { currency, action, review_token: reviewToken }),
   // F11 — 12-month forward cost forecast (recurring costs vs budget)
   getForecast: (id, months = 12) => api.get(`/vehicles/${id}/forecast?months=${months}`),
   getHealth: (id) => api.get(`/vehicles/${id}/health`),
   getMaintenancePreview: (id, signal) => api.get(`/vehicles/${id}/maintenance-preview`, { signal }),
   getWarranties: (id) => api.get(`/vehicles/${id}/warranties`),
-  completeHealthAction: (id, data) => api.post(`/vehicles/${id}/health/actions/complete`, data),
+  // `config` carries the operation key of this completion, so a retry is answered, not repeated.
+  completeHealthAction: (id, data, config) => api.post(`/vehicles/${id}/health/actions/complete`, data, config),
   getManual: (id) => api.get(`/vehicles/${id}/manual`),
   getRecentActivity: (id) => api.get(`/vehicles/${id}/recent-activity`),
   // `focus` asks the first page to resolve one record of that type, wherever it sits in the history.
@@ -404,8 +408,10 @@ export const dueApi = {
   get: (days, signal) => api.get(days != null ? `/due?days=${days}` : '/due', { signal }),
   // F40 — dismiss one occurrence of an item (reminders flip their native
   // dismissed flag; other kinds store an occurrence-scoped dismissal).
-  dismiss: (kind, refId) => api.post('/due/dismiss', { kind, ref_id: refId }),
-  undismiss: (kind, refId) => api.post('/due/undismiss', { kind, ref_id: refId }),
+  // Both name the occurrence that was on screen (its due date, or null for an item without one),
+  // so a click on a stale list cannot hide, or bring back, a different date.
+  dismiss: (kind, refId, dueDate) => api.post('/due/dismiss', { kind, ref_id: refId, due_date: dueDate ?? null }),
+  undismiss: (kind, refId, dueDate) => api.post('/due/undismiss', { kind, ref_id: refId, due_date: dueDate ?? null }),
 }
 
 // F11 — fleet-wide 12-month cost forecast.
@@ -426,6 +432,8 @@ export const pushApi = {
   getVapidKey: () => api.get('/push/vapid-key'),
   subscribe: (subscription, deviceInfo = {}) => api.post('/push/subscribe', { subscription, ...deviceInfo }),
   unsubscribe: (endpoint) => api.post('/push/unsubscribe', { endpoint }),
+  // Whether the server holds this device's endpoint for the signed-in account.
+  isRegistered: (endpoint) => api.post('/push/registration', { endpoint }),
   test: () => api.post('/push/test', {}),
   // F58 — read-only delivery history (push + email) for the current user.
   getHistory: (page = 1) => api.get('/push/history?page=' + page),
@@ -492,7 +500,8 @@ export const widgetApi = {
 export const backupApi = {
   getRecoveryStatus: () => api.get('/backup/recovery-status'),
   // Get backup status and available backups
-  getStatus: () => api.get('/backup/status'),
+  // The stored backups come ten to a page; the first page needs no parameter.
+  getStatus: (backupsPage = 1) => api.get('/backup/status', backupsPage > 1 ? { params: { backups_page: backupsPage } } : undefined),
   
   // Get backup statistics
   getStats: () => api.get('/backup/stats'),
@@ -631,8 +640,11 @@ export const externalApi = {
   getFuelPrices: (country = 'UK', location = '', lat = null, lon = null, forceRefresh = false, signal) => {
     const params = new URLSearchParams({ country })
     if (location) params.append('location', location)
-    if (lat) params.append('lat', lat)
-    if (lon) params.append('lon', lon)
+    // Both axes or neither; a zero axis is sent like any other (FIX-072).
+    if (isCoordinatePair(lat, lon)) {
+      params.append('lat', lat)
+      params.append('lon', lon)
+    }
     if (forceRefresh) params.append('force_refresh', 'true')
     return api.get(`/external/fuel-prices?${params}`, { signal })
   },
@@ -658,6 +670,7 @@ export const attachmentApi = {
     if (params.todoId) searchParams.append('todo_id', params.todoId)
     if (params.category) searchParams.append('category', params.category)
     if (params.page) searchParams.append('page', params.page)
+    if (params.afterId) searchParams.append('after_id', params.afterId)
     if (params.perPage) searchParams.append('per_page', params.perPage)
     if (params.q) searchParams.append('q', params.q)
     return api.get(`/attachments?${searchParams}`)
@@ -787,6 +800,7 @@ export const adminApi = {
     if (options.success !== undefined) params.append('success', options.success)
     if (options.startDate) params.append('start_date', options.startDate)
     if (options.endDate) params.append('end_date', options.endDate)
+    if (options.endBefore) params.append('end_before', options.endBefore)
     if (options.search) params.append('search', options.search)
     if (options.country) params.append('country', options.country)
     return api.get(`/admin/logs?${params}`)
@@ -794,7 +808,7 @@ export const adminApi = {
   
   // Maintenance
   previewCleanup: () => api.post('/admin/maintenance/cleanup', { preview: true }),
-  runCleanup: () => api.post('/admin/maintenance/cleanup', { preview: false }),
+  runCleanup: (selection) => api.post('/admin/maintenance/cleanup', { preview: false, selection }),
   
   // Blocked IPs and Devices Management
   getBlockedSummary: () => api.get('/admin/blocked/summary'),

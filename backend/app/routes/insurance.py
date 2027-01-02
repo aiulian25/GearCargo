@@ -256,6 +256,12 @@ def _remove_unshared_document(policy):
     return 0
 
 
+RENEWAL_UNCONFIRMED_CODE = 'RENEWAL_UNCONFIRMED'
+RENEWAL_UNCONFIRMED_KEY = 'insurance.confirmRenewalBeforeDelete'
+RENEWAL_UNCONFIRMED_ERROR = ('This policy was renewed automatically and the renewal has not been confirmed yet. '
+                             'Check and save the renewed policy first, then delete this one.')
+
+
 @insurance_bp.route('/<int:policy_id>', methods=['DELETE'])
 @token_required
 @mutation_endpoint(InsurancePolicy, 'policy_id')
@@ -268,7 +274,14 @@ def delete_policy(current_user, policy_id):
     
     if not policy:
         return jsonify({'error': 'Policy not found'}), 404
-    
+
+    # An automatic renewal stays linked to the policy it renews until its owner has confirmed it.
+    # Deleting that policy first broke the link's constraint and answered with a server error (FIX-051).
+    awaits_confirmation = InsurancePolicy.query.filter_by(user_id=current_user.id, renewed_from_id=policy.id).first()
+    if awaits_confirmation:
+        return jsonify({'error': RENEWAL_UNCONFIRMED_ERROR, 'code': RENEWAL_UNCONFIRMED_CODE,
+                        'message_key': RENEWAL_UNCONFIRMED_KEY, 'renewal_id': awaits_confirmation.id}), 409
+
     # Unlink any tax entries that reference this policy
     from app.models import TaxEntry
     for entry in TaxEntry.query.filter_by(insurance_policy_id=policy_id).all():

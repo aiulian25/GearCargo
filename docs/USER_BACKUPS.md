@@ -63,6 +63,17 @@ restore result explicitly identify this limitation. A restored document with
 missing bytes still has its metadata; attempting to download it returns the
 existing file-not-found response.
 
+A ZIP backup is made only when an import of this installation would take it back.
+The limits of an import (20,000 records, a 16 MiB data document, 600,000 values,
+and the archive limits listed in the README) are checked on every backup before
+it is stored, sent or counted: Back up now, the scheduled backup and the ZIP
+download. A backup beyond a limit fails with the limit named. Nothing is stored
+or sent, earlier backups are not rotated away, and the scheduled run reports a
+failure, not a success. To keep a copy of the records then, use the CSV exports in
+Settings → Data & Backup, or remove records you no longer need and back up again.
+The JSON export of the API still returns every record; beyond a limit it carries
+the warning `not_restorable`, because an import will refuse that file.
+
 ## Account and server data intentionally excluded
 
 Personal restore does not change account identity/profile/avatar history, passwords,
@@ -308,7 +319,8 @@ Each account that is not an administrator may keep `USER_STORAGE_LIMIT_MB` (defa
 would go over it is refused with HTTP 413 and code `STORAGE_LIMIT_REACHED`: an
 attachment, a stored upload, a scheduled backup, Back up now, an export saved to
 storage, the local copy of an external restore, and the files a restore or import
-adds. Nothing is deleted to make room. A full backup holds every attachment, so
+adds. A photo that is converted on upload (HEIC/HEIF) is held to the limit at the
+size it is stored at. Nothing is deleted to make room. A full backup holds every attachment, so
 keeping ten needs about twelve times the attachments. Administrators see each
 account's usage in User Management. A stored upload passes the same checks as a
 restore before it is kept.
@@ -351,14 +363,24 @@ over the account's stored `.zip` and `.gcb` files:
 - The history row goes with the file it names, in the same run. A file that
   cannot be removed keeps its row, is logged as a warning and is tried again
   next time.
+- The pass is part of the run that stored the new backup. An expired file is
+  first set aside in its folder under a hidden name (`.retired-…`) and removed
+  only once that run has been saved; if the run is not saved the file goes back
+  under its own name with its history. A file still set aside after a crash is
+  put back or removed by the next pass, whichever the history says.
 - A history row of a run that failed before storing a file is removed once it
   is older than the days. A row naming a file that is already missing is left
   for review, and a row for a cloud copy is never touched.
-- A missing, zero or invalid limit counts as 10 backups or 90 days.
+- A missing, zero or invalid limit counts as 10 backups or 90 days. That includes an
+  account that has never saved backup settings: its first Back up now after this
+  change removes stored backups beyond ten or older than ninety days, and saves no
+  settings for it. Earlier releases skipped the pass for such an account, so its
+  stored backups only grew. Download any older backup you want to keep first.
 
 The pass runs only after a backup of that account. Nothing else removes
 personal backup history: the daily cleanup no longer deletes rows older than 90
-days. System archives and another account's files are outside it.
+days, and the administrator's maintenance cleanup leaves stored backups and
+their history alone. System archives and another account's files are outside it.
 
 In earlier releases a scheduled run removed files by count alone. With these limits a
 scheduled run now also removes stored backups older than the days, the newest

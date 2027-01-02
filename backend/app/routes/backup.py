@@ -3,6 +3,7 @@ GearCargo - Backup Routes
 Comprehensive backup system with auto-backups, external destinations, and attachments
 """
 
+from http import HTTPStatus
 import os
 import json
 import time
@@ -12,6 +13,7 @@ import zipfile
 import shutil
 import hashlib
 import ipaddress
+import itertools
 import socket
 import tempfile
 import subprocess
@@ -48,7 +50,9 @@ from app.services.backup_schema import (
 
 from app.services import restore_transaction as restore_tx
 from app.services import backup_encryption as backup_crypto
-from app.services import backup_mirror, account_storage, import_budget, limited_download
+from app.services import (
+    account_storage, attachment_files, backup_mirror, import_budget, limited_download, system_archive_media,
+)
 from app.services.system_restore_budget import Budget, CHUNK
 
 backup_bp = Blueprint('backup', __name__)
@@ -103,6 +107,9 @@ class BackupDestinationConfig:
 def get_backup_folder():
     """Get backup folder path."""
     return current_app.config.get('BACKUP_FOLDER', '/app/volumes/backups')
+
+
+PRIVATE_FILE_MODE = 0o600
 
 
 def get_attachment_folder():
@@ -366,9 +373,6 @@ def _add_directory_to_tar(archive, source_dir, archive_root):
     archive.addfile(root_info)
 
     checksums = {}
-    if not os.path.isdir(source_dir):
-        return checksums
-
     for dirpath, dirnames, filenames in os.walk(source_dir):
         rel_dir = os.path.relpath(dirpath, source_dir)
         archive_dir = archive_root if rel_dir == '.' else f"{archive_root}/{rel_dir.replace(os.sep, '/')}"
@@ -435,6 +439,19 @@ def create_system_backup_archive(admin_user, frequency='manual', passphrase=None
         filename += '.gcb'
     archive_path = os.path.join(system_folder, filename)
 
+    media_folders = _live_media_folders()
+    unusable = [name for name, folder in media_folders.items() if not os.access(folder, os.R_OK | os.X_OK)
+                or not os.path.isdir(folder)]
+    if unusable:
+        # An archive without a media folder would still claim to hold it, and then rotate complete ones away.
+        raise RuntimeError(f"Media storage is unavailable ({', '.join(unusable)}); no archive was written.")
+    unavailable = system_archive_media.missing_from(
+        system_archive_media.referenced_files(db.session.connection(), media_folders[system_archive_media.ATTACHMENTS]),
+        media_folders)
+    if unavailable:
+        current_app.logger.warning(
+            'System backup: %s file(s) named in the database are not in storage and not in this archive',
+            len(unavailable))
     database_dump = _run_pg_dump_bytes()
     manifest = {
         'version': SYSTEM_BACKUP_VERSION,
@@ -452,6 +469,7 @@ def create_system_backup_archive(admin_user, frequency='manual', passphrase=None
         'media': {
             'attachments_included': True,
             'uploads_included': True,
+            'unavailable_files': len(unavailable),
         },
     }
 
@@ -588,6 +606,42 @@ def _stage_system_archive(archive_path, directory, budget=None):
     return manifest, database_dump, attachments, uploads
 
 
+def _live_media_folders():
+    return {system_archive_media.ATTACHMENTS: get_attachment_folder(), system_archive_media.UPLOADS: get_uploads_folder()}
+
+
+@contextmanager
+def _staged_records(database):
+    """A connection to the temporary database holding the records of a system backup."""
+    engine = create_engine(make_url(current_app.config['SQLALCHEMY_DATABASE_URI']).set(database=database))
+    try:
+        with engine.connect() as connection:
+            yield connection
+    finally:
+        engine.dispose()
+
+
+def _staged_media_references(database):
+    """The files that the records of a system backup, loaded into its temporary database, name."""
+    with _staged_records(database) as connection:
+        return system_archive_media.referenced_files(connection, get_attachment_folder())
+
+
+def _staged_attachment_root(database, archived_attachments):
+    """The attachment folder a system backup's records were written under, if it is not this installation's."""
+    with _staged_records(database) as connection:
+        return system_archive_media.attachment_root_of_records(connection, get_attachment_folder(), archived_attachments)
+
+
+def _files_the_archive_lacks(references, attachments, uploads):
+    """(lost, absent): files the backup's records name that its archive lacks, split by whether
+    this installation still has them. Restoring would delete the first kind."""
+    lacking = system_archive_media.missing_from(
+        references, {system_archive_media.ATTACHMENTS: attachments, system_archive_media.UPLOADS: uploads})
+    absent = system_archive_media.missing_from(lacking, _live_media_folders())
+    return sorted(set(lacking) - set(absent)), absent
+
+
 def restore_system_backup_archive(archive_path, budget=None):
     """Validate in a temporary DB; journal a coordinated DB/media cutover."""
     budget = budget or Budget()
@@ -604,6 +658,21 @@ def restore_system_backup_archive(archive_path, budget=None):
             _create_restore_database(name, budget=budget)
             _restore_pg_dump_file(incoming, database=name, journal=journal, budget=budget)
             _validate_restore_database(name, budget=budget)
+            recorded_root = _staged_attachment_root(name, attachments)
+            if recorded_root:
+                raise ValueError(
+                    f"This system backup's records keep documents under {recorded_root}, and this installation "
+                    f'keeps them under {get_attachment_folder()}. Restored, no document would open. Make that '
+                    f'folder available at {recorded_root} (UPLOAD_FOLDER) and restore again. Nothing was changed.')
+            lost, absent = _files_the_archive_lacks(_staged_media_references(name), attachments, uploads)
+            if lost:
+                raise ValueError(
+                    f'This system backup is incomplete: its records name {len(lost)} file(s) that are not in '
+                    'the archive and that this installation still has. Restoring it would delete them. '
+                    'Nothing was changed.')
+            if absent:
+                manifest = {**manifest, 'warnings': [*manifest.get('warnings', []),
+                    f'{len(absent)} file(s) named in the restored records are not in the archive.']}
             journal.save('snapshotting')
             previous = journal.directory / 'previous.sql.gz'
             _write_pg_dump_file(previous, budget)
@@ -659,6 +728,8 @@ def create_backup_zip(user, include_attachments=True):
                         os.path.join(get_uploads_folder(), 'vehicles', filename),
                         f'uploads/vehicles/{vehicle.id}/{filename}'))
             for collection, record_id, filepath, member in media_sources:
+                # A saved upload may still wait under its temporary name (FIX-042); it is part of the account.
+                attachment_files.publish_staged(filepath)
                 if not filepath or not os.path.isfile(filepath):
                     raise BackupSchemaError('A referenced file is missing. Restore it or choose a data-only backup.',
                                             f'{collection}[id={record_id}]')
@@ -677,6 +748,9 @@ def create_backup_zip(user, include_attachments=True):
         # Export must preserve historical source values for review/repair.
         prepare_backup(export_data, validate_domains=False)
         data_json = json.dumps(export_data, indent=2, allow_nan=False)
+        refusal = import_budget.import_refusal(export_data, data_json.encode(import_budget.JSON_ENCODING))
+        if refusal:
+            raise import_budget.NotRestorable(import_budget.NOT_RESTORABLE.format(reason=refusal))
         zf.writestr('backup_data.json', data_json)
         manifest = {
             'version': USER_BACKUP_VERSION,
@@ -687,6 +761,11 @@ def create_backup_zip(user, include_attachments=True):
             'checksum': calculate_checksum(data_json),
         }
         zf.writestr('manifest.json', json.dumps(manifest, indent=2))
+    try:
+        # The importer's limits on the archive itself: how many files, how large, how far they expand.
+        import_budget.open_archive(zip_buffer).close()
+    except BackupSchemaError as refusal:
+        raise import_budget.NotRestorable(import_budget.NOT_RESTORABLE.format(reason=refusal)) from None
     zip_buffer.seek(0)
     return zip_buffer, export_data
 
@@ -707,24 +786,45 @@ def save_backup_to_disk(user, zip_buffer, include_attachments=True):
     timestamp = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
     from app.services.scheduler_ownership import active_run
     scheduled_run = active_run.get()
-    if scheduled_run and scheduled_run.name == 'send_scheduled_backups':
+    is_scheduled_occurrence = bool(scheduled_run) and scheduled_run.name == 'send_scheduled_backups'
+    if is_scheduled_occurrence:
         timestamp = scheduled_run.occurrence.strftime('%Y%m%d_%H%M%S') + '_scheduled'
     suffix = '.zip.gcb' if backup_crypto.is_encrypted(zip_buffer) else '.zip'
-    filename = f'{safe_app}_{safe_user}_{timestamp}{suffix}'
-    filepath = os.path.join(user_folder, filename)
+    stem = f'{safe_app}_{safe_user}_{timestamp}'
     position = zip_buffer.tell()
     backup_bytes = zip_buffer.seek(0, os.SEEK_END) - position
     zip_buffer.seek(position)
-    
-    # Write file
-    with account_storage.reserved_room(user, backup_bytes, replacing=filepath):
-        backup_crypto.atomic_write(zip_buffer, filepath,
-                                   scheduled_run.lock.check if scheduled_run else None)
-    
-    # Get file size
-    file_size = os.path.getsize(filepath)
-    
-    return filename, filepath, file_size
+
+    if is_scheduled_occurrence:
+        # One name per occurrence: a retry of the same occurrence replaces its own file.
+        filepath = os.path.join(user_folder, stem + suffix)
+        with account_storage.reserved_room(user, backup_bytes, replacing=filepath):
+            backup_crypto.atomic_write(zip_buffer, filepath, scheduled_run.lock.check)
+    else:
+        with account_storage.reserved_room(user, backup_bytes):
+            filepath = _claim_unused_backup_path(user_folder, stem, suffix)
+            try:
+                backup_crypto.atomic_write(zip_buffer, filepath, scheduled_run.lock.check if scheduled_run else None)
+            except BaseException:
+                os.remove(filepath)
+                raise
+
+    return os.path.basename(filepath), filepath, os.path.getsize(filepath)
+
+
+def _claim_unused_backup_path(folder, stem, suffix):
+    """A path for a backup made on request, claimed with an empty file so no other request gets it.
+
+    FIX-237: the name held the second it was made in, and two backups of one second shared a file:
+    the later one replaced the earlier, and both history rows pointed at it.
+    """
+    for number in itertools.count(1):
+        path = os.path.join(folder, f'{stem}{"" if number == 1 else f"_{number}"}{suffix}')
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, PRIVATE_FILE_MODE))
+        except FileExistsError:
+            continue
+        return path
 
 
 def _ip_is_internal(ip_str: str) -> bool:
@@ -1394,6 +1494,9 @@ def send_to_all_external_destinations(backup_data, schedule, filename=None):
     return successes, errors
 
 
+STORED_BACKUPS_PER_PAGE = 10
+
+
 @backup_bp.route('/status', methods=['GET'])
 @token_required
 def get_backup_status(current_user):
@@ -1413,7 +1516,8 @@ def get_backup_status(current_user):
 
     if os.path.exists(user_folder):
         for f in sorted(os.listdir(user_folder), reverse=True):
-            if f.lower().endswith(('.zip', '.gcb')):
+            # A dot-file is one being retired by retention, not a stored backup.
+            if not f.startswith('.') and f.lower().endswith(('.zip', '.gcb')):
                 filepath = os.path.join(user_folder, f)
                 stat = os.stat(filepath)
                 created = datetime.fromtimestamp(stat.st_mtime, timezone.utc)
@@ -1426,7 +1530,8 @@ def get_backup_status(current_user):
                 })
 
     available_backups = []
-    for entry in sorted(raw_backups, key=lambda x: x['mtime'], reverse=True):
+    # Newest first; the name settles files written in the same instant, so pages never overlap.
+    for entry in sorted(raw_backups, key=lambda x: (x['mtime'], x['filename']), reverse=True):
         label = _backup_display_label(entry['filename'], entry['created'])
         available_backups.append({
             'filename': entry['filename'],
@@ -1438,11 +1543,19 @@ def get_backup_status(current_user):
             'protection': entry['protection'],
         })
 
+    # FIX-244: every stored backup is on some page. A page past the end, as after the last file of
+    # the last page was deleted, answers with the last page.
+    pages = max(1, -(-len(available_backups) // STORED_BACKUPS_PER_PAGE))
+    page = min(max(request.args.get('backups_page', 1, type=int), 1), pages)
+    first = (page - 1) * STORED_BACKUPS_PER_PAGE
+
     return jsonify({
         'schedule': schedule.to_dict() if schedule else None,
         'last_backup': isoformat_utc(last_backup.created_at) if last_backup else None,
         'last_backup_details': last_backup.to_dict() if last_backup else None,
-        'available_backups': available_backups[:10],  # Limit to 10 most recent
+        'available_backups': available_backups[first:first + STORED_BACKUPS_PER_PAGE],
+        'backups_page': page,
+        'backups_pages': pages,
         'total_backup_count': len(available_backups),
         'charging_writes_enabled': current_app.config['CHARGING_WRITES_ENABLED'],
         'mirror': backup_mirror.mirror_status(),
@@ -1519,6 +1632,12 @@ def export_data(current_user):
             backup.reminders_count = len(export_data['reminders'])
             
             json_data = json.dumps(export_data, indent=2, allow_nan=False)
+            refusal = import_budget.import_refusal(export_data, json_data.encode(import_budget.JSON_ENCODING))
+            if refusal:
+                # The one way to take every record out stays open; the file says what it is.
+                export_data['warnings'].append(warning(import_budget.NOT_RESTORABLE_CODE, import_budget.RECORDS_PATH,
+                    import_budget.EXPORT_NOT_RESTORABLE.format(reason=refusal)))
+                json_data = json.dumps(export_data, indent=2, allow_nan=False)
             buffer = backup_crypto.protect_stream(BytesIO(json_data.encode('utf-8')), passphrase, 'json')
             backup.encrypted = passphrase is not None
             buffer.seek(0, 2)
@@ -1577,6 +1696,8 @@ def export_data(current_user):
                 download_name=f'gearcargo_backup_{datetime.now(timezone.utc).strftime("%Y%m%d")}.zip' + ('.gcb' if backup.encrypted else '')
             )
     
+    except import_budget.NotRestorable as exc:
+        return _not_restorable_response(backup, exc)
     except BackupSchemaError as exc:
         backup.status = 'failed'
         backup.error_message = 'Backup incomplete — a record or file could not be exported'
@@ -1803,6 +1924,15 @@ def import_lubelog(current_user):
         security_audit.data_import(current_user.id, current_user.email, 'lubelog', success=False)
         current_app.logger.error(f'LubeLogger import failed: {e}', exc_info=True)
         return jsonify({'error': 'LubeLogger import failed. Please try again later.'}), 500
+
+
+def _not_restorable_response(backup, refusal):
+    """Record and answer a backup that was not made because an import would refuse it. The text is ours, safe to show."""
+    backup.status = 'failed'
+    backup.error_message = str(refusal)
+    backup.completed_at = datetime.now(timezone.utc)
+    db.session.commit()
+    return jsonify({'error': str(refusal), 'code': import_budget.NOT_RESTORABLE_CODE, 'issues': [refusal.issue]}), 400
 
 
 def _schema_error_response(exc):
@@ -2408,9 +2538,11 @@ def update_backup_schedule(current_user):
     if destinations_payload is not None:
         schedule.set_external_destinations(destinations_payload)
     
-    # Calculate next run time if enabled
+    # The next slot, or none while the schedule is off (FIX-247).
     if schedule.enabled:
         schedule.calculate_next_run()
+    else:
+        schedule.next_run_at = None
     
     db.session.commit()
     
@@ -2480,11 +2612,12 @@ def run_backup_now(current_user):
         backup.status = 'completed'
         backup.completed_at = datetime.now(timezone.utc)
         
-        # Cleanup old backups
+        # The same pass as a scheduled run. An account that never saved backup settings has no
+        # limits of its own: the pass then uses the defaults, and no settings are created for it.
         schedule = BackupSchedule.query.filter_by(user_id=current_user.id).first()
-        if schedule:
-            from app.services.backup_retention import apply_retention
-            apply_retention(current_user.id, schedule.max_backups, schedule.retention_days, os.path.dirname(filepath))
+        from app.services.backup_retention import apply_retention
+        apply_retention(current_user.id, schedule.max_backups if schedule else None,
+                        schedule.retention_days if schedule else None, os.path.dirname(filepath))
         
         db.session.commit()
         
@@ -2501,6 +2634,8 @@ def run_backup_now(current_user):
         
         return jsonify(response_data)
     
+    except import_budget.NotRestorable as exc:
+        return _not_restorable_response(backup, exc)
     except account_storage.StorageLimitReached as exc:
         backup.status = 'failed'
         backup.error_message = str(exc)
@@ -2865,13 +3000,13 @@ def restore_from_external(current_user):
         with backup_crypto.open_backup(BytesIO(file_content), filename, data.get('passphrase')) as (plaintext, inner_format):
             if inner_format != 'zip':
                 raise backup_crypto.BackupEncryptionError('Use a ZIP backup for external restore.')
-            if data.get('preview') not in (True, 'true'):
-                user_folder = os.path.join(get_backup_folder(), str(current_user.id))
-                local_copy = os.path.join(user_folder, filename)
-                with account_storage.reserved_room(current_user, len(file_content), replacing=local_copy):
-                    os.makedirs(user_folder, exist_ok=True)
-                    backup_crypto.atomic_write(BytesIO(file_content), local_copy)
-            return restore_from_zip(current_user, plaintext, merge_mode)
+            if data.get('preview') in (True, 'true'):
+                return restore_from_zip(current_user, plaintext, merge_mode)
+            with _stored_while_restoring(current_user, filename, file_content) as keep:
+                result = restore_from_zip(current_user, plaintext, merge_mode)
+                if _restore_completed(result):
+                    keep()
+            return result
     except backup_crypto.BackupEncryptionError as exc:
         return _encryption_error(exc)
     except account_storage.StorageLimitReached:
@@ -2889,6 +3024,43 @@ def restore_from_external(current_user):
         db.session.rollback()
         current_app.logger.error(f'External restore failed: {e}', exc_info=True)
         return jsonify({'error': 'Restore failed. Please try again later.'}), 500
+
+
+def _restore_completed(result):
+    """Whether restore_from_zip answered with success; every refusal comes as a (response, status) pair."""
+    return not isinstance(result, tuple) and result.status_code == HTTPStatus.OK
+
+
+@contextmanager
+def _stored_while_restoring(user, filename, content):
+    """Store the downloaded file under its name for the length of a restore, as it always counted
+    towards the account's room, and put back what was there unless the block calls `keep`.
+
+    FIX-037: the file used to stay after a refused or rolled-back restore, in place of a stored backup
+    that restores. A copy of the earlier file waits beside the restore journal, outside the account's
+    folders, so the account's room is counted exactly as before.
+    ponytail: a process killed during the restore leaves the downloaded file under the name and the earlier
+    one in the journal folder; name it in the restore journal if that window ever matters.
+    """
+    local_copy = os.path.join(get_backup_folder(), str(user.id), filename)
+    earlier = restore_tx.state_root() / f'stored-{user.id}-{uuid.uuid4().hex}'
+    had_earlier = os.path.isfile(local_copy)
+    kept, written = [], False
+    try:
+        with account_storage.reserved_room(user, len(content), replacing=local_copy):
+            os.makedirs(os.path.dirname(local_copy), exist_ok=True)
+            if had_earlier:
+                earlier.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(local_copy, earlier)
+            backup_crypto.atomic_write(BytesIO(content), local_copy)
+            written = True
+        yield lambda: kept.append(True)
+    finally:
+        if written and not kept and had_earlier:
+            os.replace(earlier, local_copy)
+        elif written and not kept:
+            os.remove(local_copy)
+        earlier.unlink(missing_ok=True)
 
 
 @backup_bp.route('/upload', methods=['POST'])
@@ -2946,7 +3118,7 @@ def upload_backup(current_user):
         })
 
     except zipfile.BadZipFile:
-        return jsonify({'error': 'File is not a valid ZIP archive'}), 400
+        return jsonify({'error': import_budget.NOT_A_ZIP}), 400
     except ValueError as e:
         # M6: decompression-bomb rejection — surface the specific reason.
         return jsonify({'error': str(e)}), 400
@@ -3030,6 +3202,7 @@ def export_system_backup(current_user):
         response.headers['X-Message-Key'] = 'backup.system_export.created'
         response.headers['X-Backup-Manifest-Version'] = str(manifest.get('version', SYSTEM_BACKUP_VERSION))
         response.headers['X-Backup-Size'] = str(file_size)
+        response.headers['X-Backup-Unavailable-Files'] = str(manifest['media']['unavailable_files'])
         return response
     except RuntimeError as exc:
         current_app.logger.error('System backup export failed: %s', exc)

@@ -10,12 +10,26 @@ const B = { owner_id: 2, owner_key: 'b'.repeat(64), generation: '2'.repeat(64) }
 function harness(identity = A) {
   let state = { identity, revision: 'first' }
   const items = [], held = []
-  let now = 100000000, committed = null
+  let now = 100000000, committed = null, attempts = 0
   const queue = {
     size: async () => items.length,
     getAll: async () => [...items],
     pushRequest: async entry => { const at = items.findIndex(item => item.metadata.id === entry.metadata.id); if (at >= 0) items[at] = entry; else items.push(entry) },
-    complete: async entry => { items.splice(items.indexOf(entry), 1); committed = now },
+    complete: async entry => { items.splice(items.findIndex(item => item.metadata.id === entry.metadata.id), 1); committed = now },
+    // The same rules as the durable store: a retry needs a live row still marked by its attempt.
+    claim: async entry => {
+      const at = items.findIndex(item => item.metadata.operationId === entry.metadata.operationId)
+      if (at < 0) return null
+      const attempt = `attempt-${++attempts}`
+      items[at] = { ...items[at], metadata: { ...items[at].metadata, attempt } }
+      return attempt
+    },
+    retryLater: async (entry, attempt, changes) => {
+      const at = items.findIndex(item => item.metadata.operationId === entry.metadata.operationId && item.metadata.attempt === attempt)
+      if (at < 0) return false
+      items[at] = { ...items[at], metadata: { ...items[at].metadata, ...changes } }
+      return true
+    },
   }
   const store = {
     getState: async () => state,
@@ -29,7 +43,7 @@ function harness(identity = A) {
         metadata: entry.metadata, headers: protocolHeaders(entry.request.headers),
         method: entry.request.method, path: new URL(entry.request.url).pathname, body: await entry.request.clone().text(),
         timestamp: entry.timestamp, version: 'held-version', reason, ...details })
-      items.splice(items.indexOf(entry), 1)
+      items.splice(items.findIndex(item => item === entry || (entry.metadata?.id && item.metadata?.id === entry.metadata.id)), 1)
     },
     lastCommit: async () => committed,
     resume: async (row, entry) => { items.push(entry); held.splice(held.indexOf(row), 1) },
@@ -47,7 +61,7 @@ function harness(identity = A) {
     method, headers: { 'Content-Type': 'application/json', ...identityHeaders(identity), ...mutationOptions(123).headers, ...headers },
     body: method === 'DELETE' ? null : JSON.stringify({ name: 'A draft' }),
   })
-  return { manager, items, held, request, getIdentity, fetchFn, notifyClients, notifyReceipt,
+  return { manager, items, held, request, getIdentity, fetchFn, notifyClients, notifyReceipt, queue, store,
     advance: ms => { now += ms },
     change: (next, revision = 'changed') => { state = { identity: next, revision } } }
 }
@@ -98,7 +112,8 @@ it('A offline → logout → B login never sends A data and only A can export/di
   const newA = { ...A, generation: '3'.repeat(64) }
   expect((await h.manager.review(newA, 'export')).entries[0].body).toContain('A draft')
   h.notifyClients.mockClear()
-  await h.manager.review(newA, 'discard')
+  const shown = (await h.manager.review(newA, 'list')).entries.map(({ id, version }) => ({ id, version }))
+  await h.manager.review(newA, { type: 'discard', rows: shown })
   expect(h.held).toHaveLength(0)
   expect(h.notifyClients).toHaveBeenCalledWith({ type: 'SYNC_QUEUE_UPDATED' })
 })
@@ -378,4 +393,150 @@ it('quarantines a conflicting charge until the same vehicle, session and display
   expect(h.items[0].request.url).toBe(edit.url)
   expect(h.items[0].request.headers.get('If-Match')).toBe('"456"')
   expect(h.items[0].request.headers.get('Idempotency-Key')).not.toBe(edit.headers.get('Idempotency-Key'))
+})
+
+
+// FIX-266: a discard removes the drafts that were shown, at the versions shown, and nothing else.
+describe('discarding paused drafts', () => {
+  const pausedDrafts = async count => {
+    const h = harness()
+    for (let at = 0; at < count; at++) {
+      await h.manager.enqueue(h.request('/api/vehicles', 'POST', mutationOptions(null, `operation-key-${at}-0123456789`).headers))
+    }
+    h.change(null)
+    await h.manager.suspend('changed')
+    h.change({ ...A, generation: '3'.repeat(64) })
+    const account = { ...A, generation: '3'.repeat(64) }
+    const shown = async () => (await h.manager.review(account, 'list')).entries.map(({ id, version }) => ({ id, version }))
+    return { h, account, shown }
+  }
+
+  it('keeps a draft that was repaired in another tab after the question was asked', async () => {
+    const { h, account, shown } = await pausedDrafts(2)
+    const confirmed = await shown()
+    h.held[0].version = 'repaired-in-another-tab'
+
+    await expect(h.manager.review(account, { type: 'discard', rows: confirmed })).rejects.toThrow('no longer as shown')
+
+    expect(h.held).toHaveLength(2)
+    await h.manager.review(account, { type: 'discard', rows: await shown() })
+    expect(h.held).toHaveLength(0)
+  })
+
+  it('leaves a draft that arrived after the question was asked', async () => {
+    const { h, account, shown } = await pausedDrafts(1)
+    const confirmed = await shown()
+    h.held.push({ ...h.held[0], id: 'arrived-later', version: 'new' })
+
+    await h.manager.review(account, { type: 'discard', rows: confirmed })
+
+    expect(h.held.map(row => row.id)).toEqual(['arrived-later'])
+  })
+
+  it('asks again when a confirmed draft is already gone', async () => {
+    const { h, account, shown } = await pausedDrafts(2)
+    const confirmed = await shown()
+    h.held.pop()
+
+    await expect(h.manager.review(account, { type: 'discard', rows: confirmed })).rejects.toThrow('no longer as shown')
+    expect(h.held).toHaveLength(1)
+  })
+
+  it('refuses a discard that names no drafts, as a page from before this rule sends', async () => {
+    const { h, account } = await pausedDrafts(1)
+
+    await expect(h.manager.review(account, 'discard')).rejects.toThrow('no longer as shown')
+    expect(h.held).toHaveLength(1)
+  })
+
+  it('discards one draft only at the version shown', async () => {
+    const { h, account, shown } = await pausedDrafts(2)
+    const [first] = await shown()
+
+    await expect(h.manager.review(account, { type: 'discard', id: first.id, version: 'an-older-version' })).rejects.toThrow('no longer as shown')
+    await h.manager.review(account, { type: 'discard', ...first })
+
+    expect(h.held).toHaveLength(1)
+    expect(h.held[0].id).not.toBe(first.id)
+  })
+})
+
+// FIX-267: the durable lease lasts 20 seconds and a request can outlive it, so two workers can
+// hold the same draft. Only the attempt still marked on a live row may write its retry.
+describe('a retry from an attempt that was overtaken', () => {
+  const saved = () => new Response('{}', { status: 201 })
+  const unavailable = () => new Response('{}', { status: 503 })
+
+  async function overtaken(successorAnswer) {
+    const first = harness()
+    await first.manager.enqueue(first.request())
+    const held = Promise.withResolvers()
+    first.fetchFn.mockReturnValueOnce(held.promise)
+    const stale = first.manager.replay(A)
+    await vi.waitFor(() => expect(first.fetchFn).toHaveBeenCalledTimes(1))
+    const successorFetch = vi.fn(async () => successorAnswer())
+    const successor = createAccountQueue({ queue: first.queue, store: first.store, origin, getIdentity: first.getIdentity,
+      fetchFn: successorFetch, notifyClients: vi.fn(async () => {}), notifyReceipt: vi.fn(), now: () => 100000000 })
+    await successor.replay(A)
+    return { ...first, stale, successor, successorFetch, fail: () => held.reject(new TypeError('connection lost')) }
+  }
+
+  it('does not bring back a draft the successor completed', async () => {
+    const run = await overtaken(saved)
+    expect(run.items).toHaveLength(0)
+
+    run.fail()
+    await run.stale
+
+    expect(run.items).toHaveLength(0)
+  })
+
+  it('does not bring back a draft that was paused and then discarded', async () => {
+    const run = await overtaken(() => new Response(JSON.stringify({ error: 'bad' }), { status: 400 }))
+    expect(run.items).toHaveLength(0)
+    expect(run.held).toHaveLength(1)
+    await run.store.remove(run.held.map(row => row.id))
+
+    run.fail()
+    await run.stale
+
+    expect(run.items).toHaveLength(0)
+    expect(run.held).toHaveLength(0)
+  })
+
+  it('leaves the delay the successor set', async () => {
+    const run = await overtaken(unavailable)
+    const afterSuccessor = { ...run.items[0].metadata }
+    expect(afterSuccessor.attempts).toBe(1)
+
+    run.fail()
+    await run.stale
+
+    expect(run.items[0].metadata).toEqual(afterSuccessor)
+  })
+
+  it('still writes its own retry when nobody overtook it, after a failed send and after a busy server', async () => {
+    const lost = harness()
+    await lost.manager.enqueue(lost.request())
+    lost.fetchFn.mockRejectedValueOnce(new TypeError('connection lost'))
+    await lost.manager.replay(A)
+    expect(lost.items[0].metadata.error).toEqual({ code: 'NETWORK' })
+
+    const busy = harness()
+    await busy.manager.enqueue(busy.request())
+    busy.fetchFn.mockResolvedValueOnce(unavailable())
+    await busy.manager.replay(A)
+    expect(busy.items[0].metadata.attempts).toBe(1)
+  })
+
+  it('lets the next worker resume a draft whose worker stopped mid-send', async () => {
+    const run = harness()
+    await run.manager.enqueue(run.request())
+    await run.queue.claim(run.items[0])
+
+    const result = await run.manager.replay(A)
+
+    expect(result.committedCount).toBe(1)
+    expect(run.items).toHaveLength(0)
+  })
 })

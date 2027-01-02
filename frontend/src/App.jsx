@@ -1,6 +1,6 @@
 import UnsavedChangesProvider from './components/UnsavedChangesProvider'
 import { useEffect, lazy, Suspense } from 'react'
-import { Routes, Route, Navigate, useLocation } from 'react-router-dom'
+import { Routes, Route, Navigate, useLocation, useParams } from 'react-router-dom'
 import { REMINDER_ROUTE } from './utils/reminderRoutes'
 import { signInPath, signInReturnPath } from './utils/signInReturn'
 import toast, { Toaster, useToasterStore } from 'react-hot-toast'
@@ -16,6 +16,7 @@ import UpdateModal from './components/PWA/UpdateModal'
 
 // Suspense fallback for lazily-loaded route chunks.
 import PageLoader from './components/ui/PageLoader'
+import RouteLoadBoundary from './components/RouteLoadBoundary'
 
 // ---------------------------------------------------------------------------
 // Route-level code splitting.
@@ -76,6 +77,12 @@ const Checklists = lazy(() => import('./pages/checklists/Checklists'))
 const Settings = lazy(() => import('./pages/settings/Settings'))
 const Profile = lazy(() => import('./pages/settings/Profile'))
 const SharedReport = lazy(() => import('./pages/SharedReport'))
+
+function DocumentsRedirect() {
+  const { id } = useParams()
+  const { search } = useLocation()
+  return <Navigate to={`/vehicles/${id}/search${search}`} replace />
+}
 
 // Protected Route Component
 const ProtectedRoute = ({ children, allowPasswordChange = false }) => {
@@ -138,14 +145,11 @@ function useToastLimit() {
 
 function App() {
   useToastLimit()
+  const location = useLocation()
 
   return (
     <>
       {/* PWA Components */}
-      <InstallPrompt />
-      {/* UpdatePrompt keeps the service worker registered + the "offline ready"
-          toast; the visible update UX is the header pill + UpdateModal below. */}
-      <UpdatePrompt />
       <UpdateModal />
       <PullToRefresh />
       
@@ -182,6 +186,7 @@ function App() {
         }}
       />
       
+      <RouteLoadBoundary resetKey={location.pathname} fullscreen>
       <Suspense fallback={<PageLoader fullscreen />}>
       <Routes>
         {/* Auth Routes - Public only */}
@@ -232,6 +237,8 @@ function App() {
           <Route path="vehicles/:id/alerts" element={<VehicleAlerts />} />
           <Route path="vehicles/:id/health" element={<VehicleHealth />} />
           <Route path="vehicles/:id/search" element={<VehicleDocuments />} />
+          {/* Links sent before FIX-066 named this address. */}
+          <Route path="vehicles/:id/documents" element={<DocumentsRedirect />} />
           <Route path="vehicles/:id/receipts/:attachmentId/review" element={<ReceiptReview />} />
           
           {/* Calendar */}
@@ -268,6 +275,7 @@ function App() {
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
       </Suspense>
+      </RouteLoadBoundary>
     </>
   )
 }
@@ -276,7 +284,17 @@ function App() {
 // boundary. Forced session expiry must clear old work without being blocked.
 export function AccountApp() {
   const { user } = useAuth()
-  return <UnsavedChangesProvider key={user?.id ?? 'anonymous'}><App /></UnsavedChangesProvider>
+  return (
+    <>
+      {/* The worker registration and a held install offer belong to the page, not the account:
+          remounted on sign-in they added an hourly check each time and lost the offer (FIX-155).
+          UpdatePrompt keeps the service worker registered and its "offline ready" toast; the visible
+          update UX is the header pill and UpdateModal. */}
+      <InstallPrompt />
+      <UpdatePrompt />
+      <UnsavedChangesProvider key={user?.id ?? 'anonymous'}><App /></UnsavedChangesProvider>
+    </>
+  )
 }
 
 export default App

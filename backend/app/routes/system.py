@@ -13,6 +13,7 @@ exists. This is opt-in to preserve the default no-phone-home posture.
 Authenticated on purpose: build/package details are only returned to signed-in
 users, so anonymous scanners can't fingerprint the exact OS package versions.
 """
+from datetime import date, datetime, timezone
 import os
 import re
 import json
@@ -34,7 +35,9 @@ _GITHUB_API = 'https://api.github.com'
 _RELEASE_REPO_RE = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 _RELEASE_TTL = 6 * 3600          # cache a successful lookup for 6h
 _RELEASE_TTL_MISS = 900          # cache a failure for 15 min (avoid hammering)
-_release_fallback = {'ts': 0.0, 'data': None}   # in-process fallback when no Redis
+# In-process copy per repository: (expires at, release or None). Used when Redis is missing or failing, so
+# a failed lookup is not repeated on every poll then (FIX-117).
+_release_fallback = {}
 
 
 def _load_build_info():
@@ -89,16 +92,19 @@ def _fetch_latest_release():
     now = time.time()
     rc = _get_redis()
 
-    # --- cache read ---
+    # --- cache read: the shared copy, else this process's unexpired one (a failure included) ---
+    shared_read = False
     if rc is not None:
         try:
             raw = rc.get(key)
+            shared_read = True
             if raw is not None:
                 return json.loads(raw) or None
         except Exception:
             pass
-    elif _release_fallback['data'] is not None and now - _release_fallback['ts'] < _RELEASE_TTL:
-        return _release_fallback['data']
+    local = _release_fallback.get(repo)
+    if not shared_read and local is not None and now < local[0]:
+        return local[1]
 
     # --- miss → query GitHub ---
     data = None
@@ -123,14 +129,12 @@ def _fetch_latest_release():
 
     # --- cache write (short TTL on failure so we retry sooner) ---
     ttl = _RELEASE_TTL if data else _RELEASE_TTL_MISS
+    _release_fallback[repo] = (now + ttl, data)
     if rc is not None:
         try:
             rc.setex(key, ttl, json.dumps(data))
         except Exception:
             pass
-    else:
-        _release_fallback['ts'] = now
-        _release_fallback['data'] = data
     return data
 
 
@@ -190,6 +194,10 @@ _DISMISSIBLE_KINDS = frozenset((
 _NATIVE_DISMISS_KINDS = frozenset(('reminder',))
 
 
+def _iso_day(due):
+    return _as_day(due).isoformat() if due else None
+
+
 def _resolve_due_ref(user, kind, ref_id):
     """Resolve a due-feed item back to its OWNED source record.
 
@@ -233,27 +241,45 @@ def _resolve_due_ref(user, kind, ref_id):
         return obj, (obj.permit_expires if (obj and kind == 'parking') else None)
     if kind in ('tire_rotation', 'tire_tread'):
         from app.models import TireSet
+        from app.services.tire_lifecycle import alert_date
         obj = TireSet.query.filter_by(id=ref_id, user_id=user.id).first()
-        dates = ([e.date for e in obj.events if e.kind in ('install', 'rotate')] if kind == 'tire_rotation'
-                 else [r.date for r in obj.readings]) if obj else []
-        return obj, max(dates) if dates else None
+        return obj, (alert_date(obj, kind.removeprefix(TIRE_KIND_PREFIX)) if obj else None)
     if kind == 'consumable':
         obj = ConsumableEntry.query.filter_by(id=ref_id, user_id=user.id).first()
         return obj, None
     return None, None
 
 
+OCCURRENCE_NOT_STATED = object()
+TIRE_KIND_PREFIX = 'tire_'
+DUE_ITEM_CHANGED_CODE = 'DUE_ITEM_CHANGED'
+
+
+def _stated_occurrence(data):
+    """The due date the request says it is about: a date, None for an item without one, or not stated at all.
+
+    Older clients send only the kind and the record. Raises ValueError for a date that is not one.
+    """
+    if 'due_date' not in data:
+        return OCCURRENCE_NOT_STATED
+    stated = data['due_date']
+    return None if stated is None else date.fromisoformat(str(stated))
+
+
+def _as_day(due):
+    return due.date() if isinstance(due, datetime) else due
+
+
 def _parse_dismiss_body():
-    """Validate the dismiss/undismiss request body → (kind, ref_id) or (None, None)."""
+    """Validate the dismiss/undismiss request body → (kind, ref_id, occurrence) or (None, None, None)."""
     data = request.get_json(silent=True) or {}
     kind = (data.get('kind') or '').strip().lower()
     if kind not in _DISMISSIBLE_KINDS:
-        return None, None
+        return None, None, None
     try:
-        ref_id = int(data.get('ref_id'))
+        return kind, int(data.get('ref_id')), _stated_occurrence(data)
     except (TypeError, ValueError):
-        return None, None
-    return kind, ref_id
+        return None, None, None
 
 
 @system_bp.route('/due/dismiss', methods=['POST'])
@@ -269,7 +295,7 @@ def dismiss_due_item(current_user):
     from app import db
     from app.models import DueDismissal
 
-    kind, ref_id = _parse_dismiss_body()
+    kind, ref_id, occurrence = _parse_dismiss_body()
     if kind is None:
         return jsonify({'error': 'A valid kind and ref_id are required'}), 400
 
@@ -277,12 +303,22 @@ def dismiss_due_item(current_user):
     if obj is None:
         return jsonify({'error': 'Item not found'}), 404
 
+    # FIX-175: the item may have moved to another date since it was shown. Dismissing "whatever it
+    # is now" hid an occurrence nobody had seen.
+    if occurrence is not OCCURRENCE_NOT_STATED and occurrence != _as_day(due):
+        return jsonify({'error': 'This item has changed since it was shown. Look at it again before dismissing it.',
+                        'code': DUE_ITEM_CHANGED_CODE, 'due_date': _iso_day(due)}), 409
+
     if kind in _NATIVE_DISMISS_KINDS:
         obj.dismissed = True
         if hasattr(obj, 'dismissed_at'):
-            from datetime import datetime, timezone
             obj.dismissed_at = datetime.now(timezone.utc)
     else:
+        # One writer per account at a time: two identical requests arriving together both found no
+        # row and stored two. ponytail: a row lock on the account; a unique index would need the
+        # stored duplicates reconciled first and a rule for items without a date.
+        from app.models import User
+        db.session.query(User.id).filter_by(id=current_user.id).with_for_update().first()
         exists = DueDismissal.query.filter_by(
             user_id=current_user.id, kind=kind, ref_id=ref_id, due_date=due,
         ).first()
@@ -291,7 +327,7 @@ def dismiss_due_item(current_user):
                 user_id=current_user.id, kind=kind, ref_id=ref_id, due_date=due,
             ))
     db.session.commit()
-    return jsonify({'message': 'Dismissed', 'kind': kind, 'ref_id': ref_id})
+    return jsonify({'message': 'Dismissed', 'kind': kind, 'ref_id': ref_id, 'due_date': _iso_day(due)})
 
 
 @system_bp.route('/due/undismiss', methods=['POST'])
@@ -301,7 +337,7 @@ def undismiss_due_item(current_user):
     from app import db
     from app.models import DueDismissal
 
-    kind, ref_id = _parse_dismiss_body()
+    kind, ref_id, occurrence = _parse_dismiss_body()
     if kind is None:
         return jsonify({'error': 'A valid kind and ref_id are required'}), 400
 
@@ -325,9 +361,12 @@ def undismiss_due_item(current_user):
         if hasattr(obj, 'dismissed_at'):
             obj.dismissed_at = None
     else:
-        DueDismissal.query.filter_by(
-            user_id=current_user.id, kind=kind, ref_id=ref_id,
-        ).delete(synchronize_session=False)
+        dismissals = DueDismissal.query.filter_by(user_id=current_user.id, kind=kind, ref_id=ref_id)
+        # Undo restores the occurrence it names. A client that names none restores them all, as before.
+        if occurrence is not OCCURRENCE_NOT_STATED:
+            dismissals = dismissals.filter(DueDismissal.due_date == occurrence if occurrence is not None
+                                           else DueDismissal.due_date.is_(None))
+        dismissals.delete(synchronize_session=False)
     db.session.commit()
     return jsonify({'message': 'Restored', 'kind': kind, 'ref_id': ref_id})
 

@@ -76,7 +76,8 @@ def test_an_image_tag_in_a_vehicle_is_printed_not_fetched(client, user, auth_hea
     text = report_text(client, auth_headers(user.id), {'name': 'Daily', 'make': tag})
 
     assert requested == []
-    assert heading(tag) in text
+    # The owner's name leads; make and model follow it (FIX-277).
+    assert heading(f'Daily ({tag})') in text
 
 
 @pytest.mark.parametrize('name', ['A&B Transport', 'Daily</b>'])

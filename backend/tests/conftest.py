@@ -11,6 +11,13 @@ from app.config import TestingConfig
 from app.models import User
 
 
+@pytest.fixture(autouse=True)
+def _forget_recent_price_fetches():
+    """The price service remembers a provider call per worker for a minute (FIX-285); each test starts cold."""
+    from app.services import fuel_price_service
+    fuel_price_service._recent_fetches.clear()
+
+
 @pytest.fixture()
 def app(tmp_path):
     db_path = tmp_path / "test.sqlite"
@@ -27,6 +34,9 @@ def app(tmp_path):
         # suite against it (CI does, as a second pass) — SQLite silently accepts
         # values Postgres rejects, so a SQLite-only suite cannot see them. The
         # drop_all() teardown below keeps consecutive tests isolated either way.
+        # SQLite runs here leave foreign keys unenforced, so ON DELETE actions do not
+        # run; a test that depends on them enforces them itself, as
+        # test_successor_after_parent_delete.py does (FIX-216).
         SQLALCHEMY_DATABASE_URI = (
             os.environ.get('TEST_DATABASE_URL') or f"sqlite:///{db_path}"
         )

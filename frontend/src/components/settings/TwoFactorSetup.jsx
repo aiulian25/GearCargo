@@ -176,11 +176,12 @@ function BackupCodeActions({ backupCodes, onDownload }) {
 }
 
 const COMPLETE_NOTICE_MILLISECONDS = 2000
+const BACKUP_CODES_FILENAME = 'GearCargo_backup_codes.pdf'
 
 export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled = false }) {
   const { formatDate, formatDateTime } = useDateFormat()
   const { t } = useTranslation()
-  const { refreshUser } = useAuth()
+  const { user, refreshUser, confirmTwoFactorEnabled } = useAuth()
   
   // Setup flow states
   const [step, setStep] = useState(1)
@@ -356,8 +357,8 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
     doc.setFontSize(10)
     doc.setFont('helvetica', 'normal')
     doc.setTextColor(102, 102, 102)
-    const userEmail = localStorage.getItem('userEmail') || 'user@example.com'
-    doc.text(`${t('common.email') || 'Email'}: ${userEmail}`, 20, 60)
+    // The signed-in account's address, never a stored or example one; without it the line is left out (FIX-098).
+    if (user?.email) doc.text(`${t('common.email') || 'Email'}: ${user.email}`, 20, 60)
     doc.text(`${label(t('twoFactor.generatedOn'))}: ${formatDate(new Date())}`, 20, 68)
     
     // Warning box
@@ -433,8 +434,7 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
     doc.text(`${label(t('twoFactor.documentGenerated'))}: ${formatDateTime(new Date())}`, 20, 286)
     
     // Save PDF
-    const username = localStorage.getItem('username') || 'user'
-    doc.save(`GearCargo_${username}_backup_codes.pdf`)
+    doc.save(BACKUP_CODES_FILENAME)
     
     setBackupCodesSaved(true)
   }
@@ -474,8 +474,10 @@ export default function TwoFactorSetup({ isOpen, onClose, onSuccess, isEnabled =
     onClose()
   }
 
+  // Activation itself succeeded; only the account read failed. Closing keeps it shown as on (FIX-099).
   const dismissUnconfirmedStatus = () => {
     setStatusUnconfirmed(false)
+    confirmTwoFactorEnabled()
     onClose()
   }
 

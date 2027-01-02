@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 import math
+import os
 from uuid import UUID
 
 from sqlalchemy import Boolean, Date, DateTime, Float, Integer, JSON, Numeric, String, inspect, null
@@ -271,6 +272,9 @@ class BackupSchemaError(ValueError):
         super().__init__(message)
 
 
+COMPETING_SOURCE_LINKS = 'competing_source_links'
+
+
 def warning(code, path, message):
     return {'code': code, 'path': path, 'message': message}
 
@@ -333,18 +337,21 @@ def export_user_data(user, include_attachments=True):
         validate_database(db.session.connection(), user_id=user.id)
     except AttachmentParentError as exc:
         raise BackupSchemaError(exc.error, 'attachments') from None
-    allowed_types = [MODELS[kind].__mapper_args__['polymorphic_identity'] for kind in ENTRY_COLLECTIONS]
-    # The subtype query below uses an inner join. A missing charging detail
-    # would silently drop a bill from the archive, even without any receipts.
-    missing_charge = db.and_(Entry.type == 'charging',
-                             ~db.exists().where(ChargingEntry.__table__.c.id == Entry.id))
+    collection_of_type = {MODELS[kind].__mapper_args__['polymorphic_identity']: kind for kind in ENTRY_COLLECTIONS}
     invalid = Entry.query.filter(Entry.user_id == user.id, db.or_(
-        Entry.type.is_(None), Entry.type.notin_(allowed_types), missing_charge,
+        Entry.type.is_(None), Entry.type.notin_(list(collection_of_type)),
     )).with_entities(Entry.type).first()
     if invalid is not None:
-        if invalid[0] == 'charging':
-            raise BackupSchemaError('A charging session is missing its details.', 'charging_entries')
         raise BackupSchemaError('Unsupported expense type in this account.', 'vehicles')
+    # The subtype queries below join the detail table. An expense without its detail row would
+    # drop out of the archive without a word, while the ledger still counts it.
+    from app.services.expense_details import expenses_without_details
+    incomplete = expenses_without_details(db.session.connection(), user.id)
+    if incomplete:
+        raise BackupSchemaError(
+            f'{len(incomplete)} expense(s) are missing their details, so a backup would leave them out. '
+            'No backup was made. Ask the administrator to run the record scan (validate-records), which lists them.',
+            collection_of_type[incomplete[0][1]])
     records = {}
     for kind, model in MODELS.items():
         records[kind] = [serialize_record(kind, row) for row in
@@ -367,18 +374,23 @@ def export_user_data(user, include_attachments=True):
             raise BackupSchemaError('Record has no vehicle in this account.', kind)
     prefs = {key: serialize_value(getattr(user, key)) for key in PREFERENCE_FIELDS}
     prefs['preferences'] = _portable_preferences(user.preferences or {}, vehicles, exporting=True)
+    competing_links = []
+    source_metadata = export_source_metadata(user, reviewed_entries, competing_links)
     return {
         'version': USER_BACKUP_VERSION,
         'format': 'gearcargo-user',
         'source_namespace': 'gearcargo:' + user.export_namespace,
-        'source_metadata': export_source_metadata(user, reviewed_entries),
+        'source_metadata': source_metadata,
         'exported_at': datetime.now(timezone.utc).isoformat(),
         'media_included': bool(include_attachments),
         'user': {'preferences': prefs},
         'vehicles': vehicles,
         **records,
         'media': [],  # ZIP writer adds explicit, hashed file references.
-        'warnings': [],
+        'warnings': [warning(COMPETING_SOURCE_LINKS, 'source_metadata',
+                             f'{len(competing_links)} link(s) from an earlier import name a record number that another '
+                             'record of this account has. They are left out of this backup; both records are in it.')
+                     ] if competing_links else [],
     }
 
 
@@ -463,10 +475,11 @@ def _versions_since(first):
 
 
 def _collections_absent_from(version):
-    """Collections that a backup of this version cannot contain."""
+    """{collection: the format that introduced it} for the collections a backup of this version cannot contain."""
     introduced = ((TIRE_COLLECTIONS, TIRES_SINCE), (APPOINTMENT_COLLECTIONS, APPOINTMENTS_SINCE),
                   (STATEMENT_COLLECTIONS, STATEMENTS_SINCE), (('inspection_results',), INSPECTIONS_SINCE))
-    return {kind for collections, first in introduced if version not in _versions_since(first) for kind in collections}
+    return {kind: first for collections, first in introduced if version not in _versions_since(first)
+            for kind in collections}
 
 
 def _dict_rows(value):
@@ -661,9 +674,12 @@ def prepare_backup(data, *, validate_domains=True):
         allowed_root |= {'source_namespace', 'source_metadata'}
     required_root = allowed_root - {'warnings'}
     absent_collections = _collections_absent_from(version)
-    if 'inspection_results' in absent_collections and data.get('inspection_results'):
-        raise BackupSchemaError('Inspection history requires backup format 4.10.', 'inspection_results')
-    required_root -= absent_collections
+    # Records a file of this version cannot hold are refused, not emptied: appointments, statements and
+    # tyres in a 4.4 file were dropped without a word (FIX-249).
+    for kind, first in absent_collections.items():
+        if data.get(kind):
+            raise BackupSchemaError(f'{kind} requires backup format {first}; this file says {version}.', kind)
+    required_root -= set(absent_collections)
     if not legacy and (set(data) - allowed_root or required_root - set(data)):
         raise BackupSchemaError('Unsupported or missing backup collection or field.', 'backup')
     if legacy and set(data) - allowed_root:
@@ -825,10 +841,21 @@ def prepare_backup(data, *, validate_domains=True):
         raise BackupSchemaError('Duplicate entry ID across categories.', 'vehicles')
     ids = {kind: {row['id'] for row in rows} for kind, rows in normalized.items()}
     ids['entries'] = set(entry_ids)
+    # An older backup numbered each expense category on its own, so one number can be a fuel
+    # entry and a service at once. A link to such a number does not say which (FIX-243).
+    categories_of_entry = {}
+    for kind in ENTRY_COLLECTIONS:
+        for row in normalized[kind]:
+            categories_of_entry.setdefault(row['id'], []).append(kind)
     for kind, rows in normalized.items():
         for row in rows:
             for field, target in LINKS.get(kind, {}).items():
                 ref = row.get(field)
+                if target == 'entries' and len(categories_of_entry.get(ref, ())) > 1:
+                    raise BackupSchemaError(
+                        f'This link names expense {ref}, which this backup uses for more than one kind of expense '
+                        f'({", ".join(categories_of_entry[ref])}). The backup does not say which one is meant.',
+                        f'{kind}[id={row["id"]}].{field}')
                 if ref is not None and ref not in ids[target]:
                     if not legacy:
                         raise BackupSchemaError('Referenced record is absent from this backup.', f'{kind}[id={row["id"]}].{field}')
@@ -969,7 +996,8 @@ def import_records(user, prepared, merge_mode, id_maps, attachment_paths, *, con
                 if kind == 'attachments':
                     from app.routes.attachments import safe_attachment_mime
                     obj.filepath = attachment_paths[source_id]
-                    obj.file_type = safe_attachment_mime(row.get('original_filename') or row['filename'])
+                    # The type of the file as stored, not of the name it was uploaded under (FIX-090).
+                    obj.file_type = safe_attachment_mime(os.path.basename(obj.filepath))
                 db.session.add(obj)
                 db.session.flush()
                 summary[kind] += 1
@@ -1031,12 +1059,35 @@ def import_records(user, prepared, merge_mode, id_maps, attachment_paths, *, con
     return summary
 
 
-def export_source_metadata(user, reviewed_entries):
-    """Portable active provenance; deleted-target tombstones remain operational."""
+def _claims_another_record(user, identity):
+    """Whether a saved identity gives the number of one of this account's records to a different record.
+
+    FIX-232: such links were written when a copy came back from another account. In a backup the
+    record itself claims its number, so the link would make two rows claim it and no import takes that.
+    """
+    from app.services.import_identity import is_native_claim
+    if not is_native_claim(user, identity.namespace, identity.source_id):
+        return False
+    record_id = int(identity.source_id)
+    if record_id == identity.target_id:
+        return False
+    model = MODELS.get(identity.entity_kind)
+    return model is not None and model.query.filter_by(id=record_id, user_id=user.id).first() is not None
+
+
+def export_source_metadata(user, reviewed_entries, left_out=None):
+    """Portable active provenance; deleted-target tombstones remain operational.
+
+    `left_out` collects the identities that are not exported because they claim another record's number.
+    """
     from app.models import ImportIdentity, ImportBatch
     from app.services.import_identity import created_stamp
     result = []
     for identity in ImportIdentity.query.filter_by(user_id=user.id).order_by(ImportIdentity.id):
+        if _claims_another_record(user, identity):
+            if left_out is not None:
+                left_out.append(identity)
+            continue
         # A reviewed entry retains the identity of the original source kind.
         # Restrict that exception to the two interchangeable review targets.
         target_kind = identity.entity_kind

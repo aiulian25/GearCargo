@@ -1,3 +1,4 @@
+import { SHARE_HANDLE_PARAMETER, SIGN_IN_REQUIRED_SHARE } from '../../config/sharedReceipt'
 import { signInReturnPath } from '../../utils/signInReturn'
 import { useState, useRef, useEffect } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
@@ -226,7 +227,7 @@ export default function Login() {
       <h1 className="text-2xl font-bold text-gray-800 mb-8">
         {t('auth.loginHere')}
       </h1>
-      {searchParams.get('share') === 'sign-in-required' && <p role="status" className="mb-4 text-sm text-gray-600">{t('shareTarget.signInAgain')}</p>}
+      {searchParams.get(SHARE_HANDLE_PARAMETER) === SIGN_IN_REQUIRED_SHARE && <p role="status" className="mb-4 text-sm text-gray-600">{t('shareTarget.signInAgain')}</p>}
       
       <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
         {/* Username/Email Field */}

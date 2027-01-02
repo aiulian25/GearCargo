@@ -20,6 +20,8 @@ import json
 import os
 import re
 import io
+import threading
+import time
 from datetime import datetime, date, timezone
 import requests
 import redis as redis_mod
@@ -307,12 +309,34 @@ def _redis_set(country, data, app):
 #  Public API
 # ──────────────────────────────────────────────
 
+GRADES = ('diesel', 'petrol', 'lpg', 'premium')
+# Grades whose displayed value is the fixed baseline, not a published price.
+ESTIMATED_KEY = 'estimated'
+# Set when the publication gave no date and the run date stands in for it.
+DATE_ESTIMATED_KEY = 'date_estimated'
+
+
+def _with_estimates(observed, baseline, date_val, fields):
+    """Prices for display: observed grades as published, missing ones from the baseline and named as estimates.
+
+    The parsers used to fill missing grades and a missing date silently, and history stored those
+    as observations: a constant LPG price, and a point dated on the day of the run (FIX-064).
+    """
+    estimated = [grade for grade in GRADES if observed.get(grade) is None]
+    prices = {grade: observed.get(grade) if grade not in estimated else baseline.get(grade) for grade in GRADES}
+    return {**fields, **prices, ESTIMATED_KEY: estimated, DATE_ESTIMATED_KEY: not date_val,
+            'last_update': date_val or datetime.now(timezone.utc).strftime('%Y-%m-%d')}
+
+
 def record_price_history(country, data, app):
     """Persist one weekly national price point (F25) — idempotent per
     (country, last_update date). Called after successful live fetches only;
     baseline fallback data is NEVER recorded. Any failure is logged and
     swallowed so history can never break price serving.
     """
+    # Only a dated publication is history; an entry from before estimates were named is not used.
+    if data.get(DATE_ESTIMATED_KEY) or ESTIMATED_KEY not in data:
+        return
     try:
         raw = data.get('last_update')
         if not raw:
@@ -331,10 +355,10 @@ def record_price_history(country, data, app):
         if row is None:
             row = FuelPriceHistory(country=country, price_date=price_date)
             db.session.add(row)
-        row.diesel = data.get('diesel')
-        row.petrol = data.get('petrol')
-        row.lpg = data.get('lpg')
-        row.premium = data.get('premium')
+        # A grade this publication did not report keeps what an earlier revision of the same date observed.
+        for grade in GRADES:
+            if grade not in data[ESTIMATED_KEY]:
+                setattr(row, grade, data.get(grade))
         row.currency_code = data.get('currency_code')
         row.source = (data.get('source') or '')[:64] or None
         db.session.commit()
@@ -374,24 +398,59 @@ def _tag_freshness(data, baseline=False):
     return out
 
 
+def supports_country(country):
+    """True for a country whose national prices are published by a source read here."""
+    return (country or '').upper() in BASELINE_PRICES
+
+
+# A miss that just went to the provider is not repeated for a short while: every widget poll went to the
+# provider again while the cache was cold or down (FIX-285). Kept per worker; the cache, once written,
+# is used first as before.
+RECENT_FETCH_SECONDS = 60
+_recent_fetches = {}
+_recent_fetches_lock = threading.Lock()
+
+
+def _remember_fetch(countries, fetched):
+    with _recent_fetches_lock:
+        for name in countries:
+            _recent_fetches[name] = (time.monotonic(), fetched)
+
+
+def _just_fetched(country):
+    """(True, result or None) when the provider was asked for this country moments ago."""
+    with _recent_fetches_lock:
+        attempt = _recent_fetches.get(country)
+    if attempt is None or time.monotonic() - attempt[0] >= RECENT_FETCH_SECONDS:
+        return False, None
+    return True, attempt[1]
+
+
 def get_prices(country, app, force=False):
     """
     Get fuel prices for a country with multi-level fallback.
 
     Priority: Redis cache → Live API → Stale Redis → Baseline data.
     On force=True: skips Redis, goes straight to API.
+    A country with no published prices gets None: it used to get the UK's quote, shown as its own (FIX-278).
     """
     country = country.upper()
+    if not supports_country(country):
+        return None
 
-    # 1. Redis cache (skip on force refresh)
+    # 1. Redis cache (skip on force refresh). An entry stored before estimates were named is refetched.
     if not force:
         cached = _redis_get(country, app)
-        if cached:
+        if cached and ESTIMATED_KEY in cached:
             app.logger.debug(f"Fuel prices [{country}]: Redis cache hit")
             return _tag_freshness(cached)
+        asked, recent = _just_fetched(country)
+        if asked:
+            return _tag_freshness(recent) if recent else _tag_freshness(BASELINE_PRICES[country], baseline=True)
 
     # 2. Live API fetch
     fetched = None
+    aliases = ('UK', 'GB') if country in ('UK', 'GB') else (country,)
     try:
         if country in ('UK', 'GB'):
             fetched = _fetch_uk_prices(app)
@@ -410,9 +469,11 @@ def get_prices(country, app, force=False):
                 f"Fuel prices [{country}]: fresh data fetched, "
                 f"last_update={fetched.get('last_update')}"
             )
+            _remember_fetch(aliases, fetched)
             return _tag_freshness(fetched)
     except Exception as e:
         app.logger.warning(f"Fuel prices [{country}]: API fetch failed — {e}")
+    _remember_fetch(aliases, None)
 
     # 3. Stale Redis (only if we skipped it above due to force=True)
     if force:
@@ -423,8 +484,7 @@ def get_prices(country, app, force=False):
 
     # 4. Baseline hardcoded data
     app.logger.info(f"Fuel prices [{country}]: using baseline data")
-    return _tag_freshness(BASELINE_PRICES.get(country, BASELINE_PRICES.get('UK', {})),
-                          baseline=True)
+    return _tag_freshness(BASELINE_PRICES[country], baseline=True)
 
 
 def refresh_all_prices(app):
@@ -451,6 +511,10 @@ def refresh_all_prices(app):
             record_price_history('UK', data, app)   # F25 — accrue the series
             record_price_history('GB', data, app)
             updated += 1
+        else:
+            # An empty answer is a failed refresh too; UK and GB count once (FIX-200).
+            app.logger.warning("Scheduled refresh got no UK prices")
+            failed += 1
     except Exception as e:
         app.logger.warning(f"Scheduled refresh failed for UK: {e}")
         failed += 1
@@ -459,13 +523,16 @@ def refresh_all_prices(app):
     try:
         cache.wait_for_refresh(timeout=10)
         eu_data = _fetch_eu_bulletin_all(app)
-        if eu_data:
-            for cc, prices in eu_data.items():
-                _redis_set(cc, prices, app)
-                record_price_history(cc, prices, app)   # F25
-                updated += 1
-        else:
-            failed += len(EU_COUNTRY_NAMES)
+        eu_data = eu_data or {}
+        for cc, prices in eu_data.items():
+            _redis_set(cc, prices, app)
+            record_price_history(cc, prices, app)   # F25
+            updated += 1
+        # Each expected country the bulletin left out is a failure; its cached price stays (FIX-200).
+        missing = sorted(set(EU_COUNTRY_NAMES) - set(eu_data))
+        if missing:
+            app.logger.warning(f"Scheduled refresh got no prices for {', '.join(missing)}")
+        failed += len(missing)
     except Exception as e:
         app.logger.warning(f"Scheduled refresh failed for EU: {e}")
         failed += len(EU_COUNTRY_NAMES)
@@ -616,19 +683,10 @@ def _parse_uk_csv(text):
         elif 'super' in kl or 'premium' in kl:
             premium = price
 
-    if not date_val:
-        date_val = datetime.now(timezone.utc).strftime('%Y-%m-%d')
-
-    return {
-        'currency': '£',
-        'currency_code': 'GBP',
-        'diesel': diesel or BASELINE_PRICES['UK']['diesel'],
-        'petrol': petrol or BASELINE_PRICES['UK']['petrol'],
-        'lpg': BASELINE_PRICES['UK']['lpg'],  # LPG not published by GOV.UK
-        'premium': premium or BASELINE_PRICES['UK']['premium'],
-        'source': 'UK Gov Weekly Statistics',
-        'last_update': date_val,
-    }
+    # LPG is not published by GOV.UK; it is shown as an estimate and never stored as observed.
+    return _with_estimates({'diesel': diesel, 'petrol': petrol, 'lpg': None, 'premium': premium},
+                           BASELINE_PRICES['UK'], date_val, {
+                               'currency': '£', 'currency_code': 'GBP', 'source': 'UK Gov Weekly Statistics'})
 
 
 # ──────────────────────────────────────────────
@@ -863,16 +921,13 @@ def _parse_eu_bulletin_xlsx(content, app):
                 if not rate or rate_metadata(eur_rates, fx_applied=True)['rate_status'] != 'fresh':
                     continue
 
-            results[cc] = {
-                'currency': local_sym,
-                'currency_code': local_cc,
-                'diesel': round(diesel_eur * rate, 2) if diesel_eur else baseline.get('diesel'),
-                'petrol': round(petrol_eur * rate, 2) if petrol_eur else baseline.get('petrol'),
-                'lpg': round(lpg_eur * rate, 2) if lpg_eur else baseline.get('lpg'),
-                'premium': baseline.get('premium'),  # Bulletin does not publish premium
-                'source': 'EU Weekly Oil Bulletin',
-                'last_update': date_val or datetime.now(timezone.utc).strftime('%Y-%m-%d'),
-            }
+            def local(value_eur):
+                return round(value_eur * rate, 2) if value_eur else None
+            # The bulletin does not publish premium.
+            results[cc] = _with_estimates(
+                {'diesel': local(diesel_eur), 'petrol': local(petrol_eur), 'lpg': local(lpg_eur), 'premium': None},
+                baseline, date_val,
+                {'currency': local_sym, 'currency_code': local_cc, 'source': 'EU Weekly Oil Bulletin'})
 
     if results:
         app.logger.info(

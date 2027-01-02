@@ -1,6 +1,7 @@
 import { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react'
 import { BUILD, IS_PUBLISHED_BUILD, IS_DEV_BUILD } from '../config/build'
 import { useAuth } from './AuthContext'
+import { UPDATE_HINT } from '../config/updateHints'
 
 /**
  * App-update detection (PWA).
@@ -19,6 +20,30 @@ const UpdateContext = createContext(null)
 
 const POLL_MS = 30 * 60 * 1000        // background re-check every 30 min
 const FOCUS_THROTTLE_MS = 15 * 60 * 1000
+// How long an installing worker may take before the update is reported as not installed.
+const INSTALL_WAIT_MS = 60 * 1000
+const CONTROL_WAIT_MS = 3000
+// How a worker's installation ended.
+const INSTALL = { WAITING: 'installed', ACTIVE: 'activated', STOPPED: 'stopped' }
+
+// Resolves once with how the installation ended, and listens to nothing afterwards. A worker that
+// became redundant, or never finished, used to leave the caller waiting for ever (FIX-149).
+function installationOf(worker) {
+  return new Promise(resolve => {
+    const finish = outcome => {
+      clearTimeout(timer)
+      worker.removeEventListener('statechange', onChange)
+      resolve(outcome)
+    }
+    const onChange = () => {
+      if (worker.state === 'installed') finish(INSTALL.WAITING)
+      else if (worker.state === 'activated') finish(INSTALL.ACTIVE)
+      else if (worker.state === 'redundant') finish(INSTALL.STOPPED)
+    }
+    const timer = setTimeout(() => finish(INSTALL.STOPPED), INSTALL_WAIT_MS)
+    worker.addEventListener('statechange', onChange)
+  })
+}
 
 /** Return true when semver string `a` is strictly newer than `b` (major.minor.patch). */
 function isNewerVersion(a, b) {
@@ -44,6 +69,7 @@ export function UpdateProvider({ children }) {
   const [newerRelease, setNewerRelease] = useState(null)  // { version, url, publishedAt }
   const dismissedRef = useRef(null)               // "sha:date" the user tapped "Later" on
   const releaseDismissedRef = useRef(null)        // release version the user dismissed
+  const newestNotesRead = useRef(0)
 
   const check = useCallback(async () => {
     if (!IS_PUBLISHED_BUILD) return                // local dev — no update UI
@@ -83,10 +109,15 @@ export function UpdateProvider({ children }) {
       // Update — making the apply near-instant and reliable.
       navigator.serviceWorker?.getRegistration?.().then((r) => r && r.update()).catch(() => {})
 
+      // Notes are shown only for the version on offer and only from the newest read: notes of an earlier
+      // build, or a late answer, appeared under the new version (FIX-154).
       if (nextKind === 'feature') {
+        const read = ++newestNotesRead.current
+        setChangelog(current => (current?.version === info.version ? current : null))
         try {
           const vr = await fetch(`/version.json?t=${Date.now()}`, { cache: 'no-store' })
-          if (vr.ok) setChangelog(await vr.json())
+          const notes = vr.ok ? await vr.json() : null
+          if (read === newestNotesRead.current && notes?.version === info.version) setChangelog(notes)
         } catch { /* changelog is optional */ }
       }
     } catch { /* network/parse error → ignore, retry next tick */ }
@@ -129,9 +160,11 @@ export function UpdateProvider({ children }) {
   // prompt reappears forever (the "clear cache to update" pain). Here we force the
   // new SW to download + install, tell it to skip waiting, and only reload once it
   // has taken control (controllerchange) so the fresh assets are actually served.
+  // Resolves to false when the new worker could not be installed: nothing reloads then or later,
+  // and the action can be tried again.
   const applyUpdate = useCallback(async () => {
     const reg = await navigator.serviceWorker?.getRegistration?.().catch(() => null)
-    if (!reg) { window.location.reload(); return }  // dev / no SW support
+    if (!reg) { window.location.reload(); return true }  // dev / no SW support
 
     let reloaded = false
     const doReload = () => { if (!reloaded) { reloaded = true; window.location.reload() } }
@@ -140,30 +173,31 @@ export function UpdateProvider({ children }) {
     const activate = (worker) => {
       navigator.serviceWorker.addEventListener('controllerchange', doReload, { once: true })
       worker.postMessage({ type: 'SKIP_WAITING' })
-      setTimeout(doReload, 3000)   // safety net if controllerchange doesn't fire
+      setTimeout(doReload, CONTROL_WAIT_MS)   // safety net if controllerchange doesn't fire
     }
 
     // 1) A new worker is already waiting → activate it now.
-    if (reg.waiting) { activate(reg.waiting); return }
+    if (reg.waiting) { activate(reg.waiting); return true }
 
     // 2) None waiting yet → force an update check and wait for the new worker to
     //    finish installing, THEN activate it.
-    const waitForInstall = (worker) => {
-      worker.addEventListener('statechange', () => {
-        if (worker.state === 'installed') activate(worker)          // now the waiting worker
-        else if (worker.state === 'activated') doReload()           // already took over
-      })
-    }
-
     try { await reg.update() } catch { /* offline / fetch error */ }
 
-    if (reg.waiting) { activate(reg.waiting); return }
-    if (reg.installing) { waitForInstall(reg.installing); return }
+    if (reg.waiting) { activate(reg.waiting); return true }
+    if (reg.installing) {
+      const worker = reg.installing
+      const outcome = await installationOf(worker)
+      if (outcome === INSTALL.STOPPED) return false
+      if (outcome === INSTALL.WAITING) activate(worker)   // now the waiting worker
+      else doReload()                                     // already took over
+      return true
+    }
 
     // 3) Genuinely nothing new to install (e.g. the active SW already matches).
     //    A plain reload is safe here and cannot loop, because there is no newer
     //    build to keep detecting.
     doReload()
+    return true
   }, [])
 
   const dismiss = useCallback(() => {
@@ -202,7 +236,13 @@ export function UpdateProvider({ children }) {
     setOpen(true)
   }, [serverInfo])
 
+  // One hint is active at a time, and the button, the dialog and "Later" are all about that one.
+  // The dialog used to go by `kind`, which outlives a dismissed deployment, so the button for a
+  // newer release reopened the deployment that had just been put off (FIX-148).
+  const releaseHint = newerRelease ? UPDATE_HINT.RELEASE : null
+  const activeHint = available ? UPDATE_HINT.DEPLOYMENT : releaseHint
   const value = {
+    activeHint,
     available, kind, serverInfo, changelog, isDev: IS_DEV_BUILD,
     newerRelease, dismissRelease,
     open, openModal, closeModal: () => setOpen(false),

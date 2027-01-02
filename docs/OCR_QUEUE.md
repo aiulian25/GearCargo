@@ -55,8 +55,11 @@ A 180-second lease prevents reuse after database lock loss until the bounded
 child must have exited. A live execution lock cannot be stolen by lease expiry.
 Recovery resumes the same attachment after worker loss; attempts stop after
 three failures. Processing errors retry after 30 then 60 seconds. Missing files
-fail immediately. A committed upload left as a `.tmp` file is activated by its
-recovering worker. Restore guards pause work during full restore.
+fail immediately. A committed upload left as a `.tmp` file is given its final
+name by whatever needs the file first: its scan worker, a download or view, the
+clean copy, a personal ZIP export, or its deletion. That step does not depend on
+scanning, so it also covers Office documents, which are never scanned. Restore
+guards pause work during full restore.
 
 PDF support extracts embedded text from the first ten pages; scanned PDFs with
 no text can finish successfully without extracted text. It does not rasterize

@@ -7,6 +7,7 @@ from app.routes.auth import token_required
 from app.services.mutations import mutation_endpoint, commit_mutation
 from app.services import tire_lifecycle as lifecycle
 from app.utils.timeutils import utc_naive_now
+from app.utils.units import distance_unit
 
 
 tires_bp = Blueprint('tires', __name__)
@@ -18,7 +19,7 @@ def owned(user, set_id):
 
 def vehicle_for_write(user, vehicle_id):
     vehicle = Vehicle.query.filter_by(id=vehicle_id, user_id=user.id).with_for_update().first_or_404()
-    if vehicle.archived or vehicle.distance_unit not in ('km', 'miles'):
+    if vehicle.archived or distance_unit(vehicle.distance_unit) is None:
         lifecycle.invalid('vehicle_id')
     return vehicle
 
@@ -52,13 +53,29 @@ def settings(record, data, user):
         record.tread_threshold = lifecycle.number(data['tread_threshold'], 'tread_threshold', 100)
 
 
-def saved(record, status=200):
-    if record.id:
-        DueDismissal.query.filter(DueDismissal.user_id == record.user_id,
-            DueDismissal.kind.in_(['tire_rotation', 'tire_tread']), DueDismissal.ref_id == record.id).delete(synchronize_session=False)
+ROTATION_DISMISSAL, TREAD_DISMISSAL = 'tire_rotation', 'tire_tread'
+# The settings each warning is worked out from. A change to one of them is a change to the warning.
+WARNING_SETTINGS = {ROTATION_DISMISSAL: ('rotation_interval',), TREAD_DISMISSAL: ('tread_unit', 'tread_threshold')}
+
+
+def saved(record, status=200, *, changed_warnings=()):
+    """Commit a set. `changed_warnings` names the warnings whose own facts this save changed.
+
+    A dismissal is tied to the date of the evidence behind its warning, so new evidence brings the
+    warning back by itself. Every save used to delete both dismissals, and renaming a set or noting
+    where it is stored brought two unchanged warnings back (FIX-211). Only a change to a warning's
+    own setting, or a correction of the fitting history behind the rotation warning, clears it now.
+    """
+    if record.id and changed_warnings:
+        DueDismissal.query.filter(DueDismissal.user_id == record.user_id, DueDismissal.kind.in_(changed_warnings),
+                                  DueDismissal.ref_id == record.id).delete(synchronize_session=False)
     record.updated_at = utc_naive_now()
     commit_mutation()
     return jsonify(record.to_dict()), status
+
+
+def _warning_settings(record):
+    return {warning: tuple(getattr(record, field) for field in fields) for warning, fields in WARNING_SETTINGS.items()}
 
 
 @tires_bp.route('', methods=['GET'])
@@ -101,8 +118,10 @@ def create_set(user):
 def update_set(user, set_id):
     record = owned(user, set_id)
     vehicle_for_write(user, record.vehicle_id)
+    before = _warning_settings(record)
     settings(record, request.get_json() or {}, user)
-    return saved(record)
+    after = _warning_settings(record)
+    return saved(record, changed_warnings=[warning for warning in before if before[warning] != after[warning]])
 
 
 @tires_bp.route('/<int:set_id>', methods=['DELETE'])
@@ -153,7 +172,8 @@ def correct_event(user, set_id, event_id):
         event.odometer = lifecycle.number(data.get('odometer'), 'odometer')
     db.session.flush()
     lifecycle.validate_vehicle(record.vehicle_id)
-    return saved(record)
+    # A corrected or removed fitting changes the distance behind the rotation warning, also on the same date.
+    return saved(record, changed_warnings=[ROTATION_DISMISSAL])
 
 
 @tires_bp.route('/<int:set_id>/readings', methods=['POST'])

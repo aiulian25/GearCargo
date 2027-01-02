@@ -4,7 +4,9 @@ set -eu
 . /etc/gearcargo/env.sh
 cd /app
 /etc/gearcargo/scripts/cron-run.sh --prepare-only
-if [ "${SCHEDULER_ENABLED:-true}" != "true" ]; then
+# Read as the app reads it: case does not matter, unset or empty means true (FIX-108).
+enabled="${SCHEDULER_ENABLED:-true}"
+if [ "${enabled,,}" != "true" ]; then
     echo "[scheduler] Disabled on this instance."
     exec sleep infinity
 fi

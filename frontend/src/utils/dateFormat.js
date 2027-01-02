@@ -22,6 +22,15 @@ export function parseCalendarDate(value) {
 }
 
 /** Input defaults follow the device's local calendar day, not UTC. */
+export const NEXT_DAY = 1
+
+// Midnight of a calendar date ("2026-03-29") on this browser's clock, or of a day after it. Built from
+// the date's parts, so a day with a clock change still starts at its own midnight (FIX-095).
+export function localDayStart(value, daysLater = 0) {
+  const { year, month, day } = parseCalendarDate(value)
+  return new Date(year, month - 1, day + daysLater)
+}
+
 export function localDate(value = new Date()) {
   return calendarDate(value.getFullYear(), value.getMonth(), value.getDate())
 }

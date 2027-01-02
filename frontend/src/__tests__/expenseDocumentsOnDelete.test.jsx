@@ -107,3 +107,11 @@ it('says when a policy document stayed because another policy uses it', () => {
   notifyKeptDocuments({ data: { documents_kept: 1 } }, { choice: true }, translate)
   expect(toast).toHaveBeenCalledWith(texts.keptShared, expect.anything())
 })
+
+// FIX-213: a task row with documents gets the choice; a reminder its service keeps does not.
+it('offers the document choice for a task with a file, and none for a reminder its service keeps', () => {
+  const translate = key => key
+  expect(documentsChoice({ attachments: [{ id: 1 }], keeps_documents_on_delete: false }, translate).choice).toBeTruthy()
+  expect(documentsChoice({ attachments: [{ id: 1 }], keeps_documents_on_delete: true }, translate)).toEqual({})
+  expect(documentsChoice({ attachments: [] }, translate)).toEqual({})
+})

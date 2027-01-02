@@ -1,6 +1,7 @@
-import { createContext, useContext, useState, useEffect, useCallback } from 'react'
+import { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react'
 import api from '../services/api'
 import { db } from '../services/db'
+import { PROFILE_CONFIRMED_EVENT } from '../config/session'
 
 const ThemeContext = createContext(null)
 
@@ -34,8 +35,14 @@ export function ThemeProvider({ children }) {
     localStorage.setItem('theme', theme)
   }, [theme])
   
+  // Server writes run one after another, and a choice already replaced by a newer one is not sent:
+  // a slow earlier save used to land last and bring the old theme back on reload (FIX-151).
+  const serverWrites = useRef(Promise.resolve())
+  const latestChoice = useRef(null)
+
   // Set theme and sync to backend
   const setTheme = useCallback(async (newTheme) => {
+    latestChoice.current = newTheme
     setThemeState(newTheme)
     localStorage.setItem('theme', newTheme)
     
@@ -47,13 +54,20 @@ export function ThemeProvider({ children }) {
     }
     
     // Sync to backend if authenticated (S05 — check non-secret flag, not token)
-    if (localStorage.getItem('auth_session')) {
+    if (!localStorage.getItem('auth_session')) return
+    serverWrites.current = serverWrites.current.then(async () => {
+      if (latestChoice.current !== newTheme) return
       try {
-        await api.put('/auth/me', { theme: newTheme })
+        const response = await api.put('/auth/me', { theme: newTheme })
+        // The account keeps the confirmed profile for offline use, which reapplied the old theme (FIX-151).
+        if (latestChoice.current === newTheme) {
+          window.dispatchEvent(new CustomEvent(PROFILE_CONFIRMED_EVENT, { detail: response.data?.user }))
+        }
       } catch (error) {
         console.warn('Failed to sync theme to server:', error)
       }
-    }
+    })
+    return serverWrites.current
   }, [])
   
   // Load theme from user data (called by AuthContext on login)

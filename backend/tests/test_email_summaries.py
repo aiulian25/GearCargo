@@ -265,7 +265,7 @@ def test_monthly_report_job_renders_an_email_with_the_totals(app, monkeypatch):
 
     sent = {}
 
-    def _capture(to, subject, content_html, reply_to=None, unsubscribe_url=None):
+    def _capture(to, subject, content_html, reply_to=None, unsubscribe_url=None, link_domain=None):
         sent['to'] = to
         sent['subject'] = subject
         sent['html'] = content_html
@@ -290,3 +290,154 @@ def test_monthly_report_job_renders_an_email_with_the_totals(app, monkeypatch):
     assert 'Daily' in sent['html']        # the per-vehicle breakdown row
     assert 'Old' not in sent['html']      # the archived vehicle is excluded
     assert APPROXIMATE_TOTALS_NOTE not in sent['html']
+
+
+# FIX-059: each vehicle's row sums the same costs as the grand total, so the ranking names the right vehicle.
+def _monthly_report_html(app, monkeypatch, seed):
+    from app.services import send_monthly_reports
+    from app.services.email_service import EmailService
+    from app.models import RepairEntry
+    sent = {}
+    monkeypatch.setattr(EmailService, 'send_email', staticmethod(
+        lambda to, subject, content_html, reply_to=None, unsubscribe_url=None, link_domain=None: sent.setdefault('html', content_html) or True))
+    with app.app_context():
+        app.config['MAIL_ENABLED'] = True
+        user = _make_user('ranking@example.com')
+        user.monthly_report_enabled = True
+        day = utc_today().replace(day=1) - timedelta(days=1)
+        vehicles = {name: Vehicle(user_id=user.id, name=name, archived=name == 'Parked') for name in ('Alpha', 'Bravo', 'Parked')}
+        db.session.add_all(vehicles.values()); db.session.commit()
+        def fuel(name, amount):
+            db.session.add(FuelEntry(user_id=user.id, vehicle_id=vehicles[name].id, date=day, amount=amount, total_price=amount, liters=10, currency='GBP'))
+        def repair(name, amount):
+            db.session.add(RepairEntry(user_id=user.id, vehicle_id=vehicles[name].id, date=day, amount=amount, description='Repair', currency='GBP'))
+        def service(name, amount):
+            db.session.add(ServiceEntry(user_id=user.id, vehicle_id=vehicles[name].id, date=day, amount=amount, service_type='oil_change', currency='GBP'))
+        seed(fuel, repair, service)
+        db.session.commit()
+        send_monthly_reports(app)
+    return sent['html']
+
+
+def test_a_repair_counts_toward_its_vehicle_and_decides_the_ranking(app, monkeypatch):
+    def seed(fuel, repair, service):
+        fuel('Alpha', 100); fuel('Bravo', 10); repair('Bravo', 500); fuel('Parked', 800)
+
+    html = _monthly_report_html(app, monkeypatch, seed)
+
+    assert '£610.00' in html
+    assert 'Bravo was your most expensive vehicle' in html
+    assert '£510.00' in html and '£100.00' in html
+    assert 'Parked' not in html
+
+
+def test_a_vehicle_with_only_a_repair_is_listed_and_ranked(app, monkeypatch):
+    def seed(fuel, repair, service):
+        fuel('Alpha', 100); repair('Bravo', 500)
+
+    html = _monthly_report_html(app, monkeypatch, seed)
+
+    assert '£600.00' in html
+    assert 'Bravo was your most expensive vehicle' in html
+
+
+def test_a_credit_lowers_its_vehicle_and_the_rows_add_up_to_the_total(app, monkeypatch):
+    def seed(fuel, repair, service):
+        fuel('Alpha', 100); fuel('Bravo', 10); repair('Bravo', 500); service('Bravo', -150)
+
+    html = _monthly_report_html(app, monkeypatch, seed)
+
+    assert '£460.00' in html
+    assert '£360.00' in html
+    assert 'Bravo was your most expensive vehicle' in html
+
+
+# FIX-060: the weekly summary ends on the day it is labelled with. FIX-196: distances in one unit.
+def _weekly_account(unit='km'):
+    user = _make_user(f'weekly-{unit}-{utc_today().isoformat()}@example.com')
+    user.distance_unit = unit
+    db.session.commit()
+    return user
+
+
+def _car(user, unit='km', name='Car'):
+    vehicle = Vehicle(user_id=user.id, name=name, distance_unit=unit)
+    db.session.add(vehicle); db.session.commit()
+    return vehicle
+
+
+def _fill(user, vehicle, days_from_today, odometer, price=None):
+    db.session.add(FuelEntry(user_id=user.id, vehicle_id=vehicle.id, date=utc_today() + timedelta(days=days_from_today),
+                             odometer=odometer, liters=10, amount=price, total_price=price, currency='GBP'))
+    db.session.commit()
+
+
+def test_a_fill_and_a_service_booked_after_today_are_left_out(app):
+    with app.app_context():
+        user = _weekly_account()
+        car = _car(user)
+        _fill(user, car, -8, 100)
+        _fill(user, car, 0, 150, price=50)
+        before = get_user_weekly_summary(user.id)
+        _fill(user, car, 1, 210, price=60)
+        db.session.add(ServiceEntry(user_id=user.id, vehicle_id=car.id, date=utc_today() + timedelta(days=1),
+                                    amount=80, service_type='oil_change', currency='GBP'))
+        db.session.commit()
+
+        after = get_user_weekly_summary(user.id)
+
+    assert (before['fuel_entries'], before['fuel_spent'], before['services'], before['distance']) == (1, '50.00', 0, '50')
+    assert (after['fuel_entries'], after['fuel_spent'], after['services'], after['distance']) == (1, '50.00', 0, '50')
+
+
+@pytest.mark.parametrize(('days_from_today', 'counted'), [(-8, False), (-7, True), (0, True), (1, False)])
+def test_the_window_runs_from_seven_days_ago_to_today(app, days_from_today, counted):
+    with app.app_context():
+        user = _weekly_account()
+        _fill(user, _car(user), days_from_today, None, price=10)
+
+        assert get_user_weekly_summary(user.id)['fuel_entries'] == int(counted)
+
+
+def test_the_highest_reading_of_a_day_is_the_latest(app):
+    with app.app_context():
+        user = _weekly_account()
+        car = _car(user)
+        _fill(user, car, -8, 100)
+        _fill(user, car, 0, 150)
+        _fill(user, car, 0, 125)
+
+        assert get_user_weekly_summary(user.id)['distance'] == '50'
+
+
+@pytest.mark.parametrize(('account_unit', 'expected'), [('km', '261'), ('miles', '162')])
+def test_kilometres_and_miles_are_converted_before_adding(app, account_unit, expected):
+    with app.app_context():
+        user = _weekly_account(account_unit)
+        for unit in ('km', 'miles'):
+            car = _car(user, unit, name=unit)
+            _fill(user, car, -8, 100)
+            _fill(user, car, -1, 200)
+
+        summary = get_user_weekly_summary(user.id)
+
+    assert (summary['distance'], summary['distance_unit']) == (expected, account_unit)
+
+
+def test_a_reading_of_zero_counts_as_the_start(app):
+    with app.app_context():
+        user = _weekly_account()
+        car = _car(user)
+        _fill(user, car, -8, 0)
+        _fill(user, car, -1, 80)
+
+        assert get_user_weekly_summary(user.id)['distance'] == '80'
+
+
+def test_a_vehicle_without_a_reading_before_the_week_adds_nothing(app):
+    with app.app_context():
+        user = _weekly_account()
+        car = _car(user)
+        _fill(user, car, -3, 500)
+
+        assert get_user_weekly_summary(user.id)['distance'] == '0'

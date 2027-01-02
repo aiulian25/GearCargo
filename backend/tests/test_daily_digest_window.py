@@ -152,3 +152,81 @@ def test_the_real_email_carries_the_later_items(app, user, monkeypatch):
     assert 'Reminder day 3' in body and 'Reminder day 25' in body
     assert body.index('Reminder day 3') < body.index('Reminder day 25')
     assert composed[0]['subject'] == 'Upcoming Reminders'
+
+
+# FIX-058: a reminder appears once in each digest, and a snooze holds it back from every list.
+@pytest.fixture
+def weekly(app, monkeypatch):
+    app.config['MAIL_ENABLED'] = True
+    sent = []
+    monkeypatch.setattr('app.services.email_service.EmailService.send_weekly_report',
+                        staticmethod(lambda user, summary, upcoming: sent.append(upcoming) or True))
+    return sent
+
+
+def run_weekly(app, user):
+    from app.services import send_weekly_reports
+    user.weekly_report_enabled = True
+    db.session.commit()
+    send_weekly_reports(app)
+    db.session.expire_all()
+
+
+def maintenance_in(user, vehicle, days, title='Brake check', **fields):
+    return reminder_in(user, vehicle, days, title=title, reminder_type='maintenance', **fields)
+
+
+def test_a_maintenance_reminder_appears_once_in_the_daily_and_weekly_mail(app, user, digests, weekly):
+    maintenance_in(user, vehicle_of(user), 2)
+
+    run(app)
+    run_weekly(app, user)
+
+    assert [titles(digest) for digest in digests] == [['Brake check']]
+    assert [alert['title'] for alert in weekly[0]] == ['Brake check']
+
+
+def test_a_snoozed_maintenance_reminder_is_left_out_of_both_lists_until_the_snooze_ends(app, user, digests):
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    vehicle = vehicle_of(user)
+    maintenance_in(user, vehicle, 2, snoozed_until=now + timedelta(days=1))
+    maintenance_in(user, vehicle, 3, title='Wiper check', snoozed_until=now - timedelta(days=1))
+
+    run(app)
+
+    assert [titles(digest) for digest in digests] == [['Wiper check']]
+
+
+def test_reminders_with_the_same_title_are_each_kept_once(app, user, digests):
+    vehicle = vehicle_of(user)
+    maintenance_in(user, vehicle, 2)
+    maintenance_in(user, vehicle, 3)
+
+    run(app)
+
+    assert titles(digests[0]) == ['Brake check', 'Brake check']
+
+
+def test_five_maintenance_reminders_fill_the_weekly_slots_without_repeats(app, user, digests, weekly):
+    vehicle = vehicle_of(user)
+    names = ['Brakes', 'Wipers', 'Tyres', 'Lights', 'Battery']
+    for offset, name in enumerate(names, start=1):
+        maintenance_in(user, vehicle, offset, title=name)
+
+    run(app)
+    run_weekly(app, user)
+
+    assert sorted(titles(digests[0])) == sorted(names)
+    weekly_titles = [alert['title'] for alert in weekly[0]]
+    assert sorted(weekly_titles) == sorted(names)
+
+
+@pytest.mark.parametrize(('service_on', 'reminder_on', 'mentions'), [(True, False, 1), (False, True, 1), (False, False, 0)])
+def test_each_daily_category_alone_still_lists_the_reminder(app, user, digests, service_on, reminder_on, mentions):
+    user.email_service_alerts, user.email_reminder_alerts = service_on, reminder_on
+    maintenance_in(user, vehicle_of(user), 2)
+
+    run(app)
+
+    assert sum(len(titles(digest)) for digest in digests) == mentions

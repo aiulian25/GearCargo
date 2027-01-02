@@ -35,7 +35,7 @@ class RepairEntry(Entry):
     warranty_notes = db.Column(db.Text)
     under_warranty = db.Column(db.Boolean, default=False)  # Covered by existing warranty
     # F2: set once we've pushed a "warranty expiring soon" notification.
-    warranty_notified = db.Column(db.Boolean, default=False)
+    warranty_notified = db.Column(db.Boolean, default=False, nullable=False, server_default=db.false())
     
     # Severity
     severity = db.Column(db.String(20))  # minor, moderate, major, critical

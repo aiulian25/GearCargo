@@ -356,11 +356,11 @@ def build_due_items(user_id, days=None, today=None):
 
     # Only user-configured thresholds; storage contributes no mileage.
     from app.models import TireSet
+    from app.services.tire_lifecycle import alert_date as tire_alert_date
     for tire_set in TireSet.query.filter(TireSet.user_id == user_id, TireSet.vehicle_id.in_(active_ids)):
         data = tire_set.to_dict()
         for alert in data['alerts']:
-            dates = [e.date for e in tire_set.events if e.kind in ('install', 'rotate')] if alert == 'rotation' else [r.date for r in tire_set.readings]
-            measured = max(dates) if dates else None
+            measured = tire_alert_date(tire_set, alert)
             add('tire_' + alert, tire_set.id, tire_set.name, tire_set.vehicle_id, measured,
                 f'/vehicles/{tire_set.vehicle_id}/tires', severity='warning',
                 extra={'i18n_key': 'tires.' + alert + 'Alert', 'measured_date': measured.isoformat() if measured else None})

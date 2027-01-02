@@ -22,6 +22,9 @@ services:
       - "${APP_PORT:-5000}:5000"
     environment:
       - FLASK_ENV=production
+      # Optional newer-release check, off unless .env turns it on (FIX-093, FIX-117).
+      - UPDATE_CHECK_ENABLED=${UPDATE_CHECK_ENABLED:-false}
+      - UPDATE_CHECK_REPO=${UPDATE_CHECK_REPO:-aiulian25/GearCargo}
       # Embedded datastores on loopback. A DATABASE_URL / REDIS_URL line in .env does
       # not change these: for an external host add the override file of DEPLOY.md §15.2
       # (the embedded PG/Redis then stay dormant).
@@ -34,6 +37,7 @@ services:
       - REDIS_MAXMEMORY=${REDIS_MAXMEMORY:-128mb}
       - GUNICORN_WORKERS=${GUNICORN_WORKERS:-4}
       - SCHEDULER_ENABLED=${SCHEDULER_ENABLED:-true}
+      - CHARGING_WRITES_ENABLED=${CHARGING_WRITES_ENABLED:-true}
       - OCR_WORKER_ENABLED=${OCR_WORKER_ENABLED:-true}
       - OCR_MAX_CONCURRENCY=${OCR_MAX_CONCURRENCY:-2}
       - OCR_MAX_PENDING=${OCR_MAX_PENDING:-100}

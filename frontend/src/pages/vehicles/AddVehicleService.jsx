@@ -13,6 +13,8 @@ import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import { normalizeDistanceUnit } from '../../utils/fuelEconomy'
 import ReceiptUpload from '../../components/ReceiptUpload'
 import ScanReceiptBanner from '../../components/ui/ScanReceiptBanner'
+import { UNKNOWN_CURRENCY_SYMBOL, formCurrency, withoutUnknownCurrency } from '../../utils/entryCurrency'
+import { hasStatedAmount } from '../../utils/statedAmount'
 
 // SVG Icons
 const Icons = {
@@ -60,7 +62,7 @@ function ServiceForm({ vehicleId, editId, vehicle, entry, mutation, prefill, own
       parts_cost: entry?.parts_cost ?? '',
       labor_cost: entry?.labor_cost ?? '',
       total_cost: entry?.amount ?? prefill?.amount ?? '',
-      currency: entry?.currency || prefill?.currency || currency.code,
+      currency: formCurrency(entry, prefill, currency.code),
       work_order_number: entry?.work_order_number || '',
       labor_hours: entry?.labor_hours ?? '',
       shop_name: entry?.garage_name || entry?.provider || prefill?.vendor || '',
@@ -71,7 +73,7 @@ function ServiceForm({ vehicleId, editId, vehicle, entry, mutation, prefill, own
       warranty_expires: entry?.warranty_expires?.split('T')[0] || '',
     }
   })
-  const entryCurrencySymbol = symbolFor(watch('currency'))
+  const entryCurrencySymbol = watch('currency') ? symbolFor(watch('currency')) : UNKNOWN_CURRENCY_SYMBOL
   const fieldError = name => receipt && errors[name] && (
     <p role="alert" className="text-xs text-red-500 mt-1">{errors[name].message}</p>
   )
@@ -82,8 +84,9 @@ function ServiceForm({ vehicleId, editId, vehicle, entry, mutation, prefill, own
   
   // Opening a saved record must preserve its total, including any adjustments.
   useEffect(() => {
-    // A reviewed invoice may include tax, fees or discounts outside these lines.
-    if (receipt) return
+    // A reviewed invoice may include tax, fees or discounts outside these lines,
+    // and an amount handed over with the draft is the statement's, refunds included.
+    if (receipt || hasStatedAmount(prefill)) return
     if (entry && partsCost === (entry.parts_cost ?? '') && laborCost === (entry.labor_cost ?? '')) return
     const parts = parseFloat(partsCost) || 0
     const labor = parseFloat(laborCost) || 0
@@ -91,7 +94,7 @@ function ServiceForm({ vehicleId, editId, vehicle, entry, mutation, prefill, own
     if (total > 0) {
       setValue('total_cost', total.toFixed(2))
     }
-  }, [partsCost, laborCost, setValue, entry, receipt])
+  }, [partsCost, laborCost, setValue, entry, receipt, prefill])
 
   const [typesDirty, setTypesDirty] = useState(false)
   const markSaved = useUnsavedChanges(isDirty || prefill || receiptFile || uploadedAttachmentId || typesDirty)
@@ -107,7 +110,7 @@ function ServiceForm({ vehicleId, editId, vehicle, entry, mutation, prefill, own
     setError('')
 
     try {
-      const payload = {
+      const payload = withoutUnknownCurrency({
         ...data,
         ...review.link,
         vehicle_id: parseInt(vehicleId),
@@ -123,7 +126,7 @@ function ServiceForm({ vehicleId, editId, vehicle, entry, mutation, prefill, own
         warranty_months: data.warranty_months === '' ? null : parseInt(data.warranty_months),
         warranty_km: data.warranty_km === '' ? null : parseInt(data.warranty_km),
         warranty_expires: data.warranty_expires || null,
-      }
+      })
 
       if (receiptFile || uploadedAttachmentId) {
         await saveExpenseWithReceipt({ resource: 'services', editId,

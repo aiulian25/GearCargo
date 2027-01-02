@@ -53,7 +53,9 @@ const DEVICE_POSITION_USER = { location_auto_detect: true, country_preference: '
 const DEVICE_COORDINATES = { latitude: 51.51, longitude: -0.13 }
 const KEPT_PRICE = 1.459
 const NEW_PRICE = 1.502
-const RISING_WEEKS = [1.4, 1.41, 1.42, 1.43, 1.459].map(diesel => ({ diesel }))
+// Weekly points with their dates, as the history answer gives them.
+const WEEK_DATES = ['2026-12-03', '2026-12-10', '2026-12-17', '2026-12-24', '2026-12-31']
+const RISING_WEEKS = [1.4, 1.41, 1.42, 1.43, 1.459].map((diesel, week) => ({ price_date: WEEK_DATES[week], diesel }))
 const ONE_MINUTE_MS = 60 * 1000
 const ONE_HOUR_MS = 60 * ONE_MINUTE_MS
 const HOURS_SHOWN = 5

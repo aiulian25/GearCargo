@@ -14,6 +14,7 @@ import time
 
 from alembic.script import ScriptDirectory
 from werkzeug.wrappers import Response
+from app.services.task_queue import uses_rq
 
 from app.services.proxy_trust import readable_address
 
@@ -71,7 +72,7 @@ class Readiness:
         if config.get('RATELIMIT_ENABLED', True) and limiter != 'memory://':
             dependencies['rate_limiter'] = limiter
             required.append('rate_limiter')
-        if config.get('TASK_QUEUE_BACKEND') == 'rq':
+        if uses_rq(config):
             dependencies['task_queue'] = redis
         return dict(database_url=self.database_url, schema_heads=self.heads,
                     restore_folder=str(config.get('RESTORE_STATE_FOLDER') or Path(config['BACKUP_FOLDER']) / '.restore'),

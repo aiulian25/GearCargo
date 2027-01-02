@@ -406,3 +406,38 @@ def test_report_currency_labels_match_json_and_pdfs(
         assert 'Current exchange rates' not in text
         assert f'{body["totals"]["grand_total"]:,.2f}' in text
         assert ('Partial totals:' in text) is (not available)
+
+
+# FIX-272: a link to all vehicles follows the active fleet; with none, the page has no PDF to offer.
+def test_an_all_vehicle_link_with_no_active_vehicle_reads_empty_and_has_no_pdf(app, client, auth_headers):
+    with app.app_context():
+        uid = _owner('empty-fleet@example.invalid')
+    share = _create_share(client, uid, auth_headers)
+    token = share['token']
+    assert client.get(f'/api/reports/shared/{token}/pdf').status_code == 200
+
+    with app.app_context():
+        Vehicle.query.filter_by(user_id=uid).update({Vehicle.archived: True})
+        db.session.commit()
+    body = client.get(f'/api/reports/shared/{token}')
+    assert body.status_code == 200 and body.json['vehicles'] == []
+    assert client.get(f'/api/reports/shared/{token}/pdf').status_code == 404
+
+    with app.app_context():
+        Vehicle.query.filter_by(user_id=uid).update({Vehicle.archived: False})
+        db.session.commit()
+    assert len(client.get(f'/api/reports/shared/{token}').json['vehicles']) == 1
+    assert client.get(f'/api/reports/shared/{token}/pdf').status_code == 200
+
+
+def test_a_link_to_a_chosen_vehicle_keeps_it_after_archiving(app, client, auth_headers):
+    with app.app_context():
+        uid = _owner('chosen-fleet@example.invalid')
+        vehicle_id = Vehicle.query.filter_by(user_id=uid).one().id
+    share = _create_share(client, uid, auth_headers, vehicle_ids=[vehicle_id])
+    with app.app_context():
+        Vehicle.query.filter_by(user_id=uid).update({Vehicle.archived: True})
+        db.session.commit()
+
+    assert len(client.get(f'/api/reports/shared/{share["token"]}').json['vehicles']) == 1
+    assert client.get(f'/api/reports/shared/{share["token"]}/pdf').status_code == 200

@@ -1,6 +1,6 @@
 /* eslint-disable no-undef */
 // Real Chromium + built service worker + Flask cookie-authentication acceptance.
-// See docs/OFFLINE_WRITES.md for the isolated fixture and invocation.
+// See docs/OFFLINE_RECOVERY.md (isolated browser checks) for the fixture and invocation.
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { readFile, mkdir } from 'node:fs/promises'
@@ -204,6 +204,50 @@ try {
   assert.equal(await force(page), true)
   assert((await names(page)).includes('GC009 conflict resolved'))
   results.push({ scenario: 'Actual 409 conflict, worker update, visible comparison and repair', passed: true })
+
+  // FIX-265: a queued deletion that meets a newer version shows that version and waits for a decision.
+  const task = await page.evaluate(async vehicle => (await window.gc007.api.post('/todos',
+    { vehicle_id: vehicle.id, title: 'GC010 task to delete' }, window.gc007.mutationOptions())).data.todo, vehicle)
+  const changeTask = (current, title) => page.evaluate(async ([current, title]) => (await window.gc007.api.put(`/todos/${current.id}`,
+    { title, description: 'Changed in another tab' }, window.gc007.mutationOptions(current))).data.todo, [current, title])
+  const changedTask = await changeTask(task, 'GC010 changed before deletion')
+  blockWrites = true
+  await page.evaluate(async task => { try { await window.gc007.api.delete(`/todos/${task.id}`, window.gc007.mutationOptions(task)) } catch { /* queued */ } }, task)
+  blockWrites = false
+  assert.equal(await force(page), false)
+  assert.equal((await held(page))[0].current.title, 'GC010 changed before deletion')
+  await reload(page)
+  const openDeletionReview = async () => {
+    await page.getByRole('button', { name: 'Review drafts', exact: true }).click()
+    await page.getByRole('button', { name: 'Review this draft', exact: true }).click()
+  }
+  await openDeletionReview()
+  await page.getByRole('cell', { name: 'GC010 changed before deletion' }).waitFor()
+  await page.getByRole('cell', { name: 'Changed in another tab' }).waitFor()
+  assert.equal(await page.getByRole('button', { name: 'Queue reviewed change' }).count(), 0)
+  await page.screenshot({ path: join(output, 'recovery-deletion.png'), fullPage: true })
+  await page.getByRole('button', { name: 'Delete the record shown' }).click()
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  assert.equal((await held(page)).length, 1)
+  const taskStillThere = async () => page.evaluate(async id => (await window.gc007.api.get(`/todos/${id}`).then(() => true, () => false)), task.id)
+  assert.equal(await taskStillThere(), true)
+  // Someone changes the task once more after this version was shown: the confirmed deletion pauses again.
+  await changeTask(changedTask, 'GC010 changed a second time')
+  await page.getByRole('button', { name: 'Delete the record shown' }).click()
+  await page.getByRole('button', { name: 'Confirm', exact: true }).click()
+  await until(async () => (await held(page)).length === 0, 'reviewed deletion queued')
+  assert.equal(await force(page), false)
+  assert.equal(await taskStillThere(), true)
+  assert.equal((await held(page))[0].current.title, 'GC010 changed a second time')
+  await reload(page)
+  await openDeletionReview()
+  await page.getByRole('cell', { name: 'GC010 changed a second time' }).waitFor()
+  await page.getByRole('button', { name: 'Delete the record shown' }).click()
+  await page.getByRole('button', { name: 'Confirm', exact: true }).click()
+  await until(async () => (await held(page)).length === 0, 'second reviewed deletion queued')
+  assert.equal(await force(page), true)
+  assert.equal(await taskStillThere(), false)
+  results.push({ scenario: 'Deletion meets a newer version twice: shown each time, cancel keeps it, confirmed version is deleted', passed: true })
 
   await queueDraft(page, 'GC009 needs reauthentication')
   responseStatus = 401; blockWrites = false

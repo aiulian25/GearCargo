@@ -207,3 +207,41 @@ it('routes an existing electric fuel edit link to review before the fuel form ca
   expect(await screen.findByText('Review existing record')).toBeTruthy()
   expect(fuelApi.update).not.toHaveBeenCalled()
 })
+
+// FIX-161: the shortcut form sends the whole reading an exponent stands for, and refuses a fraction.
+async function openShortcutForm() {
+  vehicleApi.getAll.mockResolvedValue({ data: { vehicles: [vehicle] } })
+  fuelApi.create.mockResolvedValue({ data: { entry: { id: 9 }, warnings: [] } })
+  const view = renderPage(['/origin', '/fuel/add'])
+  await screen.findByRole('option', { name: vehicle.name })
+  fireEvent.change(await field(view, 'vehicle_id'), { target: { value: String(vehicle.id) } })
+  return view
+}
+
+it('sends 100000 for a reading typed as 1e5 in the shortcut form', async () => {
+  const view = await openShortcutForm()
+  typeAndLeave(await field(view, 'mileage'), '1e5')
+
+  await fillQuantitiesAndSave(view)
+
+  await waitFor(() => expect(fuelApi.create).toHaveBeenCalledWith(expect.objectContaining({ mileage: 100000 }), {}))
+})
+
+it('refuses a reading with a fraction in the shortcut form', async () => {
+  const view = await openShortcutForm()
+  typeAndLeave(await field(view, 'mileage'), '84312.5')
+
+  await fillQuantitiesAndSave(view)
+
+  expect(await screen.findByText(translations.en.addFuel.invalidMileage)).toBeTruthy()
+  expect(fuelApi.create).not.toHaveBeenCalled()
+})
+
+// FIX-188: the shortcut form shows the total the server would save.
+it('rounds a half cent up in the shortcut form', async () => {
+  const view = await openShortcutForm()
+  fireEvent.change(await field(view, 'liters'), { target: { value: '1' } })
+  fireEvent.change(await field(view, 'price_per_liter'), { target: { value: '1.005' } })
+
+  await waitFor(async () => expect((await field(view, 'total_cost')).value).toBe('1.01'))
+})

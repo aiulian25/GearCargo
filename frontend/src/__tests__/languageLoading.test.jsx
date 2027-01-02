@@ -193,3 +193,20 @@ it('updates locally during a slow profile write and sends successful choices in 
   await act(async () => slow.resolve())
   expect(api.put.mock.calls).toEqual([['/auth/me', { language: 'ro' }], ['/auth/me', { language: 'en' }]])
 })
+
+// FIX-067: a confirmed language save hands the confirmed profile to the account.
+it('announces the profile the server confirmed after a language choice', async () => {
+  const { PROFILE_CONFIRMED_EVENT } = await import('../config/session')
+  localStorage.setItem('auth_session', '1')
+  const confirmed = { id: 7, language: 'es' }
+  api.put.mockResolvedValueOnce({ data: { user: confirmed } })
+  const announced = []
+  const listen = event => announced.push(event.detail)
+  window.addEventListener(PROFILE_CONFIRMED_EVENT, listen)
+  const { result } = open()
+
+  await act(() => result.current.setLanguage('es'))
+  window.removeEventListener(PROFILE_CONFIRMED_EVENT, listen)
+
+  expect(announced).toEqual([confirmed])
+})

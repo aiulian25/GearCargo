@@ -135,9 +135,16 @@ _EXTRA = {
 }
 
 
+# The unit the row's distances are in. Charging has always carried it; the other types gained it with
+# FIX-235, as their last column, so a reading cannot change meaning between two vehicles.
+_DISTANCE_UNIT_COLUMN = ('distance_unit', '_distance_unit', 'str')
+_DISTANCE_FIELDS = {'odometer', 'trip_distance', 'next_due_mileage', 'install_odometer', 'electric_odometer'}
+
+
 def columns_for(entry_type):
     """Ordered column spec (header, attr, kind) for an entry type."""
-    return _COMMON + _EXTRA.get(entry_type, [])
+    columns = _COMMON + _EXTRA.get(entry_type, [])
+    return columns if _DISTANCE_UNIT_COLUMN in columns else columns + [_DISTANCE_UNIT_COLUMN]
 
 
 # --------------------------------------------------------------------------
@@ -229,17 +236,13 @@ def export_entries_csv(user, entry_type, vehicle_id=None):
     from app.services.import_identity import native_namespace
     writer.writerow(['source_namespace', 'source_id'] + [header for header, _, _ in cols])
     namespace = native_namespace(user)
+    # Every row says which unit its distances are in: the unit of its own vehicle.
+    query = (query.join(Vehicle, Vehicle.id == model.vehicle_id).filter(Vehicle.user_id == user.id)
+             .add_columns(Vehicle.distance_unit))
     if entry_type == 'charging':
-        query = (query.join(Vehicle, Vehicle.id == model.vehicle_id).filter(Vehicle.user_id == user.id)
-                 .outerjoin(ElectricReview, ElectricReview.entry_id == model.id)
-                 .add_columns(Vehicle.distance_unit, ElectricReview.entry_id))
-    for record in query.yield_per(256):
-        context = {}
-        if entry_type == 'charging':
-            entry, unit, review_id = record
-            context = {'_distance_unit': unit, '_reviewed_electric': review_id is not None}
-        else:
-            entry = record
+        query = query.outerjoin(ElectricReview, ElectricReview.entry_id == model.id).add_columns(ElectricReview.entry_id)
+    for entry, unit, *review in query.yield_per(256):
+        context = {'_distance_unit': unit, '_reviewed_electric': bool(review) and review[0] is not None}
         writer.writerow([namespace, entry.id] + [
             _fmt(context[attr] if attr in context else getattr(entry, attr, None), kind)
             for _, attr, kind in cols])
@@ -279,6 +282,18 @@ def _refusal_of(reader, csv_error):
     return ValueError(_UNREADABLE_LINE.format(line=reader.reader.line_num, reason=csv_error))
 
 
+_CURRENCY_COLUMN = 'currency'
+
+
+def _is_pending_electric_fuel(entry_type, entry):
+    return entry_type == 'fuel' and entry.pending_electric
+
+
+_REPEATED_COLUMNS = 'Column appears more than once: {columns}. Keep one column per field; nothing was imported.'
+_SURPLUS_CELLS = ('This row has more values than the header has columns. Put a value that contains a comma '
+                  'in quotes and use a decimal point in amounts.')
+
+
 def _header_of(reader):
     try:
         return reader.fieldnames
@@ -314,6 +329,17 @@ def _check_units(row, charging):
         raise InvalidFieldError('csv.reviewCharging',
                                 'Use energy_kwh for charging. Import liquid fuel separately after checking the units.',
                                 'energy_kwh')
+
+
+def _check_distance_unit(stated_unit, vehicle):
+    """A row that says which unit its distances are in must agree with the vehicle it goes to."""
+    if not stated_unit:
+        return  # An older file: read in the vehicle's unit, and the preview says so.
+    if distance_unit(stated_unit) is None or distance_unit(stated_unit) != distance_unit(vehicle.distance_unit):
+        raise InvalidFieldError(
+            'csv.distanceUnitMismatch',
+            f"This row's distances are in {stated_unit}; the vehicle uses {vehicle.distance_unit}. "
+            'Convert the readings, or import into a vehicle that uses that unit.', 'distance_unit')
 
 
 def _charge(values, vehicle, reviewed):
@@ -382,6 +408,10 @@ def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source
     reader = csv.DictReader(io.StringIO(csv_text))
     header = _header_of(reader)
     charging = entry_type == 'charging'
+    repeated = sorted({name for name in header or [] if header.count(name) > 1})
+    if repeated:
+        # The reader keeps the last cell of a repeated column, so which amount was meant cannot be told.
+        raise ValueError(_REPEATED_COLUMNS.format(columns=', '.join(repeated)))
     if charging and header:
         # Never silently drop a renamed price or fee when a spreadsheet
         # changes capitalization or adds spaces around a column name.
@@ -391,6 +421,9 @@ def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source
         reader.fieldnames = header
     if not header or 'vehicle_id' not in header or 'date' not in header:
         raise ValueError("CSV must include at least 'vehicle_id' and 'date' columns")
+    # A file with a currency column says which currency each amount is in, also when it says "none":
+    # the export writes an unknown currency as an empty cell. A file without the column says nothing.
+    states_currency = _CURRENCY_COLUMN in header
     if charging and not preview:
         lock_imports(user.id)
     # Keep vehicle ownership, units and archive state stable through charging writes.
@@ -407,6 +440,8 @@ def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source
     rejected = _RowIssues()
     gaps = set()
     total = 0
+    # Vehicles whose unit gives this file's distances their meaning, and the units assumed for rows that state none.
+    distance_vehicles, unstated_units = set(), set()
 
     # enumerate from 2: row 1 is the header line (for human-friendly error rows)
     for line_no, row in enumerate(_rows_of(reader), start=2):
@@ -426,6 +461,9 @@ def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source
 
             if charging and (None in row or None in row.values()):
                 raise ValueError('Check the charging column count and use a decimal point for prices and kWh.')
+            if None in row:
+                # Cells beyond the header: "29,95" without quotes is two cells, and the first would be the amount.
+                raise ValueError(_SURPLUS_CELLS)
             _check_units(row, charging)
             kwargs = {}
             empty_fields = []
@@ -459,6 +497,14 @@ def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source
             if charging:
                 _charge(kwargs, owned[vehicle_id], source_namespace == native and source_id in reviewed)
                 empty_fields = [key for key in empty_fields if key not in kwargs and not key.startswith('_')]
+            else:
+                stated_unit = kwargs.pop(_DISTANCE_UNIT_COLUMN[1], None)
+                empty_fields = [key for key in empty_fields if not key.startswith('_')]
+                if _DISTANCE_FIELDS & kwargs.keys():
+                    _check_distance_unit(stated_unit, owned[vehicle_id])
+                    distance_vehicles.add(vehicle_id)
+                    if not stated_unit:
+                        unstated_units.add(distance_unit(owned[vehicle_id].distance_unit))
             source_keys[(kind, line_no)] = ((source_namespace, source_id) if source_id else
                                           ('csv:' + entry_type + ':file:' + file_key, str(line_no)))
             rows.append(dict(id=line_no, vehicle_id=vehicle_id, _empty_fields=empty_fields, **kwargs))
@@ -496,6 +542,13 @@ def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source
     feedback = dict(error_count=rejected.count, errors=rejected.samples,
                     review_count=reviews.count, reviews=reviews.samples)
     plan.preview.update(feedback)
+    if unstated_units - {None}:
+        plan.preview['distance_units_assumed'] = sorted(unstated_units - {None})
+    # A review covers the unit the distances were read in. Changing a vehicle's unit ends it.
+    plan.preview['preview_token'] = digest({
+        'plan': plan.preview['preview_token'],
+        'distance_units': {str(vehicle_id): distance_unit(owned[vehicle_id].distance_unit)
+                           for vehicle_id in sorted(distance_vehicles)}})
     if preview:
         return {'preview': plan.preview}
     plan.validate_apply(conflict_policy, preview_token)
@@ -516,9 +569,10 @@ def import_entries_csv(user, entry_type, csv_text, merge_mode='merge', *, source
                 if entry.odometer is not None and entry.odometer > (vehicle.current_mileage or 0):
                     vehicle.current_mileage = entry.odometer
                 vehicle.health_score = vehicle.health_computed_at = vehicle.cost_per_km = None
-            elif entry_type == 'fuel' and entry.pending_electric and not row.get('currency'):
-                # Unverified electric purchases may have no source currency.
-                # The normal input default would assign the owner's current one.
+            elif not row.get(_CURRENCY_COLUMN) and (states_currency or _is_pending_electric_fuel(entry_type, entry)):
+                # An amount recorded without a currency stays without one (FIX-234): the model's default
+                # would file it under the owner's current currency and move it into the known totals.
+                # Unverified electric purchases may have no source currency either, with or without the column.
                 entry.currency = null()
             db.session.add(entry)
             db.session.flush()

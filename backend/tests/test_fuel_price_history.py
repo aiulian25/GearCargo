@@ -13,6 +13,8 @@ def _payload(last_update, diesel=1.50, petrol=1.40):
         'diesel': diesel, 'petrol': petrol, 'lpg': 0.80, 'premium': None,
         'currency_code': 'GBP', 'source': 'GOV.UK weekly road fuel prices',
         'last_update': last_update,
+        # As the parsers report it: premium was not published, and the date was (FIX-064).
+        'estimated': ['premium'], 'date_estimated': False,
     }
 
 
@@ -270,3 +272,72 @@ def test_no_estimated_or_missing_rates_in_live_bulletin(app, monkeypatch, status
     rows = fps._parse_eu_bulletin_xlsx(_bulletin_xlsx_bytes(), app)
     assert rows['DE']['petrol'] == 1.70
     assert rows.get('RO', {}).get('petrol') == expected
+
+
+
+# FIX-064: history holds only observed grades on a published date.
+def _stored(country, day):
+    from app.models import FuelPriceHistory
+    from app import db
+    db.session.expire_all()
+    row = FuelPriceHistory.query.filter_by(country=country, price_date=day).one_or_none()
+    return row and {grade: (float(getattr(row, grade)) if getattr(row, grade) is not None else None)
+                    for grade in ('diesel', 'petrol', 'lpg', 'premium')}
+
+
+def test_an_estimated_grade_is_not_stored_and_keeps_an_earlier_observation(app):
+    from app.services.fuel_price_service import record_price_history
+    day = utc_today()
+    with app.app_context():
+        record_price_history('DE', {**_payload(day.isoformat()), 'lpg': 0.90, 'estimated': ['premium']}, app)
+        record_price_history('DE', {**_payload(day.isoformat()), 'lpg': 0.72, 'estimated': ['lpg', 'premium']}, app)
+
+        assert _stored('DE', day) == {'diesel': 1.5, 'petrol': 1.4, 'lpg': 0.9, 'premium': None}
+
+
+def test_an_undated_publication_or_an_entry_without_estimates_is_not_history(app):
+    from app.services.fuel_price_service import record_price_history
+    day = utc_today()
+    with app.app_context():
+        record_price_history('DE', {**_payload(day.isoformat()), 'date_estimated': True}, app)
+        legacy = _payload(day.isoformat())
+        legacy.pop('estimated')
+        record_price_history('FR', legacy, app)
+
+        assert _stored('DE', day) is None and _stored('FR', day) is None
+
+
+def test_the_uk_parser_names_lpg_and_unpublished_grades_as_estimates(app):
+    from app.services.fuel_price_service import _with_estimates, BASELINE_PRICES
+    uk = BASELINE_PRICES['UK']
+
+    published = _with_estimates({'diesel': 1.45, 'petrol': 1.35, 'lpg': None, 'premium': None}, uk, '2026-11-01', {})
+    undated = _with_estimates({'diesel': 1.45, 'petrol': None, 'lpg': None, 'premium': None}, uk, None, {})
+
+    assert published['estimated'] == ['lpg', 'premium'] and published['date_estimated'] is False
+    assert (published['diesel'], published['lpg']) == (1.45, uk['lpg'])
+    assert undated['estimated'] == ['petrol', 'lpg', 'premium'] and undated['date_estimated'] is True
+
+
+def test_the_price_api_names_the_estimated_grades(app, client, user, auth_headers, monkeypatch):
+    from app.services import fuel_price_service
+    published = {'currency': '£', 'currency_code': 'GBP', 'source': 'UK Gov Weekly Statistics',
+                 'diesel': 1.45, 'petrol': 1.35, 'lpg': 0.65, 'premium': 1.45,
+                 'estimated': ['lpg', 'premium'], 'date_estimated': False, 'last_update': utc_today().isoformat()}
+    monkeypatch.setattr(fuel_price_service, '_fetch_uk_prices', lambda app: dict(published))
+    monkeypatch.setattr(fuel_price_service, '_redis_get', lambda country, app: None)
+
+    body = client.get('/api/external/fuel-prices?country=GB&refresh=1', headers=auth_headers(user.id)).get_json()
+
+    assert body['estimated'] == ['lpg', 'premium'] and body['baseline'] is False
+
+
+def test_a_cached_entry_without_estimates_is_fetched_again(app, monkeypatch):
+    from app.services import fuel_price_service
+    fetched = []
+    monkeypatch.setattr(fuel_price_service, '_redis_get', lambda country, app: {'diesel': 1.0, 'last_update': '2026-01-01'})
+    monkeypatch.setattr(fuel_price_service, '_fetch_uk_prices', lambda app: fetched.append(1) or None)
+
+    fuel_price_service.get_prices('UK', app)
+
+    assert fetched == [1]

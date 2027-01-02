@@ -17,11 +17,13 @@ from app import db
 from app.models import DeletionTask, ScheduledEffect, User
 from app.services import backup_mirror
 from app.services.backup_mirror import (
-    MIRROR_MARKER_NAME, NOTICE_DELAY, STATE_CURRENT, STATE_FAILED, STATE_UNAVAILABLE, STATE_WAITING,
-    STATUS_FILE_NAME, mirror_backups,
+    DESTINATION_FILE_NAME, MIRROR_MARKER_NAME, NOTICE_DELAY, STATE_CURRENT, STATE_FAILED, STATE_UNAVAILABLE, STATE_WAITING,
+    STATUS_FILE_NAME, VERIFIED_FILE_NAME, mirror_backups,
 )
 from app.services.backup_notices import MIRROR_FAILING, NOTICE_TAG_PREFIX, NOTICE_TEXT
-from app.services.deletion import MIRROR_ACCOUNT_TASK, cleanup_pending, delete_owned_data
+from app.services.deletion import (
+    MIRROR_ACCOUNT_TASK, UNBOUND_MIRROR_ACCOUNT_TASK, cleanup_pending, delete_owned_data,
+)
 from app.services.scheduled_effects import process_scheduled_effects
 from app.services.scheduler_ownership import run_due_job
 from app.services.scheduler_registry import BACKUP_MIRROR_INTERVAL_SECONDS, job_definitions
@@ -55,7 +57,9 @@ def _write(path, content=b'archive bytes', age_days=0):
 
 
 def _files(folder):
-    return sorted(path.relative_to(folder).as_posix() for path in folder.rglob('*') if path.is_file())
+    """Every file but the name the app gives a mirror folder on its first run."""
+    return sorted(path.relative_to(folder).as_posix() for path in folder.rglob('*')
+                  if path.is_file() and path.name != DESTINATION_FILE_NAME)
 
 
 def _status(app):
@@ -166,6 +170,140 @@ def test_a_copy_that_fails_its_checksum_is_removed_and_reported(app, mirror, mon
 
     assert _files(mirror) == [MIRROR_MARKER_NAME]
     assert (_status(app)['state'], _status(app)['last_copied_at']) == (STATE_FAILED, None)
+
+
+def _counted_digests(monkeypatch):
+    read = []
+    real_digest = backup_mirror.digest
+    monkeypatch.setattr(backup_mirror, 'digest', lambda path: read.append(Path(path)) or real_digest(path))
+    return read
+
+
+def test_a_replacement_of_the_same_size_is_copied(app, mirror):
+    """FIX-036: the size alone called this copy current."""
+    original = _write(_backups(app) / '1' / 'personal.zip', b'first archive', age_days=1)
+    mirror_backups(app)
+
+    _write(original, b'other archive')
+    mirror_backups(app)
+
+    assert len(b'first archive') == len(b'other archive')
+    assert (mirror / '1' / 'personal.zip').read_bytes() == b'other archive'
+    assert _status(app)['state'] == STATE_CURRENT
+
+
+@pytest.mark.parametrize('failing_read', [0, 1], ids=['of the copy', 'of the original'])
+def test_a_failed_check_keeps_the_previous_copy(app, mirror, monkeypatch, failing_read):
+    """FIX-036: the new bytes were published first, so a failed check left them or nothing."""
+    original = _write(_backups(app) / '1' / 'personal.zip', b'the first archive', age_days=1)
+    mirror_backups(app)
+    _write(original, b'a longer second archive')
+    real_digest = backup_mirror.digest
+    reads = []
+
+    def unreadable_once(path):
+        reads.append(path)
+        if len(reads) == failing_read + 1:
+            raise OSError('Input/output error')
+        return real_digest(path)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(backup_mirror, 'digest', unreadable_once)
+        mirror_backups(app)
+
+    assert _files(mirror) == [MIRROR_MARKER_NAME, '1/personal.zip']
+    assert (mirror / '1' / 'personal.zip').read_bytes() == b'the first archive'
+    assert _status(app)['state'] == STATE_FAILED
+
+    mirror_backups(app)
+
+    assert (mirror / '1' / 'personal.zip').read_bytes() == b'a longer second archive'
+    assert _status(app)['state'] == STATE_CURRENT
+
+
+def test_a_copy_that_does_not_match_keeps_the_previous_copy(app, mirror, monkeypatch):
+    original = _write(_backups(app) / '1' / 'personal.zip', b'the first archive', age_days=1)
+    mirror_backups(app)
+    _write(original, b'a longer second archive')
+    monkeypatch.setattr(backup_mirror, 'digest', lambda path: str(path))
+
+    mirror_backups(app)
+
+    assert _files(mirror) == [MIRROR_MARKER_NAME, '1/personal.zip']
+    assert (mirror / '1' / 'personal.zip').read_bytes() == b'the first archive'
+    assert _status(app)['state'] == STATE_FAILED
+
+
+def test_an_original_that_changes_while_it_is_copied_is_not_published(app, mirror, monkeypatch):
+    original = _write(_backups(app) / '1' / 'personal.zip', b'the first archive', age_days=1)
+    mirror_backups(app)
+    _write(original, b'a longer second archive', age_days=0.5)
+    real_digest = backup_mirror.digest
+
+    def rewritten_after_the_check(path):
+        value = real_digest(path)
+        if Path(path) == original:
+            _write(original, b'a longer third archive.')
+        return value
+
+    with monkeypatch.context() as busy:
+        busy.setattr(backup_mirror, 'digest', rewritten_after_the_check)
+        mirror_backups(app)
+
+    assert (mirror / '1' / 'personal.zip').read_bytes() == b'the first archive'
+    assert _status(app)['state'] == STATE_FAILED
+
+    mirror_backups(app)
+
+    assert (mirror / '1' / 'personal.zip').read_bytes() == b'a longer third archive.'
+
+
+def test_an_unchanged_backup_is_neither_rewritten_nor_read_again(app, mirror, monkeypatch):
+    _write(_backups(app) / '1' / 'personal.zip', age_days=1)
+    mirror_backups(app)
+    first_copy = (mirror / '1' / 'personal.zip').stat()
+    read = _counted_digests(monkeypatch)
+
+    mirror_backups(app)
+
+    assert read == []
+    assert (mirror / '1' / 'personal.zip').stat().st_ino == first_copy.st_ino
+    assert (mirror / '1' / 'personal.zip').stat().st_mtime_ns == first_copy.st_mtime_ns
+
+
+def test_copies_made_before_records_were_kept_are_checked_once_and_left_in_place(app, mirror, monkeypatch):
+    """The first run after an upgrade compares every existing copy, and replaces only a wrong one."""
+    backups = _backups(app)
+    _write(backups / '1' / 'good.zip', b'the same bytes', age_days=2)
+    _write(mirror / '1' / 'good.zip', b'the same bytes', age_days=2)
+    _write(backups / '1' / 'stale.zip', b'bytes as of now', age_days=1)
+    _write(mirror / '1' / 'stale.zip', b'bytes from then', age_days=1)
+    good_copy = (mirror / '1' / 'good.zip').stat().st_ino
+    read = _counted_digests(monkeypatch)
+
+    mirror_backups(app)
+
+    assert (mirror / '1' / 'good.zip').stat().st_ino == good_copy
+    assert (mirror / '1' / 'stale.zip').read_bytes() == b'bytes as of now'
+    assert mirror / '1' / 'good.zip' in read
+    read.clear()
+
+    mirror_backups(app)
+
+    assert read == []
+
+
+def test_the_records_forget_backups_that_are_gone(app, mirror):
+    kept = _write(_backups(app) / '1' / 'kept.zip', age_days=1)
+    rotated = _write(_backups(app) / '1' / 'rotated.zip', age_days=2)
+    mirror_backups(app)
+    rotated.unlink()
+
+    mirror_backups(app)
+
+    records = json.loads((_backups(app) / VERIFIED_FILE_NAME).read_text())
+    assert records == {'destination': (mirror / DESTINATION_FILE_NAME).read_text(),
+                       'originals': {'1/kept.zip': [kept.stat().st_size, kept.stat().st_mtime_ns]}}
 
 
 def test_the_mirror_follows_local_retention_without_trusting_a_missing_original(app, mirror):
@@ -414,7 +552,8 @@ def test_deleting_an_account_removes_its_copies_once_the_mirror_is_reachable(app
     operation_id = delete_owned_data(user_id)
     cleanup_pending(operation_id)
 
-    assert [task.payload for task in _mirror_tasks()] == [{'user_id': user_id}]
+    assert [task.payload for task in _mirror_tasks()] == [
+        {'user_id': user_id, 'destination': (mirror / DESTINATION_FILE_NAME).read_text()}]
     assert (mirror / str(user_id) / 'personal.zip').exists()
 
     (mirror / MIRROR_MARKER_NAME).touch()
@@ -454,6 +593,7 @@ def test_the_copies_of_a_deleted_account_wait_for_its_local_backups(app, user, m
 
 
 def test_copies_whose_originals_were_rotated_away_go_with_the_account(app, user, mirror):
+    mirror_backups(app)
     _write(mirror / str(user.id) / 'rotated.zip')
 
     cleanup_pending(delete_owned_data(user.id))
@@ -465,3 +605,193 @@ def test_deleting_an_account_queues_no_mirror_cleanup_without_a_mirror(app, user
     delete_owned_data(user.id)
 
     assert _mirror_tasks() == []
+
+
+def _mirror_tasks_after_a_retry(operation_id=None):
+    cleanup_pending(operation_id)
+    db.session.expire_all()
+    return len(_mirror_tasks())
+
+
+def _another_mirror(app, tmp_path, user_id):
+    """A second marked folder that happens to hold a folder with the same account number."""
+    folder = tmp_path / 'replacement'
+    _write(folder / MIRROR_MARKER_NAME, b'')
+    _write(folder / str(user_id) / 'replacement.zip')
+    return folder
+
+
+def _account_deleted_while_the_mirror_was_away(app, user, mirror):
+    user_id = user.id
+    _write(_backups(app) / str(user_id) / 'personal.zip')
+    mirror_backups(app)
+    (mirror / MIRROR_MARKER_NAME).unlink()
+    operation_id = delete_owned_data(user_id)
+    cleanup_pending(operation_id)
+    (mirror / MIRROR_MARKER_NAME).touch()
+    return user_id, operation_id
+
+
+def test_a_pending_removal_never_empties_a_different_mirror_folder(app, user, mirror, tmp_path):
+    """FIX-120: the retry took whichever marked folder was configured by then."""
+    user_id, operation_id = _account_deleted_while_the_mirror_was_away(app, user, mirror)
+    replacement = _another_mirror(app, tmp_path, user_id)
+    app.config['BACKUP_MIRROR_FOLDER'] = str(replacement)
+
+    for _retry in range(2):
+        assert _mirror_tasks_after_a_retry(operation_id) == 1
+    mirror_backups(app)
+
+    assert _mirror_tasks_after_a_retry(operation_id) == 1
+    assert _files(replacement) == [MIRROR_MARKER_NAME, f'{user_id}/replacement.zip']
+    assert (mirror / str(user_id) / 'personal.zip').exists()
+    assert [task.last_error for task in _mirror_tasks()] == ['MirrorDestinationChanged']
+
+    app.config['BACKUP_MIRROR_FOLDER'] = str(mirror)
+
+    assert _mirror_tasks_after_a_retry(operation_id) == 0
+    assert _files(mirror) == [MIRROR_MARKER_NAME]
+
+
+def test_a_pending_removal_waits_while_the_mirror_is_switched_off(app, user, mirror):
+    user_id, operation_id = _account_deleted_while_the_mirror_was_away(app, user, mirror)
+    app.config['BACKUP_MIRROR_FOLDER'] = None
+
+    assert _mirror_tasks_after_a_retry(operation_id) == 1
+    assert (mirror / str(user_id) / 'personal.zip').exists()
+
+    app.config['BACKUP_MIRROR_FOLDER'] = str(mirror)
+
+    assert _mirror_tasks_after_a_retry(operation_id) == 0
+    assert _files(mirror) == [MIRROR_MARKER_NAME]
+
+
+def test_a_pending_removal_is_not_run_on_other_storage_mounted_at_the_same_path(app, user, mirror):
+    user_id, operation_id = _account_deleted_while_the_mirror_was_away(app, user, mirror)
+    (mirror / DESTINATION_FILE_NAME).unlink()
+    mirror_backups(app)
+
+    assert _mirror_tasks_after_a_retry(operation_id) == 1
+    assert (mirror / str(user_id) / 'personal.zip').exists()
+
+
+def test_an_account_number_given_out_again_keeps_the_copies(app, user, mirror):
+    user_id, operation_id = _account_deleted_while_the_mirror_was_away(app, user, mirror)
+    db.session.add(User(id=user_id, username='restored', email='restored@example.com', password_hash='not a login'))
+    db.session.commit()
+
+    assert _mirror_tasks_after_a_retry(operation_id) == 1
+    assert (mirror / str(user_id) / 'personal.zip').exists()
+
+
+@pytest.mark.parametrize('kind, payload', [
+    (UNBOUND_MIRROR_ACCOUNT_TASK, {'user_id': 41}),
+    (MIRROR_ACCOUNT_TASK, {'user_id': 41, 'destination': None}),
+], ids=['queued by an earlier release', 'queued before the first mirror run'])
+def test_a_removal_that_names_no_folder_is_left_for_a_person(app, user, mirror, kind, payload):
+    mirror_backups(app)
+    _write(mirror / '41' / 'personal.zip')
+    db.session.add(DeletionTask(operation_id='a' * 32, kind=kind, payload=payload))
+    db.session.commit()
+
+    for _retry in range(2):
+        cleanup_pending()
+    db.session.expire_all()
+
+    assert (mirror / '41' / 'personal.zip').exists()
+    assert DeletionTask.query.one().last_error == 'MirrorDestinationUnknown'
+
+
+def test_a_new_mirror_folder_gets_its_own_copies_and_records(app, mirror, tmp_path):
+    """Records about one folder must not vouch for a file of the same size in another."""
+    _write(_backups(app) / '1' / 'personal.zip', b'bytes as of now', age_days=1)
+    mirror_backups(app)
+    replacement = tmp_path / 'replacement'
+    _write(replacement / MIRROR_MARKER_NAME, b'')
+    _write(replacement / '1' / 'personal.zip', b'bytes from then', age_days=1)
+    app.config['BACKUP_MIRROR_FOLDER'] = str(replacement)
+
+    mirror_backups(app)
+
+    assert (replacement / '1' / 'personal.zip').read_bytes() == b'bytes as of now'
+    assert (replacement / DESTINATION_FILE_NAME).read_text() != (mirror / DESTINATION_FILE_NAME).read_text()
+
+
+# FIX-047: a backup deleted while the mirror is away has its copy removed when the mirror is back.
+def _delete_while_away(app, client, user, auth_headers, mirror, name='personal.zip'):
+    marker = mirror / MIRROR_MARKER_NAME
+    marker.unlink()
+    response = client.delete(f'/api/backup/delete/{name}', headers=auth_headers(user.id))
+    assert response.status_code == 200, response.json
+    marker.touch()
+
+
+def test_a_sole_backup_deleted_while_the_mirror_is_away_loses_its_copy_when_it_returns(app, client, user, auth_headers, mirror):
+    _write(_backups(app) / str(user.id) / 'personal.zip')
+    _write(_backups(app) / '999' / 'neighbour.zip')
+    mirror_backups(app)
+
+    _delete_while_away(app, client, user, auth_headers, mirror)
+    assert f'{user.id}/personal.zip' in _files(mirror)
+
+    mirror_backups(app)
+    mirror_backups(app)
+
+    assert _files(mirror) == [MIRROR_MARKER_NAME, '999/neighbour.zip']
+    assert _status(app)['state'] == STATE_CURRENT
+
+
+def test_a_pending_removal_survives_a_restart_and_a_second_deletion_request(app, client, user, auth_headers, mirror):
+    _write(_backups(app) / str(user.id) / 'personal.zip')
+    mirror_backups(app)
+    _delete_while_away(app, client, user, auth_headers, mirror)
+    (mirror / MIRROR_MARKER_NAME).unlink()
+    assert client.delete('/api/backup/delete/personal.zip', headers=auth_headers(user.id)).status_code == 404
+    mirror_backups(app)  # still away
+    db.session.remove()
+    (mirror / MIRROR_MARKER_NAME).touch()
+
+    mirror_backups(app)
+
+    assert _files(mirror) == [MIRROR_MARKER_NAME]
+
+
+def test_a_backup_stored_again_under_the_same_name_is_kept_and_replaces_the_old_copy(app, client, user, auth_headers, mirror):
+    _write(_backups(app) / str(user.id) / 'personal.zip', b'the first backup')
+    mirror_backups(app)
+    _delete_while_away(app, client, user, auth_headers, mirror)
+    _write(_backups(app) / str(user.id) / 'personal.zip', b'another backup..')
+
+    mirror_backups(app)
+    mirror_backups(app)
+
+    assert (mirror / str(user.id) / 'personal.zip').read_bytes() == b'another backup..'
+
+
+def test_a_removal_noted_for_one_mirror_folder_is_not_applied_to_another(app, client, user, auth_headers, mirror, tmp_path):
+    _write(_backups(app) / str(user.id) / 'personal.zip')
+    mirror_backups(app)
+    _delete_while_away(app, client, user, auth_headers, mirror)
+    other = tmp_path / 'another-mirror'
+    (other / str(user.id)).mkdir(parents=True)
+    (other / MIRROR_MARKER_NAME).touch()
+    _write(other / str(user.id) / 'personal.zip')
+    app.config['BACKUP_MIRROR_FOLDER'] = str(other)
+
+    mirror_backups(app)
+
+    assert f'{user.id}/personal.zip' in _files(other)
+    app.config['BACKUP_MIRROR_FOLDER'] = str(mirror)
+    mirror_backups(app)
+    assert f'{user.id}/personal.zip' not in _files(mirror)  # the note waited for the folder it was made for
+
+
+def test_a_copy_of_another_size_under_the_noted_name_is_left_alone(app, client, user, auth_headers, mirror):
+    _write(_backups(app) / str(user.id) / 'personal.zip', b'the first backup')
+    mirror_backups(app)
+    _delete_while_away(app, client, user, auth_headers, mirror)
+    (mirror / str(user.id) / 'personal.zip').write_bytes(b'put here by someone else')
+
+    mirror_backups(app)
+
+    assert (mirror / str(user.id) / 'personal.zip').read_bytes() == b'put here by someone else'

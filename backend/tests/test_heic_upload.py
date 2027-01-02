@@ -12,9 +12,9 @@ from PIL import Image  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def _no_ocr(monkeypatch):
-    """OCR runs fire-and-forget in a background thread; stub the enqueue so tests
-    stay deterministic and don't touch the DB after teardown."""
+def _no_background_tasks(monkeypatch):
+    """Generic background tasks stay in the test, so none touches the database after teardown. OCR is not
+    one of them: an upload only queues it in the database, and it runs only when a test calls run_one (FIX-089)."""
     import app.services.task_queue as tq
     monkeypatch.setattr(tq, 'enqueue_task', lambda *a, **k: None)
 
@@ -146,3 +146,38 @@ def test_odf_extension_needs_zip_magic(app, client, user, auth_headers):
     resp = _upload(client, auth_headers, user.id,
                    b'<?xml version="1.0"?><office/>', 'flat.odt')
     assert resp.status_code == 400
+
+
+# FIX-090: a converted photo downloads under a name that matches its bytes, and that file uploads again.
+@pytest.mark.parametrize('uploaded, offered', [('receipt.heic', 'receipt.jpg'), ('Receipt.HEIF', 'Receipt.jpg'),
+                                               ('photo.jpg', 'photo.jpg')])
+def test_the_raw_download_name_matches_the_stored_bytes_and_uploads_again(app, client, user, auth_headers,
+                                                                        uploaded, offered):
+    body = _jpeg_bytes() if uploaded.endswith('.jpg') else _heic_bytes()
+    attachment = _upload(client, auth_headers, user.id, body, uploaded).get_json()['attachment']
+    assert attachment['original_filename'] == uploaded
+
+    for path in (f"/api/attachments/{attachment['id']}/download", f"/api/attachments/{attachment['id']}/view"):
+        answer = client.get(path, headers=auth_headers(user.id))
+        assert answer.status_code == 200 and answer.mimetype == 'image/jpeg'
+        if path.endswith('/download'):
+            assert offered in answer.headers['Content-Disposition']
+            again = _upload(client, auth_headers, user.id, answer.data, offered)
+            assert again.status_code == 201, again.get_json()
+
+
+def test_a_restored_converted_photo_keeps_the_type_of_its_bytes(app, client, user, auth_headers):
+    attachment = _upload(client, auth_headers, user.id, _heic_bytes(), 'receipt.heic').get_json()['attachment']
+    headers = auth_headers(user.id)
+    for _ in range(2):
+        archive = client.post('/api/backup/export', json={'format': 'zip'}, headers=headers)
+        assert archive.status_code == 200
+        restored = client.post('/api/backup/import', headers=headers, content_type='multipart/form-data',
+                               data={'file': (io.BytesIO(archive.data), 'backup.zip'), 'merge_mode': 'replace'})
+        assert restored.status_code == 200, restored.get_json()
+    db.session.expire_all()
+    rows = Attachment.query.filter_by(user_id=user.id).all()
+    assert rows and all(row.file_type == 'image/jpeg' and row.original_filename == 'receipt.heic' for row in rows)
+    download = client.get(f'/api/attachments/{rows[0].id}/download', headers=headers)
+    assert 'receipt.jpg' in download.headers['Content-Disposition']
+    assert attachment['filename'].endswith('.jpg')

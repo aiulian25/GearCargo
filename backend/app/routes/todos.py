@@ -4,7 +4,7 @@ GearCargo - Todo Routes
 
 from app.services.vehicle_archive import active_vehicle_condition
 from app.services.mutations import mutation_endpoint, commit_mutation
-from app.services.task_options import apply_task_options, successor_options
+from app.services.task_options import TaskVehicleArchived, apply_task_options, complete_task
 
 from datetime import datetime
 from flask import Blueprint, request, jsonify
@@ -175,9 +175,13 @@ def update_todo(current_user, todo_id):
             todo.frequency_value = max(1, int(data['frequency_value'] or 1))
         except (TypeError, ValueError):
             todo.frequency_value = 1
+    next_todo = None
     if 'completed' in data:
         if data['completed']:
-            todo.mark_complete()
+            try:
+                next_todo = complete_task(todo)
+            except TaskVehicleArchived:
+                return _vehicle_archived()
         else:
             todo.mark_incomplete()
     
@@ -185,7 +189,8 @@ def update_todo(current_user, todo_id):
     
     return jsonify({
         'message': 'Todo updated',
-        'todo': todo.to_dict()
+        'todo': todo.to_dict(),
+        **({'next_todo': next_todo.to_dict()} if next_todo is not None else {}),
     })
 
 
@@ -219,6 +224,10 @@ def delete_todo(current_user, todo_id):
     return jsonify({'message': 'Todo deleted'})
 
 
+def _vehicle_archived():
+    return jsonify({'error': 'Restore the vehicle before completing a recurring task.', 'code': 'VEHICLE_ARCHIVED'}), 409
+
+
 @todos_bp.route('/<int:todo_id>/complete', methods=['POST'])
 @token_required
 @mutation_endpoint(Todo, 'todo_id')
@@ -232,48 +241,10 @@ def complete_todo(current_user, todo_id):
     if not todo:
         return jsonify({'error': 'Todo not found'}), 404
     
-    if not todo.completed and todo.recurring and todo.vehicle and todo.vehicle.archived:
-        return jsonify({'error': 'Restore the vehicle before completing a recurring task.', 'code': 'VEHICLE_ARCHIVED'}), 409
-
-    if todo.completed:
-        result = {'message': 'Todo completed', 'todo': todo.to_dict()}
-        successor = Todo.query.filter_by(completed_from_id=todo.id).first()
-        if successor is not None:
-            result['next_todo'] = successor.to_dict()
-        return jsonify(result)
-    todo.mark_complete()
-
-    # F15: a recurring todo spawns its next occurrence on completion (parity with
-    # reminders). Needs a due_date + frequency to advance from; otherwise it just
-    # completes terminally. Mirrors reminders.complete_reminder.
-    next_todo = None
-    if todo.recurring and todo.frequency and todo.due_date and not Todo.query.filter_by(completed_from_id=todo.id).first():
-        from dateutil.relativedelta import relativedelta
-        freq_value = todo.frequency_value or 1
-        steps = {
-            'daily': relativedelta(days=freq_value),
-            'weekly': relativedelta(weeks=freq_value),
-            'monthly': relativedelta(months=freq_value),
-            'yearly': relativedelta(years=freq_value),
-        }
-        step = steps.get(todo.frequency)
-        if step:
-            next_todo = Todo(
-                completed_from_id=todo.id,
-                user_id=todo.user_id,
-                vehicle_id=todo.vehicle_id,
-                title=todo.title,
-                description=todo.description,
-                due_date=todo.due_date + step,
-                priority=todo.priority,
-                recurring=True,
-                frequency=todo.frequency,
-                frequency_value=todo.frequency_value,
-                completed=False,
-                **successor_options(todo),
-            )
-            db.session.add(next_todo)
-
+    try:
+        next_todo = complete_task(todo)
+    except TaskVehicleArchived:
+        return _vehicle_archived()
     commit_mutation()
 
     resp = {'message': 'Todo completed', 'todo': todo.to_dict()}

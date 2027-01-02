@@ -124,6 +124,8 @@ def _request_too_large():
 
 NUL_CHARACTER = '\x00'
 CSP_REPORT_ENDPOINT = 'csp_report'
+BUILT_MANIFEST_FILE = 'manifest.webmanifest'
+MANIFEST_MIMETYPE = 'application/manifest+json'
 
 
 def _contains_nul(parsed_json):
@@ -148,6 +150,21 @@ def _request_texts():
         for key, value in parameters.items(multi=True):
             yield key
             yield value
+
+
+# Files a release build serves, as opposed to pages of the app. A missing one is a 404: the page shell
+# answered with 200 looked like a script or stylesheet that loaded but could not run (FIX-119).
+BUILD_ASSET_PREFIX = '/assets/'
+BUILD_SHELL_FILES = frozenset({'/sw.js', '/manifest.webmanifest', '/registerSW.js', '/version.json'})
+MISSING_FILE_BODY = 'Not found'
+
+
+def _is_build_file(path):
+    return path.startswith(BUILD_ASSET_PREFIX) or path in BUILD_SHELL_FILES
+
+
+def _missing_file():
+    return MISSING_FILE_BODY, 404, {'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store'}
 
 
 def create_app(config_class=None, *, process_role=None):
@@ -832,8 +849,11 @@ def create_app(config_class=None, *, process_role=None):
     @app.route('/manifest.json')
     @limiter.exempt
     def manifest():
-        """Serve PWA manifest."""
-        response = send_from_directory(app.static_folder, 'manifest.json')
+        """The address of the manifest before FIX-078, kept for copies installed from it.
+
+        There is one manifest, written by the build as manifest.webmanifest; this answers with that file.
+        """
+        response = send_from_directory(app.static_folder, BUILT_MANIFEST_FILE, mimetype=MANIFEST_MIMETYPE)
         response.headers['Cache-Control'] = 'public, max-age=3600'
         return response
     
@@ -915,6 +935,8 @@ def create_app(config_class=None, *, process_role=None):
         """Serve React SPA - all routes fallback to index.html."""
         if path and os.path.exists(os.path.join(app.static_folder, path)):
             return send_from_directory(app.static_folder, path)
+        if _is_build_file('/' + path):
+            return _missing_file()
         return send_from_directory(app.static_folder, 'index.html')
     
     # Error handlers
@@ -929,6 +951,8 @@ def create_app(config_class=None, *, process_role=None):
         """
         if request.path.startswith('/api/'):
             return jsonify({'error': 'Not found'}), 404
+        if _is_build_file(request.path):
+            return _missing_file()
         return send_from_directory(app.static_folder, 'index.html')
     
     @app.errorhandler(500)

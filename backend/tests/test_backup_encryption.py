@@ -264,6 +264,7 @@ def test_system_export_and_authentication_boundary(client, user, auth_headers, m
     user.is_admin = True; db.session.commit()
     headers = auth_headers(user.id, is_admin=True)
     monkeypatch.setattr(backup, '_run_pg_dump_bytes', lambda: gzip.compress(b'SELECT 1;'))
+    (tmp_path / 'photos').mkdir()
     monkeypatch.setattr(backup, 'get_uploads_folder', lambda: str(tmp_path / 'photos'))
     response = client.post('/api/backup/system/export', headers=headers, json={'encrypt': True, 'passphrase': PASSPHRASE})
     assert response.status_code == 200, response.json
@@ -298,8 +299,9 @@ def test_shell_encryption_policy_retries_recovery_and_bad_key(tmp_path, crypto):
     python.chmod(0o700)
     key = tmp_path / 'key'; key.write_text(PASSPHRASE + '\n'); key.chmod(0o600)
     root = tmp_path / 'archives'
+    media = tmp_path / 'media'; media.mkdir()
     env = {**os.environ, 'PATH': str(binary) + ':' + os.environ['PATH'], 'BACKUP_ROOT': str(root),
-           'ATTACHMENTS_DIR': str(tmp_path / 'none'), 'UPLOADS_DIR': str(tmp_path / 'none'),
+           'ATTACHMENTS_DIR': str(media), 'UPLOADS_DIR': str(media),
            'BACKUP_PASSPHRASE_FILE': str(key), 'BACKUP_OCCURRENCE': '20261101_030000'}
     command = ['sh', str(repo / 'scripts/docker-backup.sh'), 'daily']
     run = subprocess.run(command, env=env, text=True, capture_output=True)
@@ -424,7 +426,7 @@ def test_explicit_key_never_downgrades_to_plaintext(crypto):
 def test_runtime_key_rotation_includes_schedule_without_changing_artifact_key(app, user, crypto, monkeypatch, capsys):
     import importlib.util
     import sys
-    import app as app_module
+    from app.services import maintenance_cli
     schedule = BackupSchedule(user_id=user.id)
     crypto.update_schedule_protection(schedule, {'encryption_enabled': True, 'passphrase': PASSPHRASE})
     db.session.add(schedule); db.session.commit()
@@ -434,7 +436,8 @@ def test_runtime_key_rotation_includes_schedule_without_changing_artifact_key(ap
     old_seed = app.config.get('ENCRYPTION_KEY') or app.config['SECRET_KEY']
     monkeypatch.setitem(app.config, 'ENCRYPTION_KEY', 'new-runtime-key-for-gc028-rotation-1234')
     monkeypatch.setitem(app.config, 'ENCRYPTION_KEYS_OLD', old_seed)
-    monkeypatch.setattr(app_module, 'create_app', lambda: app)
+    # The script starts through the maintenance start-up, not the application factory (FIX-125).
+    monkeypatch.setattr(maintenance_cli, 'create_maintenance_app', lambda: app)
     monkeypatch.setattr(sys, 'argv', ['reencrypt_pii.py', '--execute'])
     path = Path(__file__).resolve().parents[2] / 'scripts/reencrypt_pii.py'
     spec = importlib.util.spec_from_file_location('rotate_gc028', path)
@@ -464,8 +467,9 @@ def test_shell_failure_after_dump_removes_plaintext_and_partial_artifacts(tmp_pa
     dump.write_text('#!/bin/sh\nrm '+shlex.quote(str(key))+'\nprintf "SELECT 1;"\n')
     dump.chmod(0o700)
     root = tmp_path / 'archives'
+    media = tmp_path / 'media'; media.mkdir()
     env = {**os.environ, 'PATH': str(binary) + ':' + os.environ['PATH'], 'BACKUP_ROOT': str(root),
-           'ATTACHMENTS_DIR': str(tmp_path / 'none'), 'UPLOADS_DIR': str(tmp_path / 'none'),
+           'ATTACHMENTS_DIR': str(media), 'UPLOADS_DIR': str(media),
            'BACKUP_PASSPHRASE_FILE': str(key)}
     before = set(Path('/tmp').glob('gc-backup.*'))
     run = subprocess.run(['sh', str(repo / 'scripts/docker-backup.sh'), 'manual'], env=env, text=True, capture_output=True)

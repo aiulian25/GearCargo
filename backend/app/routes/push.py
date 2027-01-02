@@ -291,6 +291,23 @@ def unsubscribe(current_user):
     return jsonify({'message': 'Successfully unsubscribed'})
 
 
+@push_bp.route('/registration', methods=['POST'])
+@token_required
+def registration(current_user):
+    """Whether this account has the given endpoint registered for delivery.
+
+    A browser can hold a subscription the server never stored, or one the server has since dropped,
+    and the list of subscriptions cannot tell a device which entry is its own (FIX-147). The endpoint
+    travels in the body, never in the address: it is the capability to push to the device.
+    """
+    endpoint = (request.get_json(silent=True) or {}).get('endpoint')
+    if not isinstance(endpoint, str) or not endpoint:
+        return jsonify({'error': 'Endpoint required'}), 400
+    registered = db.session.query(PushSubscription.query.filter_by(
+        user_id=current_user.id, endpoint=endpoint, active=True).exists()).scalar()
+    return jsonify({'registered': bool(registered)})
+
+
 @push_bp.route('/subscriptions', methods=['GET'])
 @token_required
 def get_subscriptions(current_user):

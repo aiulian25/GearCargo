@@ -21,8 +21,10 @@ including acknowledged deletions; they are not the size of the remote calendar.
 **Retry changes** retries that source's failed, delayed or paused work.
 **Sync all** queues reconciliation of current active records plus outstanding
 retries. It returns immediately after the local transaction, without waiting for
-the provider. Connection tests and calendar discovery remain explicit remote
-operations. Status persists across restarts and does not require Redis.
+the provider. `POST /api/calendar/sync/entry` queues one record and answers with
+`outcome`: `queued`, `already_pending`, `already_applied`, `no_destination` or
+`ineligible`; `queued` is true only when work for the calendar exists. Connection
+tests and calendar discovery remain explicit remote operations. Status persists across restarts and does not require Redis.
 
 ## Delivery and lifecycle guarantees
 

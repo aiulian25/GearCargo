@@ -13,7 +13,7 @@ const id = `${identity.owner_key}:${operation}`
 function harness() {
   const state = { identity, revision: 'session', privateUntil: Date.now() + 60000 }
   const row = { id, identity, bindingRevision: 'session', ownerKey: identity.owner_key, parentId: null,
-    resource: 'fuel', vehicleId: 3, attachmentId: 9, linkRevision: 1, linkKey: 'receipt-link-operation',
+    resource: 'fuel', vehicleId: 3, attachmentId: 9, linkRevision: 1, parentChecked: true, linkKey: 'receipt-link-operation',
     name: 'private.pdf', blob: new Blob(['receipt bytes']), status: 'waiting_parent', createdAt: Date.now() }
   const messages = []
   const oldTab = vi.fn()
@@ -30,7 +30,7 @@ function harness() {
   }
   const notifyReceipt = createReceiptProgress({ clients, db })
   const fetchFn = vi.fn(async req => Response.json(req.method === 'POST'
-    ? { entry: { vehicle_id: 3, id: 5 } } : { attachment: { vehicle_id: 3, entry_id: 5, id: 9 } }))
+    ? { entry: { vehicle_id: 3, id: 5, revision: 6 } } : { attachment: { vehicle_id: 3, entry_id: 5, id: 9 } }))
   const getState = async () => state
   const getIdentity = async () => state.identity
   const store = {
@@ -46,8 +46,10 @@ function harness() {
   const queue = {
     getAll: async () => parent ? [parent] : [],
     pushRequest: async next => { parent = next },
+    claim: async () => (parent ? 'attempt' : null),
+    retryLater: async (_entry, _attempt, changes) => { parent = { ...parent, metadata: { ...parent.metadata, ...changes } }; return true },
     complete: vi.fn(async (_, result) => {
-      receipt = { ...receipt, parentId: result.data.entry.id, status: 'pending' }
+      receipt = { ...receipt, parentId: result.data.entry.id, parentRevision: result.data.entry.revision, status: 'pending' }
       parent = null
     }),
   }
@@ -106,7 +108,7 @@ it.each([[409, 'action'], [503, 'saved'], ['lost', 'saved']])('leaves active rep
 
 it.each([[409, 'action'], [503, 'saved'], [204, 'saved'], [200, 'action']])('never reports synced for an unconfirmed link (%s)', async (status, stage) => {
   const h = harness()
-  h.fetchFn.mockResolvedValueOnce(Response.json({ entry: { id: 5 } }))
+  h.fetchFn.mockResolvedValueOnce(Response.json({ entry: { id: 5, revision: 6 } }))
     .mockResolvedValueOnce(new Response(status === 204 ? null : '{"attachment":{"id":9,"vehicle_id":3,"entry_id":77}}', { status }))
   await h.accountQueue.replay(identity)
   expect(h.stages()).toEqual(['syncing', 'parent', 'syncing', stage])

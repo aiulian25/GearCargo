@@ -14,8 +14,8 @@ import { useState, useEffect, useLayoutEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../../contexts/AuthContext'
 import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
-import { searchApi } from '../../services/api'
-import { recordPath } from '../../utils/recordLinks'
+import { attachmentApi, searchApi } from '../../services/api'
+import { documentPath, recordPath } from '../../utils/recordLinks'
 
 // ── SVG icon helpers ─────────────────────────────────────────────────────────
 const SearchIcon = () => (
@@ -211,12 +211,16 @@ function SearchDialog({ onClose }) {
   const handleReminderClick = (r) => goTo(recordPath({ kind: 'reminder', id: r.id, vehicleId: r.vehicle_id }))
   const handleInsuranceClick = (p) => goTo(recordPath({ kind: 'insurance', id: p.id, vehicleId: p.vehicle_id }))
   const handleTodoClick = (td) => goTo(recordPath({ kind: 'todo', id: td.id, vehicleId: td.vehicle_id }))
+  // A vehicle's document opens in its documents page, even when that page is already open. A document of
+  // a task without a vehicle has no page: the file itself opens, where the result did nothing (FIX-230).
   const handleAttachmentClick = (a) => {
-    if (a.vehicle_id) {
-      // Navigate to the per-vehicle documents page and deep-link directly to
-      // this attachment, even when the documents page is already open.
-      goTo(`/vehicles/${a.vehicle_id}/search?open=${a.id}`)
+    const path = documentPath(a)
+    if (path) {
+      goTo(path)
+      return
     }
+    window.open(attachmentApi.getViewUrl(a.id), '_blank', 'noopener')
+    onClose()
   }
 
   const hasVehicles = results?.vehicles?.length > 0
@@ -380,7 +384,7 @@ function SearchDialog({ onClose }) {
                         <p className="text-xs text-(--color-text-secondary) truncate">
                           {e.vehicle_name && `${e.vehicle_name} · `}
                           {e.date}
-                          {e.amount && ` · ${formatCurrency(e.amount, { currency: e.currency })}`}
+                          {e.amount != null && ` · ${formatCurrency(e.amount, { currency: e.currency })}`}
                         </p>
                       </div>
                     </button>

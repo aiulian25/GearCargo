@@ -327,6 +327,8 @@ def system_fixture(app, user, tmp_path, monkeypatch, *, invalid_checksum=False):
     monkeypatch.setattr(backup, '_create_restore_database', lambda name, **kw: calls.append(('create', name)))
     monkeypatch.setattr(backup, '_drop_restore_database', lambda name: calls.append(('drop', name)))
     monkeypatch.setattr(backup, '_validate_restore_database', lambda name, **kw: calls.append(('validate', name)))
+    monkeypatch.setattr(backup, '_staged_media_references', lambda name: set())
+    monkeypatch.setattr(backup, '_staged_attachment_root', lambda name, archived: None)
     monkeypatch.setattr(backup, '_write_pg_dump_file', lambda path, budget: path.write_bytes(gzip.compress(b'old database')))
     def apply(path, *, database=None, marker=None, journal=None, budget=None):
         calls.append(('sql', 'stage' if database else 'new' if marker else 'old'))
@@ -409,6 +411,41 @@ def test_system_sql_failure_restores_previous_database_and_both_directories(app,
     assert all((r / 'nested' / 'old.txt').read_bytes() == b'old media' for r in roots)
 
 
+def test_an_archive_without_a_file_this_installation_still_has_is_refused(app, user, tmp_path, monkeypatch):
+    """FIX-105: such a restore completed without a warning and the live receipt was gone."""
+    from app.routes import backup
+    archive, roots, vehicle_id, calls = system_fixture(app, user, tmp_path, monkeypatch)
+    monkeypatch.setattr(backup, '_staged_media_references', lambda name: {
+        ('attachments', 'nested/new.txt'), ('attachments', 'nested/old.txt'), ('uploads', 'nested/new.txt')})
+
+    with pytest.raises(ValueError, match='1 file'):
+        backup.restore_system_backup_archive(archive)
+
+    assert ('sql', 'new') not in calls and ('sql', 'old') not in calls
+    assert db.session.get(Vehicle, vehicle_id).name == 'old database'
+    assert all((root / 'nested' / 'old.txt').read_bytes() == b'old media' for root in roots)
+    assert [path.name for root in roots for path in root.rglob('*') if path.is_file()] == ['old.txt', 'old.txt']
+    assert not (tx.state_root() / 'active.json').exists()
+
+    monkeypatch.setattr(backup, '_staged_media_references', lambda name: {('attachments', 'nested/new.txt')})
+
+    assert backup.restore_system_backup_archive(archive)['recovery']['state'] == 'completed'
+    assert (roots[0] / 'nested' / 'new.txt').read_bytes() == b'new attachments'
+
+
+def test_a_file_that_neither_the_archive_nor_this_installation_has_is_a_warning(app, user, tmp_path, monkeypatch):
+    """A record restored from a personal backup without files names a file that never existed here."""
+    from app.routes import backup
+    archive, roots, vehicle_id, calls = system_fixture(app, user, tmp_path, monkeypatch)
+    monkeypatch.setattr(backup, '_staged_media_references', lambda name: {
+        ('attachments', 'nested/new.txt'), ('attachments', '7/never-had-bytes.pdf')})
+
+    result = backup.restore_system_backup_archive(archive)
+
+    assert result['recovery']['state'] == 'completed'
+    assert result['warnings'] == ['1 file(s) named in the restored records are not in the archive.']
+
+
 @pytest.mark.skipif(os.environ.get('GC_RESTORE_POSTGRES_TESTS') != '1', reason='requires disposable PostgreSQL and CLI tools')
 @pytest.mark.parametrize('fault', [None, 'before_db_write', 'after_commit'])
 def test_real_postgres_system_restore(app, user, tmp_path, monkeypatch, fault):
@@ -455,6 +492,47 @@ def test_real_postgres_system_restore(app, user, tmp_path, monkeypatch, fault):
     with db.engine.connect() as connection:
         assert not connection.execute(tx.text("SELECT datname FROM pg_database WHERE datname LIKE 'gc_restore_%'")).all()
     assert not (tx.state_root() / 'active.json').exists()
+
+
+@pytest.mark.skipif(os.environ.get('GC_RESTORE_POSTGRES_TESTS') != '1', reason='requires disposable PostgreSQL and CLI tools')
+def test_real_postgres_refuses_an_archive_made_while_a_receipt_was_away(app, user, tmp_path, monkeypatch):
+    """FIX-105, the check repeated on PostgreSQL: export without the receipt, put it back, restore."""
+    from app.routes import backup
+    assert db.engine.dialect.name == 'postgresql'
+    roots = [tmp_path / 'pg-attachments', tmp_path / 'pg-uploads']
+    for root in roots:
+        root.mkdir()
+    monkeypatch.setattr(backup, 'get_attachment_folder', lambda: str(roots[0]))
+    monkeypatch.setattr(backup, 'get_uploads_folder', lambda: str(roots[1]))
+    receipt, sibling = roots[0] / 'receipt.pdf', roots[0] / 'sibling.pdf'
+    receipt.write_bytes(b'the receipt'); sibling.write_bytes(b'another document')
+    car = Vehicle(user_id=user.id, name='as archived')
+    db.session.add(car); db.session.flush()
+    for document in (receipt, sibling):
+        db.session.add(Attachment(user_id=user.id, vehicle_id=car.id, filename=document.name, filepath=str(document)))
+    db.session.commit(); car_id = car.id
+    complete, _, _, complete_manifest = backup.create_system_backup_archive(user)
+    receipt.unlink()
+    incomplete, _, _, incomplete_manifest = backup.create_system_backup_archive(user, frequency='daily')
+    receipt.write_bytes(b'the receipt')
+    car.name = 'as it is now'; db.session.commit()
+
+    assert complete_manifest['media']['unavailable_files'] == 0
+    assert incomplete_manifest['media']['unavailable_files'] == 1
+    with pytest.raises(ValueError, match='1 file'):
+        backup.restore_system_backup_archive(incomplete)
+
+    db.session.remove()
+    assert db.session.get(Vehicle, car_id).name == 'as it is now'
+    assert receipt.read_bytes() == b'the receipt' and sibling.read_bytes() == b'another document'
+    with db.engine.connect() as connection:
+        assert not connection.execute(tx.text("SELECT datname FROM pg_database WHERE datname LIKE 'gc_restore_%'")).all()
+    assert not (tx.state_root() / 'active.json').exists()
+
+    assert backup.restore_system_backup_archive(complete)['recovery']['state'] == 'completed'
+    db.session.remove()
+    assert db.session.get(Vehicle, car_id).name == 'as archived'
+    assert receipt.read_bytes() == b'the receipt'
 
 
 MIGRATION_TABLE = 'alembic_version'
@@ -672,3 +750,77 @@ def test_corrupt_journal_cannot_delete_unrelated_directory(app, tmp_path):
             tx.recover_unfinished()
         assert (unrelated / 'record').read_text() == 'preserve'
         assert (tx.state_root() / 'active.json').exists()
+
+
+# FIX-241: a backup whose records keep documents under another folder is refused before anything changes.
+def test_an_archive_recorded_under_another_attachment_folder_is_refused(app, user, tmp_path, monkeypatch):
+    from app.routes import backup
+    archive, roots, vehicle_id, calls = system_fixture(app, user, tmp_path, monkeypatch)
+    monkeypatch.setattr(backup, '_staged_attachment_root', lambda name, archived: '/the/old/attachments')
+
+    with pytest.raises(ValueError, match='/the/old/attachments') as refusal:
+        backup.restore_system_backup_archive(archive)
+
+    assert 'UPLOAD_FOLDER' in str(refusal.value) and 'Nothing was changed' in str(refusal.value)
+    assert ('sql', 'new') not in calls and ('sql', 'old') not in calls
+    assert db.session.get(Vehicle, vehicle_id).name == 'old database'
+    assert all((root / 'nested' / 'old.txt').read_bytes() == b'old media' for root in roots)
+    assert not (tx.state_root() / 'active.json').exists()
+
+
+def test_the_recorded_attachment_folder_is_found_from_the_records_and_the_archive(app, user, tmp_path):
+    from app.services import system_archive_media
+    here, archived = tmp_path / 'here', tmp_path / 'archived'
+    (archived / '7').mkdir(parents=True)
+    (archived / '7' / 'receipt.pdf').write_bytes(b'the receipt')
+    car = Vehicle(user_id=user.id, name='Van')
+    db.session.add(car); db.session.flush()
+
+    def recorded_root(*paths):
+        Attachment.query.delete()
+        for position, path in enumerate(paths):
+            db.session.add(Attachment(user_id=user.id, vehicle_id=car.id, filename=f'{position}.pdf', filepath=path))
+        db.session.flush()
+        return system_archive_media.attachment_root_of_records(db.session.connection(), here, archived)
+
+    assert recorded_root(str(here / '7' / 'receipt.pdf')) is None
+    assert recorded_root('/old/attachments/7/receipt.pdf') == '/old/attachments'
+    assert recorded_root(str(here / '7' / 'receipt.pdf'), '/old/attachments/7/receipt.pdf') == '/old/attachments'
+    # A record that pointed nowhere at the source is not a moved folder.
+    assert recorded_root('/somewhere/else/9/never-archived.pdf') is None
+    assert recorded_root('7/receipt.pdf') is None
+
+
+@pytest.mark.skipif(os.environ.get('GC_RESTORE_POSTGRES_TESTS') != '1', reason='requires disposable PostgreSQL and CLI tools')
+def test_real_postgres_refuses_a_restore_onto_a_moved_attachment_folder_and_accepts_the_original(app, user, tmp_path, monkeypatch):
+    from app.routes import backup
+    assert db.engine.dialect.name == 'postgresql'
+    original, moved, uploads = tmp_path / 'original-attachments', tmp_path / 'moved-attachments', tmp_path / 'pg-uploads'
+    for folder in (original / '7', moved, uploads):
+        folder.mkdir(parents=True)
+    monkeypatch.setattr(backup, 'get_attachment_folder', lambda: str(original))
+    monkeypatch.setattr(backup, 'get_uploads_folder', lambda: str(uploads))
+    receipt = original / '7' / 'receipt.pdf'
+    receipt.write_bytes(b'the receipt')
+    car = Vehicle(user_id=user.id, name='as archived')
+    db.session.add(car); db.session.flush()
+    db.session.add(Attachment(user_id=user.id, vehicle_id=car.id, filename='receipt.pdf', filepath=str(receipt)))
+    db.session.commit(); car_id = car.id
+    archive, _, _, _ = backup.create_system_backup_archive(user)
+    car.name = 'as it is now'; db.session.commit()
+
+    monkeypatch.setattr(backup, 'get_attachment_folder', lambda: str(moved))
+    with pytest.raises(ValueError, match=str(original)):
+        backup.restore_system_backup_archive(archive)
+
+    db.session.remove()
+    assert db.session.get(Vehicle, car_id).name == 'as it is now' and list(moved.iterdir()) == []
+    with db.engine.connect() as connection:
+        assert not connection.execute(tx.text("SELECT datname FROM pg_database WHERE datname LIKE 'gc_restore_%'")).all()
+    assert not (tx.state_root() / 'active.json').exists()
+
+    monkeypatch.setattr(backup, 'get_attachment_folder', lambda: str(original))
+    assert backup.restore_system_backup_archive(archive)['recovery']['state'] == 'completed'
+    db.session.remove()
+    restored = Attachment.query.one()
+    assert db.session.get(Vehicle, car_id).name == 'as archived' and Path(restored.filepath).read_bytes() == b'the receipt'

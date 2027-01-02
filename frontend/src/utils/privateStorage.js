@@ -68,6 +68,10 @@ export async function savePrivateProfile(value, identity) {
     await mutationDb.state.put({ key: 'private-profile', revision: state.revision, identity, value })
   })
 }
+// Drops the offline copy of the profile, for when a confirmed change could not be written to it.
+export async function forgetPrivateProfile() {
+  await mutationDb.state.delete('private-profile')
+}
 export async function readPrivateProfile() {
   return mutationDb.transaction('r', mutationDb.state, async () => {
     const state = await mutationDb.state.get('active'), profile = await mutationDb.state.get('private-profile')

@@ -1,3 +1,4 @@
+import { SHARE_REFUSED, SHARED_FILE_LIMIT_BYTES } from './config/sharedReceipt'
 import { PRIVATE_CACHE_PREFIX, privateCacheName, privateSessionValid } from './utils/privateStorage'
 import { SESSION_ENDED_CODES } from './config/session'
 
@@ -33,6 +34,12 @@ export async function refreshPrivatePaths(privateCache, origin, paths) {
   return true
 }
 
+const SHARE_PATH = '/__shared_receipt'
+const SHARED_AT_HEADER = 'X-Shared-At'
+const SHARE_LIFETIME_MILLISECONDS = 15 * 60 * 1000
+// Each waiting file can be ten megabytes.
+const WAITING_SHARES_LIMIT = 5
+
 export function createPrivateCache({ storage, getState, clientRevision, expire, fetchFn = fetch, now = Date.now }) {
   const current = async scope => { const state = await getState(); return privateSessionValid(state, now()) && state.revision === scope.revision }
   async function scopeFor(clientId, background) {
@@ -44,6 +51,24 @@ export function createPrivateCache({ storage, getState, clientRevision, expire, 
     if (!background && (!clientId || await clientRevision(clientId) !== state.revision)) return null
     return state
   }
+  const sharedAt = response => Number(response.headers.get(SHARED_AT_HEADER)) || 0
+  // An entry from the earlier worker has no time; it is as old as the session and still readable once.
+  const isStaleShare = response => response.headers.has(SHARED_AT_HEADER) && now() - sharedAt(response) > SHARE_LIFETIME_MILLISECONDS
+  async function waitingShares(cache) {
+    const entries = []
+    for (const key of await cache.keys()) {
+      const response = await cache.match(key)
+      if (response) entries.push({ key, response })
+    }
+    return entries.sort((first, second) => sharedAt(first.response) - sharedAt(second.response))
+  }
+  async function dropStaleShares(cache) {
+    const entries = await waitingShares(cache)
+    const beyondLimit = entries.slice(0, Math.max(0, entries.length - WAITING_SHARES_LIMIT))
+    for (const entry of entries) {
+      if (isStaleShare(entry.response) || beyondLimit.includes(entry)) await cache.delete(entry.key)
+    }
+  }
   async function put(scope, kind, key, response) {
     const name = privateCacheName(scope, kind)
     if (!(await current(scope))) return false
@@ -54,6 +79,11 @@ export function createPrivateCache({ storage, getState, clientRevision, expire, 
     for (const old of keys.slice(0, Math.max(0, keys.length - 100))) await cache.delete(old)
     return true
   }
+  // Reads of one address can finish out of order. Each is numbered when it starts, and a copy is
+  // kept only if no later read of that address has been kept already (FIX-269).
+  // ponytail: numbers live as long as the worker; a read cannot outlive the worker that started it.
+  let readsStarted = 0
+  const newestKept = new Map()
   return {
     handle: async ({ request, event, background = false }) => {
       const scope = await scopeFor(event?.clientId, background)
@@ -74,26 +104,10 @@ export function createPrivateCache({ storage, getState, clientRevision, expire, 
         return await current(scope) ? response : null
       }
       if (kind === 'media') { const hit = await cached(); if (hit) return hit }
+      let response
+      const readNumber = ++readsStarted
       try {
-        const response = await fetchFn(new Request(request, { cache: 'no-store' }))
-        if (!(await current(scope))) return unavailable()
-        // Never mask authentication failures with an old successful response.
-        if (response.status === 401) {
-          const data = await response.clone().json().catch(() => ({}))
-          if (background || SESSION_ENDED_CODES.has(data.code)) await expire(scope.revision)
-          return noStore(response)
-        }
-        if (allowed && onlineOnly(response)) {
-          // Mixed history can start including charging details at the same URL.
-          // Disable fallback before eviction so an error cannot replay the old page.
-          allowed = false
-          if (await storage.has(name)) {
-            await (await storage.open(name)).delete(request, { ignoreVary: true })
-            if (!(await current(scope))) { await storage.delete(name); return unavailable() }
-          }
-        }
-        if (allowed && response.ok && !(await put(scope, kind, request, noStore(response.clone())))) return unavailable()
-        return await current(scope) ? noStore(response) : unavailable()
+        response = await fetchFn(new Request(request, { cache: 'no-store' }))
       } catch (error) {
         const hit = await cached()
         // A saved projection or service history can be stale even while
@@ -106,24 +120,70 @@ export function createPrivateCache({ storage, getState, clientRevision, expire, 
         if (hit) return hit
         throw error
       }
+      if (!(await current(scope))) return unavailable()
+      // Never mask authentication failures with an old successful response.
+      if (response.status === 401) {
+        const data = await response.clone().json().catch(() => ({}))
+        if (background || SESSION_ENDED_CODES.has(data.code)) await expire(scope.revision)
+        return noStore(response)
+      }
+      // Keeping a copy is optional: a full or broken cache must not turn the fresh answer into the
+      // old copy or an error (FIX-081).
+      const keepCopy = async () => {
+        if (allowed && onlineOnly(response)) {
+          // Mixed history can start including charging details at the same URL.
+          // Disable fallback before eviction so an error cannot replay the old page.
+          allowed = false
+          if (await storage.has(name)) {
+            await (await storage.open(name)).delete(request, { ignoreVary: true })
+            if (!(await current(scope))) { await storage.delete(name); return false }
+          }
+        }
+        if (!(allowed && response.ok)) return true
+        const copyKey = `${name} ${request.url}`
+        if ((newestKept.get(copyKey) ?? 0) > readNumber) return true
+        newestKept.set(copyKey, readNumber)
+        return await put(scope, kind, request, noStore(response.clone()))
+      }
+      const kept = await keepCopy().catch(error => {
+        console.warn('Could not keep a private copy of', url.pathname, error)
+        return true
+      })
+      if (!kept) return unavailable()
+      return await current(scope) ? noStore(response) : unavailable()
     },
     share: async (request, clientId) => {
       const scope = await scopeFor(clientId, true)
-      if (!scope) return false // Never hand an anonymous receipt to the next login.
+      // Never hand an anonymous receipt to the next login.
+      if (!scope) return { refused: SHARE_REFUSED.SIGNED_OUT }
       const data = await request.formData(), file = data.get('receipt')
-      if (!file || typeof file === 'string' || !file.size || file.size > 10 * 1024 * 1024) return false
-      return put(scope, 'share', new URL('/__shared_receipt', request.url).href, new Response(file, { headers: {
+      // Each reason gets its own answer: a file that is too large is not a sign-in problem (FIX-146).
+      if (!file || typeof file === 'string' || !file.size) return { refused: SHARE_REFUSED.EMPTY }
+      if (file.size > SHARED_FILE_LIMIT_BYTES) return { refused: SHARE_REFUSED.TOO_LARGE }
+      // Every accepted file gets its own entry and handle. One fixed key let a second share
+      // replace the first while both redirects reported success (FIX-145).
+      const handle = crypto.randomUUID()
+      const saved = await put(scope, 'share', new URL(`${SHARE_PATH}/${handle}`, request.url).href, new Response(file, { headers: {
         'Content-Type': file.type || 'application/octet-stream', 'X-Shared-Filename': encodeURIComponent(file.name || 'receipt.jpg'),
+        [SHARED_AT_HEADER]: String(now()),
       } }))
+      if (!saved) return { refused: SHARE_REFUSED.NOT_KEPT }
+      await dropStaleShares(await storage.open(privateCacheName(scope, 'share')))
+      return { handle }
     },
-    takeShare: async (clientId) => {
+    // `handle` names the share to read. A page from before handles sends none and gets the
+    // oldest waiting file, which is also how an entry stored by the earlier worker is read.
+    takeShare: async (clientId, handle) => {
       const scope = await scopeFor(clientId)
       if (!scope) return null
       const cache = await storage.open(privateCacheName(scope, 'share'))
-      const keys = await cache.keys()
-      const response = keys[0] && await cache.match(keys[0])
-      await storage.delete(privateCacheName(scope, 'share'))
-      if (!response) return null
+      const key = handle
+        ? (await cache.keys()).find(request => new URL(request.url).pathname === `${SHARE_PATH}/${handle}`)
+        : (await waitingShares(cache))[0]?.key
+      const response = key && await cache.match(key)
+      // Deleting is the claim: of two readers that both found the entry, only one removes it.
+      if (!response || !(await cache.delete(key))) return null
+      if (isStaleShare(response)) return null
       const blob = await response.blob()
       return await current(scope) ? { blob, name: decodeURIComponent(response.headers.get('X-Shared-Filename') || 'receipt.jpg') } : null
     },

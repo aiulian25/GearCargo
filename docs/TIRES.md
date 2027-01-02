@@ -43,7 +43,13 @@ universal legal threshold or roadworthiness assessment is applied. Readings may
 be taken while a set is stored. Incorrect readings can be deleted and re-entered.
 
 The dashboard's existing due feed includes your rotation/tread alerts, with
-vehicle links and measurement dates. Archived vehicles retain history but have
+vehicle links and measurement dates. A tread alert carries the date of the newest
+reading that is at or under your threshold, a rotation alert the date of the last
+install or rotation. Dismissing an alert hides it for that evidence: it comes back
+with a newer low reading or a new fitting, when you change that alert's own setting
+(the threshold or its unit, the rotation interval), or when a fitting is corrected.
+Renaming a set, noting where it is stored, or a good reading on another tire leaves
+a dismissed alert dismissed. Archived vehicles retain history but have
 no tire alerts or tire writes. Empty sets can be deleted; sets with history are
 retained. Permanent vehicle/account deletion includes all tire records.
 

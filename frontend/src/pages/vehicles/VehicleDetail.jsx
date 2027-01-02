@@ -12,6 +12,7 @@ import { useConfirm } from '../../components/ui/ConfirmDialog'
 import { useDateFormat } from '../../hooks/useDateFormat'
 import { mileageConfirmed, useReceiptRefresh } from '../../hooks/useReceiptConfirmation'
 import { formatFuelEconomy, resolveFuelSystem, tankRange as rangePerTank } from '../../utils/fuelEconomy'
+import { wholeNumber } from '../../utils/wholeNumber'
 
 // F22 — map vehicle.fuel_type onto the fuel-price payload keys (hybrids fill
 // with petrol; electric has no per-litre price, so the cost tile hides).
@@ -270,6 +271,8 @@ function DetailPhoto({ vehicle }) {
   )
 }
 
+const REVISION_CONFLICT_CODE = 'REVISION_CONFLICT'
+
 export default function VehicleDetail() {
   const { id } = useParams()
   // Reset the panels, vehicle and open dialogs together before showing a new route.
@@ -289,9 +292,16 @@ function VehicleDetailPage({ id }) {
   // Mileage update modal state
   const [showMileageModal, setShowMileageModal] = useState(false)
   const [newMileage, setNewMileage] = useState('')
+  // FIX-160: the reading the person had in front of them when they typed. The page's vehicle is
+  // refreshed in the background (a receipt confirmation, another tab); a save must not move the
+  // draft onto that newer revision unseen and overwrite the reading that arrived in between.
+  const [reviewedReading, setReviewedReading] = useState(null)
   const [mileageError, setMileageError] = useState('')
   const [isSavingMileage, setIsSavingMileage] = useState(false)
   
+  // A mileage being typed belongs to the vehicle it was opened on.
+  useEffect(() => { setShowMileageModal(false) }, [id])
+
   // Manual lookup state
   const [manualLoading, setManualLoading] = useState(false)
   const [manualResult, setManualResult] = useState(null)
@@ -387,26 +397,51 @@ function VehicleDetailPage({ id }) {
     }
   }
   
+  const readingOf = (current) => ({ revision: current.revision, mileage: current.current_mileage || 0 })
+
   const handleOpenMileageModal = () => {
+    setReviewedReading(readingOf(vehicle))
     setNewMileage(vehicle?.current_mileage?.toString() || '0')
     setMileageError('')
     setShowMileageModal(true)
   }
+
+  // Show the reading that arrived while the form was open and keep the draft. The next Save is then
+  // a decision made with that reading in view.
+  const askToReviewMileage = (current) => {
+    setReviewedReading(readingOf(current))
+    setMileageError(t('vehicles.mileageChangedReview', {
+      mileage: (current.current_mileage || 0).toLocaleString(), unit: current.distance_unit || 'km',
+    }))
+  }
   
   const handleUpdateMileage = async () => {
-    const mileageValue = parseInt(newMileage, 10)
-    
-    if (isNaN(mileageValue) || mileageValue < 0) {
+    const mileageValue = wholeNumber(newMileage)
+
+    if (mileageValue === null || Number.isNaN(mileageValue) || mileageValue < 0) {
       setMileageError(t('vehicles.invalidMileage') || 'Please enter a valid mileage')
       return
     }
     
+    if (vehicle.revision !== reviewedReading.revision) {
+      askToReviewMileage(vehicle)
+      return
+    }
+
     setIsSavingMileage(true)
     try {
-      const response = await vehicleApi.updateMileage(id, mileageValue, mutationOptions(vehicle))
+      const response = await vehicleApi.updateMileage(id, mileageValue, mutationOptions(reviewedReading.revision))
       setVehicle(prev => ({ ...prev, current_mileage: mileageValue, revision: response.data.revision }))
       setShowMileageModal(false)
     } catch (error) {
+      if (error.response?.data?.code === REVISION_CONFLICT_CODE) {
+        const current = await vehicleApi.getById(id).then(({ data }) => data).catch(() => null)
+        if (current) {
+          setVehicle(current)
+          askToReviewMileage(current)
+          return
+        }
+      }
       const messageKey = error.response?.data?.message_key
       const apiError = error.response?.data?.error
       setMileageError((messageKey ? t(messageKey) : null) || apiError || t('common.errorOccurred') || 'An error occurred')
@@ -1101,7 +1136,7 @@ function VehicleDetailPage({ id }) {
                   <p className="text-red-500 text-xs mt-1">{mileageError}</p>
                 )}
                 <p className="text-xs text-(--color-text-muted) mt-1">
-                  {t('vehicles.previousMileage') || 'Previous'}: {(vehicle?.current_mileage || 0).toLocaleString()} {vehicle?.distance_unit || 'km'}
+                  {t('vehicles.previousMileage') || 'Previous'}: {(reviewedReading?.mileage || 0).toLocaleString()} {vehicle?.distance_unit || 'km'}
                 </p>
               </div>
               

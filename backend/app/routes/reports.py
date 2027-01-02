@@ -4,7 +4,7 @@ PDF report generation for vehicle expenses
 """
 
 from datetime import datetime, timedelta, timezone
-from app.utils.timeutils import utc_naive_now
+from app.utils.timeutils import utc_naive_now, utc_today
 from flask import Blueprint, request, jsonify, send_file, current_app
 
 from app import db
@@ -25,7 +25,11 @@ from app.utils.security_audit import security_audit
 reports_bp = Blueprint('reports', __name__)
 
 VALID_PERIODS = ['current_month', 'last_month', '3_months', 'year', 'custom']
+PERIODS_WITH_YEAR = ('year', 'custom')
+PERIODS_WITH_MONTH = ('custom',)
 MAX_SHARE_DAYS = 90
+PERIOD_NOT_STARTED_KEY = 'reports.periodNotStarted'
+CONFLICT = 409
 DEFAULT_SHARE_DAYS = 7
 
 
@@ -54,15 +58,35 @@ def _resolve_report_vehicles(user, vehicle_ids):
             .order_by(Vehicle.created_at).all())
 
 
+def _period_not_started(period, year, month):
+    """True for a chosen month or year that begins after today.
+
+    The ledger ends a report on today and kept the chosen start, so a month still to come gave an
+    interval that ended before it began (FIX-273).
+    """
+    today = utc_today()
+    if period == 'custom' and year is not None and month is not None:
+        return (year, month) > (today.year, today.month)
+    if period == 'year' and year is not None:
+        return year > today.year
+    return False
+
+
 def _report_dates(data, period):
     """Apply the same period fields to the preview, private PDF and share."""
     year = parse_optional_int(data.get('year'), 'Year must be a number', limits=(1, 9999))
     month = parse_optional_int(data.get('month'), 'Month must be a number')
+    # Only the fields the period uses: a year and month left from an earlier choice were ignored by
+    # the report but named in its file, so a November report was saved as April (FIX-281).
+    year = year if period in PERIODS_WITH_YEAR else None
+    month = month if period in PERIODS_WITH_MONTH else None
     if period == 'custom':
         if year is None or month is None:
             raise InvalidFieldError('validation.required', 'Year and month required for custom period')
         if not 1 <= month <= 12:
             raise InvalidFieldError('validation.invalidNumber', 'Month must be between 1 and 12', 'month')
+    if _period_not_started(period, year, month):
+        raise InvalidFieldError(PERIOD_NOT_STARTED_KEY, 'The chosen period has not started yet', 'month' if period == 'custom' else 'year')
     return year, month
 
 
@@ -354,6 +378,9 @@ def _lookup_active_share(token):
         return None, (jsonify({'error': 'This link has been revoked', 'status': 'revoked'}), 410)
     if share.is_expired():
         return None, (jsonify({'error': 'This link has expired', 'status': 'expired'}), 410)
+    # A link saved for a period still to come, before such periods were refused, reports nothing yet.
+    if _period_not_started(share.period, share.year, share.month):
+        return None, (jsonify({'error': 'This report covers a period that has not started yet', 'status': 'not_started'}), CONFLICT)
     return share, None
 
 

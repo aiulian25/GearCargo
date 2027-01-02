@@ -18,7 +18,7 @@ Every finished backup under `volumes/backups`, in the same layout:
 | `<account id>/` | Personal backups: scheduled, "Backup now" and uploaded ones (`.zip`, `.zip.gcb`) |
 | `system/daily/`, `system/weekly/` | The scheduled full system archives (`.tar.gz`, `.tar.gz.gcb`) |
 | `system/manual/` | Archives made with `run-backup.sh manual` |
-| `system/` | Full system exports made from the administrator screen |
+| `system/` | Full system exports made with the admin API (`POST /api/backup/system/export`) |
 
 A system archive holds the whole database and every attachment and upload. It is
 the one that rebuilds an installation; a personal backup restores one person's
@@ -84,12 +84,25 @@ nas.example.lan:/volume1/gearcargo-backups  /mnt/gearcargo-backups  nfs4  rw,sof
   is in the mirror within that time.
 - **Each copy is checked.** It is written under a temporary name, compared with
   the original by SHA-256 and only then given its final name. A copy that does
-  not match is removed and the run is reported as failed.
+  not match is discarded, the run is reported as failed, and a copy that was
+  already there under that name stays as it was.
+- **A replaced backup is copied again**, also when the new file has the size of
+  the old one. The server notes the size and time of every original it has a
+  checked copy of (`volumes/backups/.mirror-verified.json`) and reads a file
+  again only when those change. The first run after an update to this version
+  has no notes yet: it compares every existing copy with its original once,
+  which reads the whole mirror, and replaces only the copies that differ.
 - **Retention follows the server.** A copy is removed once its original has been
   rotated out locally: it must be gone from the server *and* older than every
   backup the server still keeps in the same folder. A folder whose local side is
   empty is never pruned, so a wiped or damaged `volumes/backups` cannot empty the
   mirror.
+- **A backup you delete loses its copy too**, at once when the mirror is reachable.
+  When it is not, the server notes the removal
+  (`volumes/backups/.mirror-pending-removals.json`) and applies it on the first run
+  after the mirror is back, also across a restart. The note is for that mirror folder
+  and that copy: it waits while a different folder is mounted, and it removes nothing
+  if a backup with that name exists again or the file there has another size.
 - **An unreachable mirror is not an error for the application.** Backups continue
   locally, the state changes, and the next run catches up.
 - **A day of failures is announced.** After 24 hours without a working mirror,
@@ -101,6 +114,13 @@ nas.example.lan:/volume1/gearcargo-backups  /mnt/gearcargo-backups  nfs4  rw,sof
   every backup of it from the server and then its folder from the mirror; if the
   mirror is away, the removal is retried until it succeeds. Copies of system
   archives age out with retention.
+- **An account's copies are removed only from the folder they went to.** On its
+  first run the application writes a name for the mirror folder into
+  `.gearcargo-mirror-id` there; leave that file in place. A removal that is
+  still waiting names that folder. While the mirror is switched off, or another
+  folder is mounted in its place, the removal waits and nothing in the other
+  folder is touched, even if it holds a folder with the same account number.
+  See [what to do with a removal that keeps waiting](DELETION_RECOVERY.md#cleanup-and-retention).
 
 ## The state on the Backup screen
 

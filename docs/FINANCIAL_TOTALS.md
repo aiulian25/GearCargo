@@ -56,7 +56,7 @@ estimate too. Neither operation changes fuel volume or fuel spending.
   convertible amounts contribute to `totals.charging` and the grand total.
   Timeline and recent activity retain source currency. Convert and round
   each foreign amount to cents before adding it to a month or a report.
-- When there are charges or unpriced fuel, `unpriced_count` counts unknown prices separately
+- Every total and monthly row reports coverage. `unpriced_count` counts unknown prices separately
   from exchange-rate gaps. `converted` describes conversion for all categories,
   while `charging_converted` covers priced charging alone. A free charge needs
   no exchange rate. `cost_complete` requires both known prices and successful
@@ -125,10 +125,13 @@ default to it on every screen; neither the browser's location nor the interface
 language changes it. A record keeps the currency it was saved with, and a new
 record without an explicit currency takes the account's.
 
-No form asks for a currency. A new record is saved in the account's currency. A
+No expense form asks for a currency. A new record is saved in the account's currency. A
 record that already has another one — an older or imported record, or an expense
 drafted from a bank statement row — keeps it, and its form shows that currency's
-symbol next to the amount. The vehicle forms show the purchase price the same way.
+symbol next to the amount; saving the form does not change it. The vehicle forms show
+the purchase price the same way. The one exception is a charging session, whose form
+lets you choose the currency it was billed in ([charging](CHARGING.md)). Through the
+API an update that names a `currency` changes a single record's label.
 
 On the server:
 
@@ -149,15 +152,25 @@ never foreign. `GET /api/vehicles/currency-review` lists, per account, the
 records that still carry such a label while the account currency differs:
 expenses in EUR and policies in USD, with their count and date range. Expenses
 matched to a statement line are left out, because a match is only possible in
-the statement's own currency. `POST /api/vehicles/currency-review` with
-`{currency, action}` resolves a group:
+the statement's own currency. Each group carries a `review_token` that stands
+for exactly what is shown: those records at their current revisions and the
+account currency they would get. `POST /api/vehicles/currency-review` with
+`{currency, action, review_token}` resolves a group:
 
-- `relabel` sets the group's records to the account currency. Amounts are not
+- `relabel` sets the reviewed records to the account currency. Amounts are not
   converted, and each record's revision moves so a form opened earlier cannot
-  restore the old label;
+  restore the old label. It needs the token of the review. When a record was
+  added, edited, removed or matched to a statement since, or the account currency
+  changed, the answer is 409 with `currencyReview.changed` and the group as it is
+  now, and nothing is relabelled. A statement match in progress and a relabel wait
+  for each other, so an expense is never both matched in one currency and
+  relabelled to another;
 - `keep` records in the account preferences that the label is right, and the
   group is not offered again.
 
 The Expenses page shows the review as a prompt and asks for confirmation before
-relabelling. A person who really paid some of those records in the listed
-currency can keep the group and edit single records instead.
+relabelling. Relabel changes every record in the group; Keep changes none of them and
+only stops the prompt for that group. The expense forms cannot change one record's
+currency, so a group that mixes both is relabelled or kept as a whole: choose what fits
+most records, then correct the others through the API, or in the charging form for a
+charging session.

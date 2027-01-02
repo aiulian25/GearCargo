@@ -1,5 +1,6 @@
 """Tests for GET /api/app-version (build manifest for the in-app update check)."""
 
+import pytest
 import json
 
 import app.routes.system as system
@@ -116,3 +117,109 @@ def test_fetch_latest_release_rejects_bad_repo(app):
     with app.app_context():
         app.config['UPDATE_CHECK_REPO'] = 'not a repo; rm -rf'
         assert system._fetch_latest_release() is None
+
+
+# FIX-116: the build records the version each package was upgraded to, not the one it replaced.
+def _dockerfile_step(marker):
+    from pathlib import Path
+    dockerfile = (Path(__file__).resolve().parents[2] / 'Dockerfile').read_text()
+    return next(line for line in dockerfile.splitlines() if marker in line)
+
+
+def _recorded_packages(simulated, tmp_path):
+    import re
+    import subprocess
+    script = re.search(r"sed -n '([^']+)'", _dockerfile_step('patched-packages.txt')).group(1)
+    listed = subprocess.run(['sed', '-n', script], input=simulated, capture_output=True, text=True, check=True).stdout
+    (tmp_path / 'patched-packages.txt').write_text(listed)
+    manifest = _dockerfile_step('build-info.json')
+    program = re.search(r'python3 -c "(.*)" &&', manifest).group(1).replace('/app/', f'{tmp_path}/')
+    subprocess.run(['python3', '-c', program], check=True)
+    import json
+    return json.loads((tmp_path / 'build-info.json').read_text())['patched_packages']
+
+
+def test_the_build_records_the_upgraded_versions(tmp_path):
+    simulated = '\n'.join([
+        'Reading package lists...',
+        'Inst demo [1.0] (2.0 Debian:12.9/stable [amd64])',
+        'Inst libdemo:arm64 [1.0-1] (1.0-2 Debian-Security:12/stable-security [arm64]) []',
+        'Inst fresh (3.1 Debian:12.9/stable [all])',
+        'Conf demo (2.0 Debian:12.9/stable [amd64])',
+    ]) + '\n'
+    assert _recorded_packages(simulated, tmp_path) == ['demo 2.0', 'libdemo:arm64 1.0-2', 'fresh 3.1']
+
+
+def test_no_upgrades_record_an_empty_list_and_a_long_list_is_capped(tmp_path):
+    assert _recorded_packages('Reading package lists...\n0 upgraded\n', tmp_path) == []
+    many = ''.join(f'Inst package{number} [1] (2 stable [amd64])\n' for number in range(130))
+    recorded = _recorded_packages(many, tmp_path)
+    assert len(recorded) == 120 and recorded[0] == 'package0 2'
+
+
+# FIX-117: each repository's outcome is kept for its time, whatever the shared cache is doing.
+POLL_SECONDS = (0, 1, 899, 901, 21599, 21601)
+
+
+class _Clock:
+    now = 0.0
+
+    def time(self):
+        return self.now
+
+
+class _WorkingRedis:
+    def __init__(self, clock):
+        self.clock, self.stored = clock, {}
+
+    def get(self, key):
+        value = self.stored.get(key)
+        return value[1] if value and self.clock.now < value[0] else None
+
+    def setex(self, key, ttl, value):
+        self.stored[key] = (self.clock.now + ttl, value)
+
+
+class _BrokenRedis:
+    def get(self, key):
+        raise ConnectionError('redis down')
+
+    def setex(self, key, ttl, value):
+        raise ConnectionError('redis down')
+
+
+def _release_calls(app, monkeypatch, provider_status, redis_kind, repositories=('owner/app',)):
+    from types import SimpleNamespace
+    from app.routes import system
+    clock = _Clock()
+    redis = {'working': _WorkingRedis(clock), 'absent': None, 'broken': _BrokenRedis()}[redis_kind]
+    calls = []
+
+    def get(url, **_kwargs):
+        calls.append((round(clock.now), url.split('/repos/')[1].split('/releases')[0]))
+        body = {'tag_name': 'v9.9.9', 'html_url': 'https://example.invalid/r', 'published_at': ''}
+        return SimpleNamespace(status_code=provider_status, json=lambda: body)
+
+    monkeypatch.setattr(system, '_release_fallback', {})
+    monkeypatch.setattr(system, '_get_redis', lambda: redis)
+    monkeypatch.setattr(system.time, 'time', clock.time)
+    monkeypatch.setattr(system.requests, 'get', get)
+    with app.app_context():
+        for second in POLL_SECONDS:
+            clock.now = float(second)
+            for repository in repositories:
+                app.config['UPDATE_CHECK_REPO'] = repository
+                system._fetch_latest_release()
+    return calls
+
+
+@pytest.mark.parametrize('redis_kind', ['working', 'absent', 'broken'])
+@pytest.mark.parametrize('status, expected', [(200, [0, 21601]), (503, [0, 901, 21599])])
+def test_the_release_lookup_is_repeated_only_when_its_outcome_expires(app, monkeypatch, redis_kind, status, expected):
+    calls = _release_calls(app, monkeypatch, status, redis_kind)
+    assert [second for second, _ in calls] == expected
+
+
+def test_each_repository_keeps_its_own_outcome(app, monkeypatch):
+    calls = _release_calls(app, monkeypatch, 200, 'absent', repositories=('owner/app', 'owner/other'))
+    assert calls == [(0, 'owner/app'), (0, 'owner/other'), (21601, 'owner/app'), (21601, 'owner/other')]

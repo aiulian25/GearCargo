@@ -27,7 +27,8 @@ uses PostgreSQL's `pg_dump`.
 
 The all-in-one image enables the designated scheduler by default.
 `SCHEDULER_ENABLED=false` disables that service on an instance; keep one designated
-scheduler enabled. Additional PostgreSQL scheduler processes safely contend for
+scheduler enabled. The process and the app read the value the same way: `true` in
+any case, unset or empty enables it; any other value disables it. Additional PostgreSQL scheduler processes safely contend for
 the same job claims, but this does not make independently stored media or
 embedded databases a shared deployment. Do not overlap old images that still
 start an in-process scheduler with the new image during an upgrade.
@@ -45,6 +46,15 @@ With `BACKUP_MIRROR_FOLDER` set, the `backup_mirror` job runs every 15 minutes a
 copies finished backups to the [backup mirror](BACKUP_MIRROR.md). An unreachable
 or failing mirror is recorded as a state and logged at WARNING, never as a job
 failure, so the job keeps retrying and is not stopped by the retry limit below.
+
+The same holds for the hourly personal backups (`send_scheduled_backups`). One
+account whose backup fails, for example because its storage is full or it holds
+more than an import takes, gets a failed entry in its own backup history with the
+reason, a failed schedule state and, when it asked for it, a failure notice. The
+failure is logged at WARNING and the job goes on with the other accounts and runs
+again the next hour. That account is tried again at its next scheduled time. Only
+a failure of the job itself, such as a lost database connection, counts against
+the retry limit below.
 
 Each job has one durable cursor in `scheduled_job_runs`. The scheduler polls
 every 15 seconds with at most four local job threads. At the default
@@ -104,6 +114,13 @@ whether a push notification's vehicle is still active. Failed transports retain 
 until delivery, cancellation or account deletion. The deployment encryption key
 must remain available when restoring pending work.
 
+A queued external backup upload carries the SHA-256 of the archive it was queued
+for and checks it before every attempt. When that archive was deleted, or another
+file now has its name, nothing is sent: the delivery is cancelled and the backup's
+history row says that it was removed or replaced before it was copied. A backup
+folder that is away is not a deletion and is retried. A delivery queued by an
+earlier release has no digest and is held to the size recorded in its history row.
+
 An external backup upload that has used all eight attempts sends its account one
 push notification, when the schedule's "Notify on failure" is on. The delivery
 job sends it at once. Other exhausted deliveries stay silent and are counted by
@@ -120,6 +137,16 @@ subscription/destination. The database guarantees one logical intent, not
 exactly-once delivery across those external systems. Backup archive filenames
 are stable for an occurrence; publication is atomic and system archive retries
 reuse an existing valid archive.
+
+A delivery that its transport refuses and the delivery job failing are two different
+states. A mail server that answers "try later", an unreachable push service or upload
+target leaves that one delivery in `retry` with its own count of eight; the
+`scheduled_deliveries` job stays `idle` and goes on with the other deliveries. The job
+itself goes to `retry`, and after five attempts to `failed`, only when a poll goes wrong
+outside a delivery: the database, a commit, a programming error. `flask scheduler-status`
+shows both. A `scheduled_deliveries` job left `failed` by an earlier release, where five
+refused messages stopped it, is resumed with `flask scheduler-retry scheduled_deliveries`.
+The hourly `check_reminders` job follows the same rule for its per-channel receipts.
 
 Inspect the durable state without starting a scheduler:
 

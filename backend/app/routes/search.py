@@ -211,13 +211,20 @@ def global_search(current_user):
             ).all()
         }
 
+    def _recorded_cost(e: Entry):
+        # A fill's paid total comes first, as on the timeline; a recorded zero is a cost of zero.
+        # The raw amount was read with a truthiness test, so search showed £4.99 for a free charge (FIX-171).
+        total = getattr(e, 'total_price', None)
+        cost = total if total is not None else e.amount
+        return float(cost) if cost is not None else None
+
     def _entry_result(e: Entry) -> dict:
         return {
             'id': e.id,
             'type': e.type,
             'title': e.title or e.description or '',
             'date': e.date.isoformat() if e.date else None,
-            'amount': float(e.amount) if e.amount else None,
+            'amount': _recorded_cost(e),
             'currency': e.currency,
             'vehicle_id': e.vehicle_id,
             'vehicle_name': vehicle_map.get(e.vehicle_id),

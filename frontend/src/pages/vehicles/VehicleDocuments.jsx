@@ -1,3 +1,4 @@
+import { categoryChoices, categoryLabelKey, NO_CATEGORY, UPLOAD_CATEGORIES } from '../../config/documentCategories'
 import { ocrFailed, ocrFinished, ocrLabel } from '../../utils/ocrStatus'
 import { mutationOptions } from '../../utils/mutationProtocol'
 /**
@@ -149,6 +150,36 @@ function OcrBadge({ attachment, onClick, t }) {
 }
 
 // ── Main page ─────────────────────────────────────────────────────────────────
+const REVISION_CONFLICT_CODE = 'REVISION_CONFLICT'
+const LIST_ANCHOR_GONE_CODE = 'LIST_ANCHOR_GONE'
+const HTTP_NOT_FOUND = 404
+const MIN_SEARCH_LENGTH = 2
+
+// The three things the edit dialog changes, as the form holds them.
+function editableDetails(attachment) {
+  return {
+    description: attachment.description || '',
+    category: attachment.category ?? NO_CATEGORY,
+    expires_at: attachment.expires_at ? attachment.expires_at.split('T')[0] : '',
+  }
+}
+
+function sameDetails(one, other) {
+  return one.description === other.description && one.category === other.category && one.expires_at === other.expires_at
+}
+
+// What is saved now where it differs from the draft, in the dialog's own words.
+function savedDifferences(saved, draft, t) {
+  const now = editableDetails(saved)
+  const shown = {
+    category: [t('documents.category'), t(categoryLabelKey(now.category))],
+    expires_at: [t('documents.expiryDate'), now.expires_at || t('documents.noExpiry')],
+    description: [t('addFuel.notes'), now.description || t('documents.nothingSaved')],
+  }
+  return Object.keys(shown).filter((field) => now[field] !== draft[field])
+    .map((field) => ({ label: shown[field][0], value: shown[field][1] }))
+}
+
 export default function VehicleDocuments() {
   const { id } = useParams()
   return <VehicleDocumentsPage key={id} vehicleId={id} />
@@ -163,13 +194,14 @@ function VehicleDocumentsPage({ vehicleId }) {
   const [vehicle, setVehicle] = useState(null)
   const [attachments, setAttachments] = useState([])
   const [total, setTotal] = useState(0)
-  const [page, setPage] = useState(1)
   const [hasMore, setHasMore] = useState(false)
+  const [loadMoreFailed, setLoadMoreFailed] = useState(false)
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState('')
   const [query, setQuery] = useState('')
   const [debouncedQ, setDebouncedQ] = useState('')
+  const searching = debouncedQ.length >= MIN_SEARCH_LENGTH
 
   // AttachmentViewer state
   const [viewerOpen, setViewerOpen] = useState(false)
@@ -181,7 +213,8 @@ function VehicleDocumentsPage({ vehicleId }) {
   const latestRequest = useRef(0)
   const linksRefresh = useReceiptRefresh(vehicleId, event => event.stage === 'linked')
   const [uploadedScanId, setUploadedScanId] = useState(null)
-  const [uploadRefresh, setUploadRefresh] = useState(0)
+  // Read the list again: after an upload, or after an edit while searching (FIX-070).
+  const [listRefresh, setListRefresh] = useState(0)
   const fileInputRef = useRef(null)
   const PER_PAGE = 20
 
@@ -198,36 +231,91 @@ function VehicleDocumentsPage({ vehicleId }) {
   const [editForm, setEditForm] = useState({ description: '', category: 'document', expires_at: '' })
   const [editSaving, setEditSaving] = useState(false)
   const [editError, setEditError] = useState('')
+  // FIX-223: the document as someone else saved it while this edit was open, shown beside the draft.
+  const [editConflict, setEditConflict] = useState(null)
 
+  // FIX-217: the attachment whose edit is open right now, for a save that answers after it was closed.
+  const editTarget = useRef(null)
+  // Counts what the person opened by hand. A link that answers after that must not replace it.
+  const manualSelections = useRef(0)
   const openEdit = useCallback((a) => {
+    manualSelections.current += 1
+    editTarget.current = a
     setEditError('')
+    setEditConflict(null)
+    setEditSaving(false)
     setEditAtt(a)
-    setEditForm({
-      description: a.description || '',
-      category: a.category || 'document',
-      expires_at: a.expires_at ? a.expires_at.split('T')[0] : '',
-    })
+    setEditForm(editableDetails(a))
+  }, [])
+
+  // A click outside the dialog closes an untouched edit; typed changes go only with Cancel or the close button.
+  const editIsDirty = Boolean(editAtt) && !sameDetails(editForm, editableDetails(editAtt))
+
+  const closeEdit = useCallback(() => {
+    editTarget.current = null
+    setEditAtt(null)
+    setEditConflict(null)
   }, [])
 
   const saveEdit = useCallback(async () => {
     if (!editAtt) return
+    // The dialog may be closed, or opened on another document, before a request answers.
+    const isStillEditing = target => editTarget.current === target
+    // The row this save is working on; replaced by the current one after a conflict.
+    let editing = editAtt
+    const showIfStillEditing = (target, message) => { if (isStillEditing(target)) setEditError(message) }
+
+    // The save was refused because the document changed since it was opened: read it as it is now.
+    const reviewChangedDocument = async (target, mayRetryQuietly) => {
+      let current
+      try {
+        const response = await attachmentApi.get(target.id)
+        current = response.data?.attachment || response.data
+      } catch (readError) {
+        const isGone = readError.response?.status === HTTP_NOT_FOUND
+        if (isGone) setAttachments((prev) => prev.filter((x) => x.id !== target.id))
+        showIfStillEditing(target, isGone ? t('documents.editGone') : t('documents.saveError'))
+        return
+      }
+      setAttachments((prev) => prev.map((x) => (x.id === target.id ? { ...x, ...current } : x)))
+      if (!isStillEditing(target)) return
+      editTarget.current = current
+      editing = current
+      setEditAtt(current)
+      // A finished scan changes the version and none of these fields: nothing was typed over.
+      const onlyTheVersionChanged = sameDetails(editableDetails(current), editableDetails(target))
+      if (onlyTheVersionChanged && mayRetryQuietly) {
+        await submit(current, false)
+        return
+      }
+      setEditConflict(current)
+    }
+
+    const submit = async (target, mayRetryQuietly) => {
+      try {
+        const res = await attachmentApi.update(target.id, {
+          description: editForm.description || null,
+          category: editForm.category || null,
+          expires_at: editForm.expires_at || null,   // '' clears it (backend re-arms sentinel)
+        }, { ...mutationOptions(target), _handlesConflict: true })
+        const updated = res.data?.attachment || res.data
+        setAttachments((prev) => prev.map((x) => (x.id === target.id ? { ...x, ...updated } : x)))
+        // While searching, an edit can move the file into or out of the matches.
+        if (searching) setListRefresh(n => n + 1)
+        if (isStillEditing(target)) closeEdit()
+      } catch (saveError) {
+        const isConflict = saveError.response?.data?.code === REVISION_CONFLICT_CODE
+        if (isConflict) await reviewChangedDocument(target, mayRetryQuietly)
+        else showIfStillEditing(target, t('documents.saveError') || 'Could not save — please try again')
+      }
+    }
+
     setEditSaving(true)
     setEditError('')
-    try {
-      const res = await attachmentApi.update(editAtt.id, {
-        description: editForm.description || null,
-        category: editForm.category || null,
-        expires_at: editForm.expires_at || null,   // '' clears it (backend re-arms sentinel)
-      }, mutationOptions(editAtt))
-      const updated = res.data?.attachment || res.data
-      setAttachments((prev) => prev.map((x) => (x.id === editAtt.id ? { ...x, ...updated } : x)))
-      setEditAtt(null)
-    } catch {
-      setEditError(t('documents.saveError') || 'Could not save — please try again')
-    } finally {
-      setEditSaving(false)
-    }
-  }, [editAtt, editForm, t])
+    setEditConflict(null)
+    await submit(editAtt, true)
+    if (isStillEditing(editing)) setEditSaving(false)
+  }, [editAtt, editForm, t, closeEdit, searching])
 
   // Load vehicle metadata once
   useEffect(() => {
@@ -246,9 +334,10 @@ function VehicleDocumentsPage({ vehicleId }) {
   useEffect(() => {
     if (!openId) return
     let active = true
+    const selectionsAtStart = manualSelections.current
 
     attachmentApi.get(openId).then(res => {
-      if (!active) return
+      if (!active || manualSelections.current !== selectionsAtStart) return
       const att = res.data
       // Safety: only open if the attachment actually belongs to this vehicle
       if (att && att.vehicle_id === parseInt(vehicleId, 10)) {
@@ -276,67 +365,78 @@ function VehicleDocumentsPage({ vehicleId }) {
     const v = e.target.value
     setQuery(v)
     clearTimeout(timerRef.current)
-    timerRef.current = setTimeout(() => {
-      setDebouncedQ(v.trim())
-      setPage(1)
-      setAttachments([])
-    }, 300)
+    // Only a changed search reads the list again, and that read replaces it: a space added or a search
+    // cleared before it ran left the list empty beside a count of matches (FIX-070).
+    timerRef.current = setTimeout(() => setDebouncedQ(v.trim()), 300)
   }
 
   const clearQuery = () => {
     clearTimeout(timerRef.current)
     setQuery('')
     setDebouncedQ('')
-    setPage(1)
-    setAttachments([])
   }
 
-  // Fetch attachments whenever debouncedQ or page changes
-  const fetchAttachments = useCallback(async (pageNum, q) => {
+  // FIX-224: the first window, or what follows the last file shown. "What follows this file" stays
+  // right when files are added or removed meanwhile; a numbered page repeats one and skips another.
+  const fetchAttachments = useCallback(async (afterId, q) => {
     const request = ++latestRequest.current
+    const res = await attachmentApi.getAll({
+      vehicleId,
+      q: q.length >= MIN_SEARCH_LENGTH ? q : undefined,
+      afterId: afterId ?? undefined,
+      perPage: PER_PAGE,
+    })
+    if (request !== latestRequest.current) return
+    const data = res.data
+    if (afterId) {
+      setAttachments(prev => [...prev, ...data.attachments.filter(added => !prev.some(shown => shown.id === added.id))])
+    } else {
+      setAttachments(data.attachments)
+    }
+    setTotal(data.total)
+    setHasMore(data.has_more)
+  }, [vehicleId])
+
+  const loadFirstWindow = useCallback(async () => {
+    const request = latestRequest.current + 1
     try {
-      const res = await attachmentApi.getAll({
-        vehicleId,
-        q: q.length >= 2 ? q : undefined,
-        page: pageNum,
-        perPage: PER_PAGE,
-      })
-      if (request !== latestRequest.current) return
-      const data = res.data
-      setPage(pageNum)
-      if (pageNum === 1) {
-        setAttachments(data.attachments)
-      } else {
-        setAttachments(prev => [...prev, ...data.attachments])
-      }
-      setTotal(data.total)
-      setHasMore(pageNum < data.pages)
+      await fetchAttachments(null, debouncedQ)
     } catch {
       if (request === latestRequest.current) setError(t('vehicleDocuments.loadError') || 'Failed to load documents')
     }
-  }, [vehicleId, t])
+  }, [fetchAttachments, debouncedQ, t])
 
-  // New links can shift page boundaries. Refresh page one of the same query
-  // and ignore any older page that arrives after the refresh.
+  // New links can shift what belongs in the list. Read the first window of the same query again
+  // and ignore any older answer that arrives after it.
   useEffect(() => {
     let active = true
     setLoadingMore(false)
+    setLoadMoreFailed(false)
     setLoading(true)
     setError('')
-    fetchAttachments(1, debouncedQ).finally(() => { if (active) setLoading(false) })
+    loadFirstWindow().finally(() => { if (active) setLoading(false) })
     return () => { active = false }
-  }, [debouncedQ, fetchAttachments, linksRefresh, uploadRefresh])
+  }, [loadFirstWindow, linksRefresh, listRefresh])
 
-  // Load more (pagination)
+  // A failed continuation leaves the files already shown and the button, which is the retry.
   const loadMore = async () => {
-    const nextPage = page + 1
+    const lastShown = attachments[attachments.length - 1]
+    const request = latestRequest.current + 1
     setLoadingMore(true)
-    await fetchAttachments(nextPage, debouncedQ)
+    setLoadMoreFailed(false)
+    try {
+      await fetchAttachments(lastShown.id, debouncedQ)
+    } catch (loadError) {
+      const lastShownIsGone = loadError.response?.data?.code === LIST_ANCHOR_GONE_CODE
+      if (lastShownIsGone) await loadFirstWindow()
+      else if (request === latestRequest.current) setLoadMoreFailed(true)
+    }
     setLoadingMore(false)
   }
 
   // Open viewer
   const openViewer = (attachment, showOcr = false) => {
+    manualSelections.current += 1
     setViewerAttachments([attachment])
     setViewerIndex(0)
     setViewerShowOcr(showOcr)
@@ -361,7 +461,6 @@ function VehicleDocumentsPage({ vehicleId }) {
   ]
   const ALLOWED_EXT = /\.(jpe?g|png|gif|webp|heic|heif|pdf|docx?|xlsx?|od[tsp])$/i
   const MAX_FILE_SIZE = 10 * 1024 * 1024  // 10 MB
-  const UPLOAD_CATEGORIES = ['receipt', 'invoice', 'insurance', 'registration', 'maintenance', 'warranty', 'photo', 'document', 'other']
 
   const handleFileSelect = (file) => {
     if (!file) return
@@ -407,7 +506,7 @@ function VehicleDocumentsPage({ vehicleId }) {
       // The upload may not match a previous search. Show it immediately,
       // including its review action while recognition is still pending.
       clearQuery()
-      setUploadRefresh(n => n + 1)
+      setListRefresh(n => n + 1)
       setUploadedScanId((attachment?.is_image || attachment?.is_pdf) && ocrStatus === 'pending' ? attachment.id : null)
     } catch {
       setUploadError(t('vehicleDocuments.uploadError') || 'Upload failed. Please try again.')
@@ -454,7 +553,6 @@ function VehicleDocumentsPage({ vehicleId }) {
     return `${(bytes / 1048576).toFixed(1)} MB`
   }
 
-  const isSearching = debouncedQ.length >= 2
   const noResults = !loading && attachments.length === 0
 
   return (
@@ -521,7 +619,7 @@ function VehicleDocumentsPage({ vehicleId }) {
               </button>
             )}
           </div>
-          {isSearching && !loading && (
+          {searching && !loading && (
             <p className="text-xs text-(--color-text-muted) mt-1.5 px-1">
               {total === 0
                 ? (t('vehicleDocuments.noResults') || 'No documents match your search')
@@ -589,8 +687,8 @@ function VehicleDocumentsPage({ vehicleId }) {
                 onChange={e => setUploadCategory(e.target.value)}
                 className="w-full px-3 py-2 bg-(--color-bg-tertiary) border border-(--color-border) rounded-lg text-sm text-(--color-text-primary) outline-hidden focus:border-(--color-accent) transition-colors"
               >
-                {['receipt', 'invoice', 'insurance', 'registration', 'maintenance', 'warranty', 'photo', 'document', 'other'].map(cat => (
-                  <option key={cat} value={cat}>{cat.charAt(0).toUpperCase() + cat.slice(1)}</option>
+                {UPLOAD_CATEGORIES.map(category => (
+                  <option key={category} value={category}>{t(categoryLabelKey(category))}</option>
                 ))}
               </select>
             </div>
@@ -656,16 +754,16 @@ function VehicleDocumentsPage({ vehicleId }) {
           <div className="flex flex-col items-center justify-center py-16 text-center gap-3">
             {Icons.emptyBox}
             <p className="text-sm font-medium text-(--color-text-secondary)">
-              {isSearching
+              {searching
                 ? (t('vehicleDocuments.noResults') || 'No documents match your search')
                 : (t('vehicleDocuments.empty') || 'No documents yet')}
             </p>
-            {!isSearching && (
+            {!searching && (
               <p className="text-xs text-(--color-text-muted) max-w-xs">
                 {t('vehicleDocuments.emptyHint') || 'Attach receipts and invoices to fuel, service, and repair entries to see them here.'}
               </p>
             )}
-            {isSearching && (
+            {searching && (
               <button
                 onClick={clearQuery}
                 className="btn btn-sm mt-1"
@@ -783,6 +881,7 @@ function VehicleDocumentsPage({ vehicleId }) {
             {/* Load more */}
             {hasMore && (
               <div className="pt-2 pb-4 text-center">
+                {loadMoreFailed && <p role="alert" className="text-xs text-red-500 mb-2">{t('vehicleDocuments.loadMoreError')}</p>}
                 <button
                   onClick={loadMore}
                   disabled={loadingMore}
@@ -801,7 +900,7 @@ function VehicleDocumentsPage({ vehicleId }) {
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 p-0 sm:p-4"
           role="dialog" aria-modal="true"
-          onClick={() => !editSaving && setEditAtt(null)}
+          onClick={() => !editSaving && !editIsDirty && closeEdit()}
         >
           <div
             className="w-full sm:max-w-md bg-(--color-bg-card) rounded-t-2xl sm:rounded-2xl border border-(--color-border) p-4 space-y-4"
@@ -809,7 +908,7 @@ function VehicleDocumentsPage({ vehicleId }) {
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold">{t('documents.editDetails') || 'Edit details'}</h3>
-              <button type="button" onClick={() => setEditAtt(null)} className="btn-icon" aria-label={t('common.close') || 'Close'}>
+              <button type="button" onClick={closeEdit} className="btn-icon" aria-label={t('common.close') || 'Close'}>
                 {Icons.close}
               </button>
             </div>
@@ -824,10 +923,9 @@ function VehicleDocumentsPage({ vehicleId }) {
                 onChange={(e) => setEditForm((f) => ({ ...f, category: e.target.value }))}
                 className="input"
               >
-                <option value="receipt">{t('documents.categoryReceipt') || 'Receipt'}</option>
-                <option value="document">{t('documents.categoryDocument') || 'Document'}</option>
-                <option value="photo">{t('documents.categoryPhoto') || 'Photo'}</option>
-                <option value="manual">{t('documents.categoryManual') || 'Manual'}</option>
+                {categoryChoices(editAtt?.category ?? NO_CATEGORY).map(category => (
+                  <option key={category} value={category}>{t(categoryLabelKey(category))}</option>
+                ))}
               </select>
             </div>
 
@@ -870,9 +968,17 @@ function VehicleDocumentsPage({ vehicleId }) {
             </div>
 
             {editError && <p className="text-xs text-red-500">{editError}</p>}
+            {editConflict && (
+              <div role="alert" className="text-xs text-red-500 space-y-1">
+                <p>{t('documents.changedElsewhere')}</p>
+                {savedDifferences(editConflict, editForm, t).map(({ label, value }) => (
+                  <p key={label}>{label}: {value}</p>
+                ))}
+              </div>
+            )}
 
             <div className="flex gap-2 pt-1">
-              <button type="button" onClick={() => setEditAtt(null)} disabled={editSaving} className="btn btn-secondary flex-1">
+              <button type="button" onClick={closeEdit} disabled={editSaving} className="btn btn-secondary flex-1">
                 {t('common.cancel') || 'Cancel'}
               </button>
               <button type="button" onClick={saveEdit} disabled={editSaving} className="btn btn-primary flex-1">

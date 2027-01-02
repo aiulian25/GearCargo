@@ -18,8 +18,13 @@ as `docker exec <container> curl …` or the CI boot gate. Every other caller,
 traffic through a reverse proxy on the same host included, gets only
 `{"ready": …, "status": …}` with the same HTTP status.
 
-The CI boot gate checks this endpoint after migrations. Configure external
-load balancers to require HTTP 200 here; keep their restart/liveness check on
+The CI boot gate checks this endpoint after migrations, and `setup.sh` waits
+for it before reporting success: if the app is not ready in time, or its
+container is missing, the installer exits with an error so a wrapper script
+stops there. Older installers report success on Docker's `healthy` alone;
+keep an independent readiness check in any automation that runs them.
+
+Configure external load balancers to require HTTP 200 here; keep their restart/liveness check on
 `/health/live`. Docker Compose has only one health check, so its `healthy` status
 alone is **not** a traffic-readiness guarantee.
 

@@ -170,7 +170,7 @@ function FuelRow({ entry, vehicle, showVehicle }) {
             {pending ? t('electricReview.review') : entry.liters != null
               ? litersToDisplayVolume(entry.liters, user).toFixed(2) + ' ' + volumeUnitLabel(user, t) : NO_VALUE}
           </p>
-          {!pending && entry.is_full_tank && (
+          {!pending && entry.full_tank && (
             <span className="badge badge-sm bg-green-500/10 text-green-500">{t('fleetLog.fullTank')}</span>
           )}
         </div>

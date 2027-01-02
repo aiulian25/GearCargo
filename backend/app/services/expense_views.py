@@ -79,7 +79,9 @@ def detail_page(vehicle, user, category, start, end, page=1, per_page=20, scope=
         query = query.order_by(model.date.desc(), model.id.desc())
     if category == 'insurance':
         query = query.options(selectinload(InsurancePolicy.document))
-    elif not task:
+    elif task:
+        query = query.options(selectinload(model.documents))
+    else:
         query = query.options(selectinload(model.attachments))
     result = query.paginate(page=page, per_page=per_page, error_out=False)
     is_fuel = category == 'fuel'
@@ -93,6 +95,13 @@ def detail_page(vehicle, user, category, start, end, page=1, per_page=20, scope=
         data = record.to_dict()
         if is_fuel:
             data['measurement_status'] = fuel_statuses.get(record.id)
+        if task:
+            # The delete dialog offers to remove a task's documents only when it knows of them; task rows
+            # carried none, so the choice never appeared (FIX-213). A reminder kept by its service is
+            # dismissed, not deleted, and keeps its documents whatever is chosen (FIX-069 is open).
+            data['attachments'] = [document.to_dict() for document in record.documents]
+            data['keeps_documents_on_delete'] = bool(getattr(record, 'maintenance_component', None)
+                                                     and getattr(record, 'source_service_id', None))
         rows = []
         if category == 'insurance':
             rows = [Expense(d, category, money(record.premium), record.currency, record)

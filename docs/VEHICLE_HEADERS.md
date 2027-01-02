@@ -4,15 +4,22 @@
 
 Use [`vehicleApi.getHeader(id)`](../frontend/src/services/api.js) for `GET /api/vehicles/{id}?view=header`. The [route](../backend/app/routes/vehicles.py) reads a single vehicle owned by the signed-in account. An archived vehicle remains readable. Missing vehicles and vehicles belonging to another account both return the same 404 as the full request.
 
-The response is a flat object. These twelve fields share a [serializer](../backend/app/models/vehicle.py) with the full response.
+The response is a flat object of fifteen fields, the same for active and archived vehicles. Thirteen share a [serializer](../backend/app/models/vehicle.py) (`to_header_dict`) with the full response:
 
 | Purpose | Fields | Meaning |
 | --- | --- | --- |
 | Identity | `id`, `revision` | Vehicle ID and current record revision |
 | Display | `name`, `full_name`, `year`, `make`, `model`, `license_plate` | Friendly name, derived name and the individual parts used by existing screens. The derived name joins the available year, make and model and falls back to the friendly name. |
+| Energy | `fuel_type` | Stored fuel type, which decides the fuel or charging forms a page offers |
 | Status | `archived`, `archived_at` | Archive flag and UTC timestamp or null |
 | Odometer | `current_mileage`, `distance_unit` | Stored reading and unit, including `mi`, `miles`, `km`, null and unrecognized legacy values. No conversion is performed. |
+
+The [route](../backend/app/routes/vehicles.py) adds two capability flags, which the full response carries too:
+
+| Purpose | Fields | Meaning |
+| --- | --- | --- |
 | Task form | `task_options_version` | Version 1 enables [estimates and due-date reminders](VEHICLE_INSPECTIONS.md#estimates-and-reminders) without another request. |
+| Charging | `charging_writes_enabled` | Whether this server accepts charging records now (`CHARGING_WRITES_ENABLED`); false during a mixed-version rollout. |
 
 The header skips statistics, photo signing, thumbnail lookups and the edit-only distance lock. Both `vehicleApi.get(id)` and `vehicleApi.getById(id)` continue to request the full record. A missing `distance_unit_locked` in a header gives no information about whether an edit is allowed.
 

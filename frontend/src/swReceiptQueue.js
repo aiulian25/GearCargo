@@ -50,6 +50,11 @@ export async function commitReceiptExpense({ accountQueue, request, receipt, sta
   ])
 }
 
+// The server's side of FIX-264: its answer when a parent is not the acknowledged one, and how it
+// says that it checks at all.
+const PARENT_CHANGED_CODE = 'RECEIPT_PARENT_CHANGED'
+const PARENT_CHECK_FIELD = 'link_checks_parent_revision'
+
 // Runs under the same worker/IDB lock as parent replay. Neither upload nor link
 // removes the Blob until the final link is acknowledged by the server.
 export function createReceiptQueue({ store, getState, getIdentity, fetchFn, origin, notifyReceipt, now = Date.now }) {
@@ -80,6 +85,9 @@ export function createReceiptQueue({ store, getState, getIdentity, fetchFn, orig
       // OCR may have advanced this upload's revision. On explicit retry,
       // re-read the same unlinked file, retaining the original charge guard.
       await patch(row, { status: 'mutation_conflict', error: result.error })
+    } else if (result.error.code === PARENT_CHANGED_CODE) {
+      // The parent was edited or replaced since it was acknowledged. Keep the file and ask.
+      await patch(row, { status: 'parent_conflict', error: result.error })
     } else if (row.resource === 'charging' && req.method === 'PUT' &&
         (result.status === 'mutation_conflict' || result.error.httpStatus === 404)) {
       await patch(row, { status: 'parent_conflict', error: result.error })
@@ -110,7 +118,8 @@ export function createReceiptQueue({ store, getState, getIdentity, fetchFn, orig
             await patch(row, { status: 'sign_in_required' }); continue
           }
           const charging = row.resource === 'charging'
-          if (charging && (!Number.isSafeInteger(row.parentRevision) || row.parentRevision < 1)) {
+          // A draft queued before revisions were recorded has no proof of its parent: a person reviews it.
+          if (!Number.isSafeInteger(row.parentRevision) || row.parentRevision < 1) {
             await patch(row, { status: 'parent_conflict' }); continue
           }
           if (!row.attachmentId) {
@@ -127,7 +136,11 @@ export function createReceiptQueue({ store, getState, getIdentity, fetchFn, orig
             }
             await patch(row, { attachmentId: id, ...(charging && { uploadFilename: uploaded.attachment.filename }) })
           }
-          if (!row.linkRevision) {
+          // The budget is for starting requests, and one receipt has up to three of them. Each
+          // finished stage is already saved on the draft, so stopping here loses nothing: the
+          // draft stays ready and the next replay continues from this stage (FIX-268).
+          if (now() >= deadline) break
+          if (!row.linkRevision || (!charging && !row.parentChecked)) {
             const response = await fetchFn(request(row, `/api/attachments/${row.attachmentId}`, 'GET'))
             if (!response.ok) { await outcome(row, request(row, `/api/attachments/${row.attachmentId}`, 'GET'), response); continue }
             const attachment = await response.json()
@@ -140,8 +153,13 @@ export function createReceiptQueue({ store, getState, getIdentity, fetchFn, orig
               await patch(row, { status: 'parent_conflict' }); continue
             }
             if (!Number.isSafeInteger(attachment.revision) || attachment.revision < 1) throw new Error('Missing attachment revision')
-            await patch(row, { linkRevision: attachment.revision })
+            // A server that does not check the parent's revision would link to whatever has that number now.
+            if (!charging && attachment[PARENT_CHECK_FIELD] !== true) {
+              await patch(row, { status: 'parent_conflict' }); continue
+            }
+            await patch(row, { linkRevision: attachment.revision, parentChecked: true })
           }
+          if (now() >= deadline) break
           if ((await getState()).revision !== state.revision) { await patch(row, { status: 'identity_changed' }); continue }
           if (charging) {
             const target = { vehicleId: row.vehicleId, id: row.parentId }
@@ -157,9 +175,12 @@ export function createReceiptQueue({ store, getState, getIdentity, fetchFn, orig
             await notifyReceipt?.('linked', row)
             continue
           }
-          const payload = row.resource === 'insurance'
-            ? { insurance_id: row.parentId, category: 'insurance_document' }
-            : { entry_id: row.parentId, category: 'receipt' }
+          const payload = {
+            ...(row.resource === 'insurance'
+              ? { insurance_id: row.parentId, category: 'insurance_document' }
+              : { entry_id: row.parentId, category: 'receipt' }),
+            parent_revision: row.parentRevision,
+          }
           const linked = await outcome(row, request(row, `/api/attachments/${row.attachmentId}`, 'PUT', JSON.stringify(payload), row.linkKey, row.linkRevision))
           if (linked) {
             const attachment = linked.attachment

@@ -288,3 +288,78 @@ def test_reverting_expense_does_not_revive_old_allocations(client,user,auth_head
     for batch in (first,second):
         row=detail(client,user,auth_headers,batch['id'])['transactions'][0]
         assert row['status']=='needs_review' and row['allocated']=='0.00'
+
+
+# FIX-201: the batch list reads summaries, never the transactions inside the batches.
+@pytest.mark.parametrize('count, shown, more', [(0, 0, False), (1, 1, False), (50, 50, False), (51, 50, True)])
+def test_the_batch_list_reads_only_summaries(client, user, auth_headers, count, shown, more):
+    from sqlalchemy import event
+    owner_id = user.id
+    headers = auth_headers(owner_id)
+    for number in range(count):
+        batch = StatementBatch(user_id=owner_id, name=f'Statement {number}', source_key=f'{number:064d}',
+                               selection_hash='0' * 64)
+        db.session.add(batch)
+        db.session.flush()
+        db.session.add(StatementTransaction(user_id=owner_id, batch_id=batch.id, row_number=1, fingerprint=f'{number:064x}',
+                                            date=date(2026, 10, 1), amount='1.00', currency='GBP'))
+    db.session.commit()
+    db.session.remove()
+    statements = []
+    collect = lambda conn, cursor, statement, *rest: statements.append(statement)
+    event.listen(db.engine, 'before_cursor_execute', collect)
+    try:
+        answer = client.get('/api/reconciliation', headers=headers).json
+    finally:
+        event.remove(db.engine, 'before_cursor_execute', collect)
+
+    assert len(answer['batches']) == shown and answer['more'] is more
+    assert [batch['name'] for batch in answer['batches']] == [f'Statement {number}' for number in range(count - 1, count - 1 - shown, -1)]
+    assert all(set(batch) == {'id', 'revision', 'status', 'name'} for batch in answer['batches'])
+    assert not [statement for statement in statements if 'statement_transactions' in statement or 'statement_matches' in statement]
+
+
+# FIX-202: one candidate page costs the same few reads whether it shows one entry or fifty.
+def _candidate_reads(client, user_id, headers, batch):
+    from sqlalchemy import event
+    db.session.remove()
+    statements = []
+    collect = lambda conn, cursor, statement, *rest: statements.append(statement)
+    event.listen(db.engine, 'before_cursor_execute', collect)
+    try:
+        answer = client.get(f'/api/reconciliation/{batch["id"]}/rows/{batch["transactions"][0]["id"]}/candidates', headers=headers)
+    finally:
+        event.remove(db.engine, 'before_cursor_execute', collect)
+    assert answer.status_code == 200, answer.json
+    return answer.json['candidates'], len([statement for statement in statements if statement.lstrip().upper().startswith('SELECT')])
+
+
+def test_candidate_reads_do_not_grow_with_the_page(client, user, auth_headers, expenses):
+    from app.models import Attachment, FuelEntry, RepairEntry
+    owner_id, vehicle_id = user.id, expenses[0].vehicle_id
+    headers = auth_headers(owner_id)
+    batch = create(client, user, auth_headers)
+    assert match(client, user, auth_headers, batch, 0, [(expenses[0], '40.00')]).status_code == 200
+    other = create(client, user, auth_headers, dict(name='November', source_key='b' * 64, rows=[
+        dict(row_number=1, date='2026-10-01', amount='30.00', currency='GBP', vendor='Garage')]))
+    few, few_reads = _candidate_reads(client, owner_id, headers, other)
+
+    fuel = FuelEntry(user_id=owner_id, vehicle_id=vehicle_id, date=date(2026, 10, 1), title='Fuel invoice', amount=1,
+                     total_price=30, currency='GBP', liters=15, price_per_liter=2, station='Garage')
+    repair = RepairEntry(user_id=owner_id, vehicle_id=vehicle_id, date=date(2026, 10, 2), title='Repair invoice', amount=25,
+                         currency='GBP')
+    db.session.add_all([fuel, repair, *[ServiceEntry(user_id=owner_id, vehicle_id=vehicle_id, date=date(2026, 10, 1),
+                        title=f'Small {number}', amount=4, currency='GBP', service_type='inspection') for number in range(44)]])
+    db.session.flush()
+    db.session.add(Attachment(user_id=owner_id, vehicle_id=vehicle_id, entry_id=fuel.id, filename='fuel.pdf', filepath='fuel.pdf'))
+    db.session.commit()
+    many, many_reads = _candidate_reads(client, owner_id, headers, other)
+
+    assert len(few) == 2 and len(many) == 48
+    # One more read per entry kind on the page (fuel and repair join the services), none per entry.
+    assert many_reads == few_reads + 2
+    by_title = {candidate['title']: candidate for candidate in many}
+    assert by_title['Invoice 0']['available'] == '0.00'
+    assert by_title['Fuel invoice']['amount'] == '30.00' and by_title['Fuel invoice']['vendor_match']
+    assert [document['filename'] for document in by_title['Fuel invoice']['attachments']] == ['fuel.pdf']
+    assert by_title['Repair invoice']['attachments'] == []

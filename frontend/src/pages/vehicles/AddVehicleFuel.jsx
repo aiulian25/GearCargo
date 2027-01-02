@@ -16,11 +16,12 @@ import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import { useAuth } from '../../contexts/AuthContext'
 import {
   normalizeDistanceUnit, litersToDisplayVolume,
-  pricePerLiterToDisplay, volumeUnitLabel, fuelFormPayload, editedFuelTotal,
+  pricePerLiterToDisplay, volumeUnitLabel, fuelFormPayload, editedFuelTotal, fuelInputsAsSaved, sameFuelTotal,
 } from '../../utils/fuelEconomy'
 import { electricReviewPath, pendingElectric, ODOMETER_HINT_ID, announceFuelWarnings, belowLatestReadingHint } from '../../utils/fuelMeasurement'
 import ReceiptUpload from '../../components/ReceiptUpload'
 import ScanReceiptBanner from '../../components/ui/ScanReceiptBanner'
+import { hasStatedAmount } from '../../utils/statedAmount'
 
 // SVG Icons
 const Icons = {
@@ -87,7 +88,7 @@ function FuelForm({ vehicleId, editId, vehicle, entry, mutation, prefill, owner,
     station_name: entry.station || '',
     notes: entry.notes || '',
   } : null)
-  const { register, handleSubmit, watch, setValue, formState: { errors, isDirty } } = useForm({
+  const { register, handleSubmit, watch, setValue, getValues, formState: { errors, isDirty } } = useForm({
     defaultValues: initialValues ?? {
       date: prefill?.date || localDate(),
       mileage: receipt ? '' : vehicle.current_mileage || '',
@@ -109,12 +110,25 @@ function FuelForm({ vehicleId, editId, vehicle, entry, mutation, prefill, owner,
   const money = amount => amount.toLocaleString(language, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
   
   // Opening an edit must not replace stored totals with rounded display math.
+  // The total this form last calculated itself, to tell it from a bill that was saved or typed.
+  const calculatedTotal = useRef(null)
   useEffect(() => {
-    if (receipt) return
-    const total = editedFuelTotal({ liters, price_per_liter: pricePerLiter }, user,
-      initialValues, entry)
-    if (total != null) setValue('total_cost', total)
-  }, [liters, pricePerLiter, setValue, initialValues, entry, user, receipt])
+    if (receipt || hasStatedAmount(prefill)) return
+    const inputs = { liters, price_per_liter: pricePerLiter }
+    const total = editedFuelTotal(inputs, user, initialValues, entry)
+    if (total != null) {
+      calculatedTotal.current = total
+      setValue('total_cost', total)
+      return
+    }
+    // FIX-186: quantity and price are back at their saved values, so the saved bill is the bill again.
+    // It may differ from their product (a discount, a rounded pump price). A total typed since is kept.
+    const showsOwnCalculation = calculatedTotal.current !== null &&
+      sameFuelTotal(getValues('total_cost'), calculatedTotal.current)
+    if (!fuelInputsAsSaved(inputs, initialValues) || !showsOwnCalculation) return
+    calculatedTotal.current = null
+    setValue('total_cost', initialValues.total_cost)
+  }, [liters, pricePerLiter, setValue, getValues, initialValues, entry, user, receipt, prefill])
 
   const changed = Boolean(isDirty || receiptFile || (uploadedAttachmentId && !receipt))
   const markSaved = useUnsavedChanges(changed || prefill)

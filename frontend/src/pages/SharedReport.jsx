@@ -20,15 +20,24 @@ const CAT_COLOR = {
   tax: '#f43f5e', parking: '#a855f7', insurance: '#10b981',
 }
 
+// What the link itself says about its state; any other failure is temporary.
+const LINK_STATES = {
+  invalid: 'sharedReport.invalid', expired: 'sharedReport.expired',
+  revoked: 'sharedReport.revoked', not_started: 'sharedReport.notStarted',
+}
+const TEMPORARY_FAILURE_KEY = 'sharedReport.temporarilyUnavailable'
+
 export default function SharedReport() {
   const { formatDateShort } = useDateFormat()
   const { token } = useParams()
   const { t } = useTranslation()
   const { formatCurrency } = useCurrency()
   const [state, setState] = useState({ loading: true, data: null, error: null, status: null })
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
     let active = true
+    setState({ loading: true, data: null, error: null, status: null })
     reportsApi.getSharedReport(token)
       .then((res) => { if (active) setState({ loading: false, data: res.data, error: null, status: null }) })
       .catch((err) => {
@@ -37,7 +46,7 @@ export default function SharedReport() {
         setState({ loading: false, data: null, error: true, status })
       })
     return () => { active = false }
-  }, [token])
+  }, [token, attempt])
 
   const fmtDate = iso => iso ? formatDateShort(iso) : ''
 
@@ -59,17 +68,18 @@ export default function SharedReport() {
   }
 
   if (state.error) {
-    const msg = state.status === 'expired'
-      ? (t('sharedReport.expired') || 'This report link has expired.')
-      : state.status === 'revoked'
-        ? (t('sharedReport.revoked') || 'This report link has been revoked by its owner.')
-        : (t('sharedReport.invalid') || 'This report link is invalid or no longer available.')
+    // A read that failed for the server's reasons leaves the link valid: say so and offer Retry (FIX-282).
+    const temporary = !LINK_STATES[state.status]
+    const msg = t(temporary ? TEMPORARY_FAILURE_KEY : LINK_STATES[state.status])
     return (
       <Shell>
         <div className="flex flex-col items-center justify-center text-center min-h-[60vh] gap-3">
           <div className="w-16 h-16 rounded-2xl bg-(--color-bg-secondary) flex items-center justify-center text-3xl" aria-hidden="true">🔒</div>
           <h1 className="text-lg font-semibold">{t('sharedReport.unavailableTitle') || 'Report unavailable'}</h1>
           <p className="text-sm text-(--color-text-secondary) max-w-xs">{msg}</p>
+          {temporary && (
+            <button type="button" className="btn btn-secondary" onClick={() => setAttempt(value => value + 1)}>{t('common.retry')}</button>
+          )}
         </div>
       </Shell>
     )
@@ -136,15 +146,22 @@ export default function SharedReport() {
         </div>
       )}
 
-      {/* PDF download */}
-      <div className="mb-4"><ReportSharePrivacyNotice /></div>
-      <a
-        href={reportsApi.sharedPdfUrl(token)}
-        className="btn-primary w-full flex items-center justify-center gap-2"
-        target="_blank" rel="noopener noreferrer"
-      >
-        {t('sharedReport.downloadPdf') || 'Download PDF'}
-      </a>
+      {/* PDF download. A link to all vehicles covers the ones active now; with none there is no PDF
+          to download, so the page says so instead of offering a download that fails (FIX-272). */}
+      {d.vehicles?.length > 0 ? (
+        <>
+          <div className="mb-4"><ReportSharePrivacyNotice /></div>
+          <a
+            href={reportsApi.sharedPdfUrl(token)}
+            className="btn-primary w-full flex items-center justify-center gap-2"
+            target="_blank" rel="noopener noreferrer"
+          >
+            {t('sharedReport.downloadPdf') || 'Download PDF'}
+          </a>
+        </>
+      ) : (
+        <p role="status" className="text-sm text-(--color-text-muted) text-center">{t('sharedReport.noVehicles')}</p>
+      )}
 
       <p className="text-2xs text-(--color-text-muted) text-center mt-4">
         {d.expires_at

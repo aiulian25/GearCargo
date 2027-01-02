@@ -16,21 +16,23 @@ export default function Vehicles() {
   const { t } = useTranslation()
   const [vehicles, setVehicles] = useState([])
   const [isLoading, setIsLoading] = useState(true)
-  
+  // A failed read is not an empty garage: it says so and offers Retry (FIX-086).
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [attempt, setAttempt] = useState(0)
+
   useEffect(() => {
-    const fetchVehicles = async () => {
-      try {
-        const response = await vehicleApi.getAll()
-        setVehicles(response.data.vehicles || [])
-      } catch (error) {
+    let active = true
+    setIsLoading(true)
+    setLoadFailed(false)
+    vehicleApi.getAll()
+      .then(response => { if (active) setVehicles(response.data.vehicles || []) })
+      .catch(error => {
         console.error('Failed to fetch vehicles:', error)
-      } finally {
-        setIsLoading(false)
-      }
-    }
-    
-    fetchVehicles()
-  }, [])
+        if (active) setLoadFailed(true)
+      })
+      .finally(() => { if (active) setIsLoading(false) })
+    return () => { active = false }
+  }, [attempt])
   
   if (isLoading) {
     return (
@@ -67,7 +69,12 @@ export default function Vehicles() {
       )}
 
       {/* Vehicle List */}
-      {vehicles.length === 0 ? (
+      {loadFailed ? (
+        <div className="card p-4">
+          <p role="alert">{t('empty.vehiclesLoadError')}</p>
+          <button className="btn btn-secondary mt-2" onClick={() => setAttempt(value => value + 1)}>{t('common.retry')}</button>
+        </div>
+      ) : vehicles.length === 0 ? (
         <EmptyState
           icon="directions_car"
           title={t('empty.vehiclesTitle') || 'No vehicles yet'}

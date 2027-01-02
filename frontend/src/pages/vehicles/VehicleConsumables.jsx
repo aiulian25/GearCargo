@@ -1,3 +1,4 @@
+import { normalizeDistanceUnit } from '../../utils/fuelEconomy'
 import { privateNavigationState } from '../../utils/privateNavigation'
 import { mutationOptions } from '../../utils/mutationProtocol'
 import { useState, useEffect } from 'react'
@@ -11,6 +12,9 @@ import { Skeleton, SkeletonList } from '../../components/ui/Skeleton'
 import EmptyState from '../../components/ui/EmptyState'
 import { useConfirm } from '../../components/ui/ConfirmDialog'
 import { documentsChoice, deleteRequestConfig } from '../../utils/expenseDocuments'
+import ExpensePagination from '../../components/ui/ExpensePagination'
+
+const FIRST_PAGE = 1
 
 const Icons = {
   back: (
@@ -65,15 +69,21 @@ function VehicleConsumablesPage({ id }) {
   const [vehicleError, setVehicleError] = useState(false)
   const [entriesError, setEntriesError] = useState(false)
   const [retry, setRetry] = useState(0)
+  // The list comes a page at a time; without a way on, records past the first page had no route (FIX-083).
+  const [page, setPage] = useState(FIRST_PAGE)
+  const [listPages, setListPages] = useState(null)
+  const [listVersion, setListVersion] = useState(0)
   // The entry supplies both wear and the document count for deletion.
   const refresh = useReceiptRefresh(id, event => event.resource === 'consumables')
 
-  const distanceUnit = vehicle?.distance_unit === 'miles' ? (t('common.miles') || 'mi') : (t('common.km') || 'km')
+  // `mi` is a supported legacy spelling of miles (FIX-088).
+  const distanceUnit = normalizeDistanceUnit(vehicle?.distance_unit) === 'miles' ? (t('common.miles') || 'mi') : (t('common.km') || 'km')
 
   useEffect(() => {
     let active = true
     setVehicle(null)
     setEntries(null)
+    setPage(FIRST_PAGE)
     setVehicleError(false)
     vehicleApi.getHeader(id).then(({ data }) => {
       if (!data) throw new Error('Missing vehicle')
@@ -85,12 +95,19 @@ function VehicleConsumablesPage({ id }) {
   useEffect(() => {
     let active = true
     setEntriesError(false)
-    consumableApi.getByVehicle(id).then(({ data }) => {
+    consumableApi.getByVehicle(id, page).then(({ data }) => {
       if (!Array.isArray(data?.entries)) throw new Error('Missing consumables')
-      if (active) setEntries(data.entries)
+      if (!active) return
+      // The last row of the last page was deleted: step back to the new last page.
+      if (page > data.pages && data.total > 0) {
+        setPage(data.pages)
+        return
+      }
+      setEntries(data.entries)
+      setListPages({ pages: data.pages, total: data.total })
     }).catch(() => { if (active) setEntriesError(true) })
     return () => { active = false }
-  }, [id, retry, refresh])
+  }, [id, retry, refresh, page, listVersion])
 
   const handleDelete = async (entry) => {
     const label = t(`consumableTypes.${entry.consumable_type}`) || entry.consumable_type
@@ -102,6 +119,7 @@ function VehicleConsumablesPage({ id }) {
     try {
       await consumableApi.delete(entry.id, deleteRequestConfig(mutationOptions(entry), answer))
       setEntries((prev) => prev.filter((e) => e.id !== entry.id))
+      setListVersion(version => version + 1)
       toast.success(t('consumables.deleted') || 'Consumable deleted')
     } catch (err) {
       console.error('Delete failed:', err)
@@ -261,6 +279,9 @@ function VehicleConsumablesPage({ id }) {
             )
           })}
         </ul>
+      )}
+      {listPages?.pages > FIRST_PAGE && (
+        <ExpensePagination data={listPages} page={page} onPage={setPage} />
       )}
     </div>
   )

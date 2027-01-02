@@ -15,6 +15,9 @@ import requests
 from requests.adapters import HTTPAdapter
 from icalendar import Calendar, Event, Alarm
 import uuid
+from app.services.calendar_outbox import (
+    OUTCOME_ALREADY_APPLIED, OUTCOME_ALREADY_PENDING, OUTCOME_INELIGIBLE, OUTCOME_NO_DESTINATION, OUTCOME_QUEUED,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -485,6 +488,35 @@ def build_source_for_storage(payload: Dict[str, Any], existing: Optional[Dict[st
 # CALENDAR SERVICE CLASS
 # ============================================================
 
+CALENDAR_UNAVAILABLE = "Selected calendar is unavailable"
+CALENDAR_AMBIGUOUS = "Several calendars have the selected name. Choose the calendar again in Settings."
+
+
+def _calendar_id(calendar) -> str:
+    return str(calendar.id) if hasattr(calendar, 'id') else str(getattr(calendar, 'url', ''))
+
+
+def _calendar_name(calendar) -> str:
+    return str(calendar.name) if hasattr(calendar, 'name') else ''
+
+
+def select_calendar(calendars, requested: str):
+    """The calendar a source names, and None or the reason none can be used.
+
+    Settings stores a calendar's ID. The first calendar whose ID *or* name matched used to win, so
+    another calendar named like the selected ID, listed earlier, received the writes (FIX-256). An
+    exact ID anywhere in the list wins now. A name is accepted only when no ID matches and exactly
+    one calendar has it, which is how a source saved by name before IDs keeps working.
+    """
+    by_id = [calendar for calendar in calendars if _calendar_id(calendar) == requested]
+    if by_id:
+        return by_id[0], None
+    by_name = [calendar for calendar in calendars if _calendar_name(calendar) == requested]
+    if len(by_name) == 1:
+        return by_name[0], None
+    return None, (CALENDAR_AMBIGUOUS if by_name else CALENDAR_UNAVAILABLE)
+
+
 class CalendarService:
     """Service for syncing with CalDAV calendars."""
     
@@ -566,16 +598,9 @@ class CalendarService:
             
             requested_calendar_id = self.source.get('calendar_id')
             if requested_calendar_id:
-                # Try to find specific calendar
-                for cal in calendars:
-                    cal_id = str(cal.id) if hasattr(cal, 'id') else str(getattr(cal, 'url', ''))
-                    cal_name = str(cal.name) if hasattr(cal, 'name') else ''
-                    if requested_calendar_id in {cal_id, cal_name}:
-                        self.calendar = cal
-                        break
-            
-            if requested_calendar_id and not self.calendar:
-                return False, "Selected calendar is unavailable"
+                self.calendar, refusal = select_calendar(calendars, requested_calendar_id)
+                if refusal:
+                    return False, refusal
 
             if not self.calendar and calendars:
                 # Use first available calendar
@@ -613,7 +638,7 @@ class CalendarService:
             calendars = principal.calendars()
             return [
                 {
-                    'id': str(cal.id) if hasattr(cal, 'id') else str(cal.url),
+                    'id': _calendar_id(cal),
                     'name': cal.name if hasattr(cal, 'name') else 'Calendar'
                 }
                 for cal in calendars
@@ -731,6 +756,25 @@ class CalendarService:
 # ENTRY SYNC HELPERS
 # ============================================================
 
+# The calendar has, or will have, the entry.
+SYNC_REACHED = frozenset({OUTCOME_QUEUED, OUTCOME_ALREADY_PENDING, OUTCOME_ALREADY_APPLIED})
+# Work for the calendar exists or was just created.
+SYNC_WAITING = frozenset({OUTCOME_QUEUED, OUTCOME_ALREADY_PENDING})
+SYNC_OUTCOME_MESSAGES = {
+    OUTCOME_QUEUED: 'Calendar change queued',
+    OUTCOME_ALREADY_PENDING: 'Calendar change already waiting to be sent',
+    OUTCOME_ALREADY_APPLIED: 'Calendar already up to date',
+    OUTCOME_NO_DESTINATION: 'No calendar is set up to receive this entry',
+    OUTCOME_INELIGIBLE: 'This entry has no calendar event',
+}
+SYNC_OUTCOME_MESSAGE_KEYS = {
+    OUTCOME_QUEUED: 'calendar.sync.entry_success',
+    OUTCOME_ALREADY_PENDING: 'calendar.sync.entry_pending',
+    OUTCOME_ALREADY_APPLIED: 'calendar.sync.entry_current',
+    OUTCOME_NO_DESTINATION: 'calendar.sync.no_destination',
+    OUTCOME_INELIGIBLE: 'calendar.sync.entry_ineligible',
+}
+
 def sync_entry_to_calendar(user, entry_type: str, entry: Any, action: str = 'create') -> Tuple[bool, str]:
     """
     Sync a vehicle entry to the user's calendar.
@@ -744,11 +788,16 @@ def sync_entry_to_calendar(user, entry_type: str, entry: Any, action: str = 'cre
     Returns:
         Tuple of (success, message)
     """
-    from app.services.calendar_outbox import enqueue
     if entry_type not in ('fuel', 'service', 'repair', 'insurance', 'tax', 'parking', 'reminder', 'appointment'):
         return False, 'Unsupported entry type'
-    enqueue(user, entry_type, entry, action)
-    return True, 'Calendar change queued'
+    outcome = sync_entry_outcome(user, entry_type, entry, action)
+    return outcome in SYNC_REACHED, SYNC_OUTCOME_MESSAGES[outcome]
+
+
+def sync_entry_outcome(user, entry_type: str, entry: Any, action: str = 'create') -> str:
+    """Queue one entry and name what that led to: one of the outbox's outcomes."""
+    from app.services.calendar_outbox import enqueue_entry
+    return enqueue_entry(user, entry_type, entry, action)
 
 
 def sync_entry_to_calendar_safe(user, entry_type: str, entry: Any,

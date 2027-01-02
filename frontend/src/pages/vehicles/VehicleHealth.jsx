@@ -1,3 +1,4 @@
+import { nonNegativeWholeNumber } from '../../utils/wholeNumber'
 import { useState, useEffect, useCallback } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { vehicleApi } from '../../services/api'
@@ -9,6 +10,7 @@ import MaintenancePreview from '../../components/vehicles/MaintenancePreview'
 import { componentOrder } from '../../utils/maintenancePreview'
 import { formatFuelEconomy, resolveFuelSystem } from '../../utils/fuelEconomy'
 import { incompleteCostLabel, UNIT_PRICE_FRACTION_DIGITS } from '../../utils/currencyFormat'
+import { useOperationKey } from '../../hooks/useMutationIntent'
 
 const DETAILED_COST_PER_DISTANCE_FRACTION_DIGITS = 3
 const CARBON_OFFSET_CURRENCY = 'USD'
@@ -169,6 +171,7 @@ const StatusBadge = ({ status, t }) => {
     fair: 'bg-yellow-500/10 text-yellow-600 border-yellow-500/20',
     due_soon: 'bg-orange-500/10 text-orange-500 border-orange-500/20',
     overdue: 'bg-red-500/10 text-red-500 border-red-500/20',
+    unknown: 'bg-(--color-bg-tertiary) text-(--color-text-secondary) border-(--color-border)',
   }
   
   const getLabel = () => {
@@ -177,6 +180,7 @@ const StatusBadge = ({ status, t }) => {
       case 'fair': return t('vehicleHealth.statusFair') || 'Fair'
       case 'due_soon': return t('vehicleHealth.statusDueSoon') || 'Due Soon'
       case 'overdue': return t('vehicleHealth.statusOverdue') || 'Overdue'
+      case 'unknown': return t('vehicleHealth.statusDistanceUnknown')
       default: return status
     }
   }
@@ -232,12 +236,18 @@ function VehicleHealthView({ id }) {
 
   const [health, setHealth] = useState(null)
   const [warranties, setWarranties] = useState([])
+  // Coverage whose distance limit cannot be measured: shown apart, never counted as active (FIX-212).
+  const [unconfirmedWarranties, setUnconfirmedWarranties] = useState([])
+  // A failed read is not "no warranties": it says so and offers Retry (FIX-086).
+  const [warrantiesFailed, setWarrantiesFailed] = useState(false)
+  const [warrantyAttempt, setWarrantyAttempt] = useState(0)
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState(null)
 
   // Mark Done state
   const [completingAction, setCompletingAction] = useState(null)
   const [completeForm, setCompleteForm] = useState({ mileage: '', notes: '' })
+  const completion = useOperationKey(JSON.stringify([completingAction?.component, completeForm.mileage, completeForm.notes]))
   const [completing, setCompleting] = useState(false)
   const [completeError, setCompleteError] = useState(null)
   const [completeSuccess, setCompleteSuccess] = useState(false)
@@ -261,11 +271,16 @@ function VehicleHealthView({ id }) {
   // Warranty ledger — fetched independently so a failure never blocks health.
   useEffect(() => {
     let active = true
+    setWarrantiesFailed(false)
     vehicleApi.getWarranties(id)
-      .then((res) => { if (active) setWarranties(res.data?.items || []) })
-      .catch(() => { /* non-fatal: the warranty card just stays empty */ })
+      .then((res) => {
+        if (!active) return
+        setWarranties(res.data?.items || [])
+        setUnconfirmedWarranties(res.data?.unconfirmed || [])
+      })
+      .catch(() => { if (active) setWarrantiesFailed(true) })
     return () => { active = false }
-  }, [id])
+  }, [id, warrantyAttempt])
 
   const handleMarkDone = (action) => {
     setCompletingAction(action)
@@ -285,16 +300,18 @@ function VehicleHealthView({ id }) {
       const payload = {
         component: completingAction.component,
       }
-      if (completeForm.mileage !== '') {
-        const mileageInt = parseInt(completeForm.mileage, 10)
-        if (!isNaN(mileageInt) && mileageInt > 0) {
-          payload.mileage = mileageInt
-        }
+      // Zero is a reading, and "1e3" is 1000, not 1; a fraction is refused, not cut (FIX-085).
+      const mileage = nonNegativeWholeNumber(completeForm.mileage)
+      if (Number.isNaN(mileage)) {
+        setCompleteError(t('validation.wholeNumber'))
+        return
       }
+      if (mileage !== null) payload.mileage = mileage
       if (completeForm.notes.trim()) {
         payload.notes = completeForm.notes.trim()
       }
-      await vehicleApi.completeHealthAction(id, payload)
+      await vehicleApi.completeHealthAction(id, payload, completion.request)
+      completion.finish()
       setCompleteSuccess(true)
       setTimeout(() => {
         setCompletingAction(null)
@@ -364,9 +381,9 @@ function VehicleHealthView({ id }) {
     }
     
     // Service-based actions
+    // An unknown id, or an older answer without one, keeps the text the server supplied (FIX-182).
     if (action.type === 'service') {
-      const translated = translateIssue({ id: action.title.toLowerCase().replace(/\s+/g, '_').replace('service_', '') })
-      return translated.title !== action.title ? translated : { title: action.title, description: action.description }
+      return translateIssue({ id: action.issue_id, title: action.title, description: action.description })
     }
     
     // Environment actions
@@ -760,11 +777,17 @@ function VehicleHealthView({ id }) {
                     </p>
                     <StatusBadge status={comp.status} t={t} />
                   </div>
-                  <p className="text-xs text-(--color-text-secondary) mt-1">
-                    {comp.km_since_last?.toLocaleString() || 0} {unitLabel(comp.distance_unit)} / {(comp.interval ?? comp.interval_km)?.toLocaleString()} {unitLabel(comp.distance_unit)} {t('vehicleHealth.interval') || 'interval'}
-                  </p>
+                  {comp.status === 'unknown' ? (
+                    <p className="text-xs text-(--color-text-secondary) mt-1">
+                      {t('vehicleHealth.distanceUnknownHint', { date: formatDate(comp.last_service_date) })}
+                    </p>
+                  ) : (
+                    <p className="text-xs text-(--color-text-secondary) mt-1">
+                      {comp.km_since_last?.toLocaleString() || 0} {unitLabel(comp.distance_unit)} / {(comp.interval ?? comp.interval_km)?.toLocaleString()} {unitLabel(comp.distance_unit)} {t('vehicleHealth.interval') || 'interval'}
+                    </p>
+                  )}
                 </div>
-                <div className="w-24 ml-4">
+                <div className={comp.status === 'unknown' ? 'hidden' : 'w-24 ml-4'}>
                   <ProgressBar 
                     value={comp.wear_percentage} 
                     color={
@@ -824,6 +847,13 @@ function VehicleHealthView({ id }) {
               </div>
             )}
             
+            {health.maintenance?.next_scheduled_service_date && (
+              <div className="flex items-center justify-between py-2">
+                <span className="text-sm text-(--color-text-secondary)">{t('vehicleHealth.nextScheduledService')}</span>
+                <span className="text-sm font-medium">{formatDate(health.maintenance.next_scheduled_service_date)}</span>
+              </div>
+            )}
+
             {health.maintenance?.issues?.length > 0 && (
               <div className="space-y-2 mt-4">
                 <p className="text-sm font-medium">{t('vehicleHealth.issues') || 'Issues'}</p>
@@ -894,7 +924,12 @@ function VehicleHealthView({ id }) {
                   </span>
                 )}
               </div>
-              {warranties.length === 0 ? (
+              {warrantiesFailed ? (
+                <div className="mt-2 text-sm">
+                  <p role="alert">{t('warranty.loadError')}</p>
+                  <button className="btn btn-secondary btn-sm mt-2" onClick={() => setWarrantyAttempt(value => value + 1)}>{t('common.retry')}</button>
+                </div>
+              ) : warranties.length === 0 ? (
                 <p className="mt-2 text-sm text-(--color-text-secondary)">
                   {t('warranty.none') || 'No active warranties on record.'}
                 </p>
@@ -932,6 +967,16 @@ function VehicleHealthView({ id }) {
                     )
                   })}
                 </ul>
+              )}
+              {unconfirmedWarranties.length > 0 && (
+                <div className="mt-3">
+                  <p className="text-xs text-(--color-text-muted)">{t('warranty.unconfirmed')}</p>
+                  <ul className="mt-1 space-y-1" role="list">
+                    {unconfirmedWarranties.map((w) => (
+                      <li key={`${w.source_type}-${w.id}`} className="text-sm text-(--color-text-secondary) truncate capitalize">{w.label}</li>
+                    ))}
+                  </ul>
+                </div>
               )}
             </div>
           </div>

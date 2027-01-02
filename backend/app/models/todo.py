@@ -52,7 +52,7 @@ class Todo(db.Model):
 
     # Recurrence (F15 — parity with reminders): a recurring todo respawns its
     # next occurrence on completion, advancing due_date by frequency×value.
-    recurring = db.Column(db.Boolean, default=False)
+    recurring = db.Column(db.Boolean, default=False, nullable=False, server_default=db.false())
     frequency = db.Column(db.String(20))  # daily, weekly, monthly, yearly
     frequency_value = db.Column(db.Integer, default=1)  # every X days/weeks/…
 

@@ -16,6 +16,7 @@ from app import db
 from app.models import DueDismissal, Reminder, Todo, User
 from app.services.maintenance_reminders import begin_schedule_write
 from app.services.restore_transaction import guarded_app_context
+from app.services.scheduler_ownership import item_failures
 from app.services.vehicle_archive import active_vehicle_condition
 from app.utils.timeutils import naive_utc, utc_naive_now
 from app.utils.reminder_routes import reminder_path
@@ -242,9 +243,11 @@ def dispatch_reminders(app, trigger):
                         continue
                     user = db.session.get(User, reminder.user_id, populate_existing=True) if reminder else None
                     # Preferences/snooze may have changed while acquiring the claim.
-                    accepted = bool(reminder and eligibility(reminder, user, now, trigger)
-                                    and channel_enabled(reminder, user, channel, app)
-                                    and send(reminder, user, channel, trigger))
+                    # A channel that refuses this reminder logs an error; its receipt keeps the retry (FIX-252).
+                    with item_failures():
+                        accepted = bool(reminder and eligibility(reminder, user, now, trigger)
+                                        and channel_enabled(reminder, user, channel, app)
+                                        and send(reminder, user, channel, trigger))
                 except Exception:
                     db.session.rollback()
                     app.logger.warning('%s %s %s delivery failed; eligible attempts remain retryable',

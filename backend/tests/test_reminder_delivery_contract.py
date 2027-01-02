@@ -415,3 +415,71 @@ def test_standalone_form_repeat_tokens_roundtrip(client, user, auth_headers, tok
     assert response.status_code == 201, response.json
     row = response.json['reminder']
     assert (row['recurring'], row['frequency'], row['frequency_value'], row['repeat_interval']) == (True, frequency, value, serialized)
+
+
+# FIX-252: a mail server that refuses one reminder does not stop the hourly reminder job.
+def reminder_job(app):
+    from app.services.scheduler_registry import JobDefinition
+    app.config['PROCESS_ROLE'] = 'scheduler'
+    return {'check_reminders': JobDefinition('check_reminders', check_due_reminders, seconds=3600, start_after=-1)}
+
+
+def poll_reminders(app, jobs):
+    from sqlalchemy import update
+    from app.models import JobRun
+    from app.services.scheduler_ownership import run_due_job
+    db.session.remove()
+    with db.engine.begin() as connection:
+        connection.execute(update(JobRun).where(JobRun.job_name == 'check_reminders').values(next_due_at=datetime(2000, 1, 1)))
+    return run_due_job(app, 'check_reminders', jobs)
+
+
+def test_refused_mail_leaves_the_reminder_job_running_and_a_later_reminder_is_sent(app, user, clock, transports, monkeypatch):
+    from app.models import JobRun
+    calls, outcomes = transports
+    mail_server = {'accepts': False}
+
+    def mail(*args, **kwargs):
+        calls['email'].append((args, kwargs))
+        if not mail_server['accepts']:
+            app.logger.error('SMTP 451 at DATA')
+        return mail_server['accepts']
+
+    monkeypatch.setattr('app.services.email_service.EmailService.send_alert_notification', mail)
+    first_id, user_id = make_reminder(user).id, user.id
+    jobs = reminder_job(app)
+    for _ in range(6):
+        assert poll_reminders(app, jobs)
+        clock[0] += timedelta(days=2)
+    db.session.remove()
+    job = db.session.get(JobRun, 'check_reminders')
+    assert (job.status, job.last_error) == ('idle', None)
+    channels = db.session.get(Reminder, first_id).notification_state['channels']
+    assert (channels['push']['status'], channels['email']['status'], len(calls['push'])) == ('sent', 'retry', 1)
+
+    mail_server['accepts'] = True
+    later_id = make_reminder(db.session.get(User, user_id), title='Sixth').id
+    clock[0] += timedelta(days=2)
+    assert poll_reminders(app, jobs)
+
+    db.session.remove()
+    assert db.session.get(Reminder, later_id).notification_state['channels']['email']['status'] == 'sent'
+    assert db.session.get(Reminder, first_id).notification_state['channels']['email']['status'] == 'sent'
+    assert len(calls['push']) == 2
+
+
+def test_an_error_while_scanning_reminders_still_fails_the_reminder_job(app, user, clock, transports, monkeypatch):
+    from app.models import JobRun
+    make_reminder(user)
+    jobs = reminder_job(app)
+
+    def scan_that_fails(trigger, now):
+        app.logger.error('could not read reminders')
+        return iter(())
+
+    monkeypatch.setattr(delivery, '_candidates', scan_that_fails)
+
+    assert not poll_reminders(app, jobs)
+
+    db.session.remove()
+    assert db.session.get(JobRun, 'check_reminders').status == 'retry'

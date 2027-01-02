@@ -59,6 +59,8 @@ it('commits a receipt while replay holds the lease and an older network write is
   const older = { request: request('another-operation-01'), timestamp: Date.now(), metadata: { ...state, version: 3 } }
   queue.getAll = vi.fn().mockResolvedValueOnce([older]).mockResolvedValueOnce([older]).mockResolvedValue([])
   queue.complete = vi.fn()
+  // The older write is listed without a stored row here; its attempt is taken as claimed.
+  queue.claim = vi.fn(async () => 'attempt')
   fetchFn.mockImplementation(() => { started.resolve(); return blocked.promise })
   const replay = manager.replay(identity)
   await started.promise
@@ -130,7 +132,7 @@ it('retains retry state for a matching pair and never rewrites a changed or comp
 
 const reviewed = { receipt_attachment_id: 4, receipt_revision: 7, total_cost: 70.07, liters: 41.24, currency: 'EUR', date: '2026-05-20' }
 const link = { id: 4, entry_id: 25, vehicle_id: 2 }
-const response = attachments => ({ data: { entry: { id: 25, vehicle_id: 2, attachments } } })
+const response = attachments => ({ data: { entry: { id: 25, revision: 9, vehicle_id: 2, attachments } } })
 
 const invoice = { receipt_attachment_id: 4, receipt_revision: 7, total_cost: 120, service_types: ['oil_change'], currency: 'EUR', date: '2026-04-24' }
 const repair = {
@@ -152,7 +154,7 @@ const insurance = {
   receipt_attachment_id: 4, receipt_revision: 7, provider: 'Finch Cover', premium: 12.5, currency: 'EUR',
   policy_type: 'comprehensive', payment_frequency: 'monthly', start_date: '2026-04-24', end_date: '2027-04-23',
 }
-const policy = { id: 25, vehicle_id: 2, document_attachment_id: 4, attachments: [{ ...link, entry_id: null }] }
+const policy = { id: 25, revision: 9, vehicle_id: 2, document_attachment_id: 4, attachments: [{ ...link, entry_id: null }] }
 
 const consumable = {
   receipt_attachment_id: 4, receipt_revision: 7, consumable_type: 'wipers', description: 'Front blades',
@@ -165,7 +167,10 @@ async function stageReviewed(resource = 'fuel', fields = reviewed) {
   expect(await persist(key)).toBe(true)
   const parent = mutationDb.pending.put.mock.calls[0][0]
   const receipt = mutationDb.receipts.add.mock.calls[0][0]
-  mutationDb.pending.get.mockImplementation(async lookup => lookup === id ? parent : undefined)
+  // Replay marks the stored row with its attempt and reads it back, so the row kept here follows each write.
+  let stored = parent
+  mutationDb.pending.put.mockImplementation(async row => { stored = row; return row.id })
+  mutationDb.pending.get.mockImplementation(async lookup => lookup === id ? stored : undefined)
   mutationDb.receipts.get.mockImplementation(async lookup => lookup === id ? receipt : undefined)
   mutationDb.receipts.toArray.mockResolvedValue([receipt])
   return { persist, queue, parent, receipt, manager, fetchFn, notifyReceipt }
@@ -433,3 +438,29 @@ it('refuses an unpaired reference, wrong vehicle and stale account before stagin
   expect(mutationDb.pending.put).not.toHaveBeenCalled()
   expect(mutationDb.receipts.add).not.toHaveBeenCalled()
 })
+
+// FIX-264: every upload is bound to the revision of the parent the server acknowledged, not only a charge.
+async function stageUpload() {
+  const { queue, save } = harness()
+  await save()
+  const pending = mutationDb.pending.put.mock.calls[0][0]
+  const receipt = mutationDb.receipts.add.mock.calls[0][0]
+  mutationDb.pending.get.mockResolvedValue(pending)
+  mutationDb.receipts.get.mockResolvedValue(receipt)
+  return { queue, pending }
+}
+
+it('binds a fuel upload to the acknowledged revision of its expense', async () => {
+  const { queue, pending } = await stageUpload()
+  await queue.complete(pending, response([]))
+  expect(mutationDb.receipts.update).toHaveBeenCalledWith(id, expect.objectContaining({ parentId: 25, parentRevision: 9, status: 'pending' }))
+})
+
+it.each([undefined, 0, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+  'does not promote an upload when the acknowledgement carries revision %s', async revision => {
+    const { queue, pending } = await stageUpload()
+    await expect(queue.complete(pending, { data: { entry: { id: 25, vehicle_id: 2, revision, attachments: [] } } }))
+      .rejects.toThrow('could not be verified')
+    expect(mutationDb.receipts.update).not.toHaveBeenCalled()
+    expect(mutationDb.pending.delete).not.toHaveBeenCalled()
+  })

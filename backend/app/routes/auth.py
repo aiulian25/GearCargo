@@ -2512,9 +2512,10 @@ def update_profile(current_user):
         # alert_days_before is parsed separately — see _parse_numeric_preferences
         'login_alerts_enabled',  # S18: suspicious login/device detection opt-out
     ]
-    # The column takes no null: refuse anything but a plain true or false before writing.
-    if 'alerts_paused' in data and not isinstance(data['alerts_paused'], bool):
-        return jsonify({'error': 'Invalid value', 'message_key': 'validation.invalidValue', 'field': 'alerts_paused'}), 400
+    # Each switch is a plain true or false. A null was stored, shown as on and skipped by every job (FIX-141).
+    for field in email_notification_fields:
+        if field in data and not isinstance(data[field], bool):
+            return jsonify({'error': 'Invalid value', 'message_key': 'validation.invalidValue', 'field': field}), 400
     
     # R2: validate every identity value this request would write, before any of
     # them is applied — same length-limited columns as register.
@@ -3387,16 +3388,16 @@ def get_email_settings(current_user):
     """Get current user's email notification settings."""
     return jsonify({
         'email_enabled_on_server': current_app.config.get('MAIL_ENABLED', False),
-        'notifications_enabled': current_user.notifications_enabled if current_user.notifications_enabled is not None else True,
+        'notifications_enabled': bool(current_user.notifications_enabled),
         'alerts_paused': bool(current_user.alerts_paused),
-        'email_insurance_alerts': current_user.email_insurance_alerts if current_user.email_insurance_alerts is not None else True,
-        'email_tax_alerts': current_user.email_tax_alerts if current_user.email_tax_alerts is not None else True,
-        'email_service_alerts': current_user.email_service_alerts if current_user.email_service_alerts is not None else True,
-        'email_reminder_alerts': current_user.email_reminder_alerts if current_user.email_reminder_alerts is not None else True,
-        'login_alerts_enabled': current_user.login_alerts_enabled if current_user.login_alerts_enabled is not None else True,  # S18
-        'daily_alerts_enabled': current_user.daily_alerts_enabled if current_user.daily_alerts_enabled is not None else True,
-        'weekly_report_enabled': current_user.weekly_report_enabled if current_user.weekly_report_enabled is not None else False,
-        'monthly_report_enabled': current_user.monthly_report_enabled if current_user.monthly_report_enabled is not None else True,
+        'email_insurance_alerts': bool(current_user.email_insurance_alerts),
+        'email_tax_alerts': bool(current_user.email_tax_alerts),
+        'email_service_alerts': bool(current_user.email_service_alerts),
+        'email_reminder_alerts': bool(current_user.email_reminder_alerts),
+        'login_alerts_enabled': bool(current_user.login_alerts_enabled),  # S18
+        'daily_alerts_enabled': bool(current_user.daily_alerts_enabled),
+        'weekly_report_enabled': bool(current_user.weekly_report_enabled),
+        'monthly_report_enabled': bool(current_user.monthly_report_enabled),
         'alert_days_before': current_user.alert_days_before or 14,
         # GDPR notification email fields
         'notification_email': current_user.get_decrypted_notification_email(),
@@ -3408,6 +3409,10 @@ def get_email_settings(current_user):
 # ============================================================
 # GDPR Notification Email Endpoints
 # ============================================================
+
+VERIFICATION_NOT_SENT_KEY = 'settings.notifEmailNotSent'
+# The mail service, a server this one depends on, did not take the message.
+BAD_GATEWAY = 502
 
 NOTIFICATION_EMAIL_CONSENT_TEXT_V1 = (
     "I consent to receiving vehicle alerts, reports, and notifications "
@@ -3507,11 +3512,11 @@ def set_notification_email(current_user):
         </p>
     </div>
     """
-    EmailService.send_email(
+    verification_sent = bool(EmailService.send_email(
         to=email_addr,
         subject='Verify Your Notification Email',
         content_html=verify_html
-    )
+    ))
 
     # Activity log
     ActivityLog.log(
@@ -3524,10 +3529,21 @@ def set_notification_email(current_user):
         extra_data={'email_hash': hash_email(email_addr)}
     )
 
+    # The address is saved either way. Whether the mail service took the message is said apart from that,
+    # and only as handed over: nobody here can see an inbox (FIX-137).
+    if not verification_sent:
+        return jsonify({
+            'message': 'Notification address saved. The verification email could not be sent; send it again.',
+            'message_key': VERIFICATION_NOT_SENT_KEY,
+            'notification_email': email_addr,
+            'notification_email_verified': False,
+            'verification_sent': False,
+        })
     return jsonify({
         'message': 'Verification email sent. Check your inbox.',
         'notification_email': email_addr,
         'notification_email_verified': False,
+        'verification_sent': True,
     })
 
 
@@ -3697,9 +3713,11 @@ def resend_notification_verification(current_user):
         </p>
     </div>
     """
-    EmailService.send_email(to=email_addr, subject='Verify Your Notification Email', content_html=verify_html)
+    if not EmailService.send_email(to=email_addr, subject='Verify Your Notification Email', content_html=verify_html):
+        return jsonify({'error': 'The verification email could not be sent. Try again later.',
+                        'message_key': VERIFICATION_NOT_SENT_KEY, 'verification_sent': False}), BAD_GATEWAY
 
-    return jsonify({'message': 'Verification email resent'})
+    return jsonify({'message': 'Verification email resent', 'verification_sent': True})
 
 
 UNSUBSCRIBE_PAGE = ('<html><body style="background:#0f172a;color:#e2e8f0;font-family:sans-serif;'
@@ -3805,6 +3823,12 @@ def get_consent_history(current_user):
         'consent_history': [log.to_dict() for log in logs]
     })
 
+def _avatar_history(user):
+    """A copy of the stored avatar history. The routes changed the stored list in place and then set
+    preferences to an equal value, so the change was not saved and a fresh read lost it (FIX-135)."""
+    return list((user.preferences or {}).get('avatar_history') or [])
+
+
 @auth_bp.route('/avatar', methods=['POST'])
 @token_required
 def upload_avatar(current_user):
@@ -3889,7 +3913,7 @@ def upload_avatar(current_user):
 
     # Compute URL and prepare updated history (in memory — no disk changes yet)
     avatar_url = f"/uploads/avatars/{current_user.id}/{unique_filename}"
-    avatar_history = current_user.preferences.get('avatar_history', []) if current_user.preferences else []
+    avatar_history = _avatar_history(current_user)
 
     # Add current avatar to history if it exists and is not already recorded
     if current_user.avatar and current_user.avatar not in avatar_history:
@@ -3911,30 +3935,27 @@ def upload_avatar(current_user):
     current_user.preferences = {**current_user.preferences, 'avatar_history': avatar_history}
     current_user.avatar = avatar_url
 
-    # Commit DB — only activate the new file if this succeeds
+    # Publish the file first, then commit its address. The address used to be committed first, and a
+    # failed move left a profile pointing at a missing file while the upload reported success (FIX-136).
+    # Until both steps succeed the account keeps its previous, readable avatar.
+    try:
+        os.replace(temp_path, file_path)
+    except OSError as e:
+        db.session.rollback()
+        current_app.logger.error(f"Avatar file could not be published for user {current_user.id}: {e}")
+        return jsonify({'error': 'Failed to save avatar', 'message_key': 'profile.failedToUploadAvatar'}), 500
+
     try:
         db.session.commit()
     except Exception as e:
         db.session.rollback()
+        # The new file was never referenced; nothing points at it.
         try:
-            os.remove(temp_path)
+            os.remove(file_path)
         except OSError:
             pass
         current_app.logger.error(f"DB commit failed during avatar upload for user {current_user.id}: {e}")
         return jsonify({'error': 'Failed to update avatar'}), 500
-
-    # DB committed — atomically move temp file to its permanent name
-    try:
-        os.rename(temp_path, file_path)
-    except OSError:
-        import shutil
-        try:
-            shutil.move(temp_path, file_path)
-        except OSError as e2:
-            current_app.logger.error(
-                f"Avatar file activation failed after successful DB commit for user {current_user.id}: {e2}. "
-                f"Temp file left at {temp_path}"
-            )
 
     # Prune old history files from disk only after the DB commit succeeded
     for old_path in files_to_prune:
@@ -3956,7 +3977,7 @@ def upload_avatar(current_user):
 def get_avatars(current_user):
     """Get current avatar and avatar history."""
     from app.utils import sign_upload_url
-    avatar_history = current_user.preferences.get('avatar_history', []) if current_user.preferences else []
+    avatar_history = _avatar_history(current_user)
     
     return jsonify({
         'current_avatar': sign_upload_url(current_user.avatar),
@@ -3994,7 +4015,7 @@ def select_avatar(current_user):
         return jsonify({'error': 'Avatar not found'}), 404
     
     # Update avatar history
-    avatar_history = current_user.preferences.get('avatar_history', []) if current_user.preferences else []
+    avatar_history = _avatar_history(current_user)
     
     # Remove selected from history (it will become current)
     if avatar_url in avatar_history:
@@ -4045,7 +4066,7 @@ def delete_avatar(current_user, filename):
         return jsonify({'error': 'Cannot delete current avatar. Select another avatar first.'}), 400
     
     # Remove from history
-    avatar_history = current_user.preferences.get('avatar_history', []) if current_user.preferences else []
+    avatar_history = _avatar_history(current_user)
     if avatar_url in avatar_history:
         avatar_history.remove(avatar_url)
         if not current_user.preferences:
@@ -4072,7 +4093,7 @@ def remove_current_avatar(current_user):
         return jsonify({'error': 'No avatar to remove'}), 404
     
     # Move current avatar to history
-    avatar_history = current_user.preferences.get('avatar_history', []) if current_user.preferences else []
+    avatar_history = _avatar_history(current_user)
     if current_user.avatar not in avatar_history:
         avatar_history.insert(0, current_user.avatar)
     

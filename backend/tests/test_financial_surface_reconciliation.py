@@ -311,3 +311,146 @@ def test_insurance_stats_preserves_policy_owner_scope_for_legacy_links(app, clie
     assert response.status_code == 200
     assert response.json['total_policies'] == 1
     assert response.json['ytd_scheduled_estimate'] == response.json['active_annualized_premium'] == 10
+
+
+# FIX-061: each projected amount belongs to the month it is labelled with.
+@pytest.fixture
+def forecast_clock(monkeypatch):
+    from datetime import datetime, timezone
+    from app.routes import vehicles
+    from app.utils import timeutils
+    from app.services import expense_ledger, expense_views
+    clock = {}
+
+    def at(today):
+        clock['today'] = today
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(today.year, today.month, today.day, 12, tzinfo=timezone.utc if tz else None)
+        monkeypatch.setattr(vehicles, 'datetime', Clock)
+        for module in (vehicles, expense_ledger, expense_views, timeutils):
+            monkeypatch.setattr(module, 'utc_today', lambda: today)
+    return at
+
+
+def _previous_months(today, count):
+    months = []
+    year, month = today.year, today.month
+    for _ in range(count):
+        month -= 1
+        if month == 0:
+            year, month = year - 1, 12
+        months.append(date(year, month, 1))
+    return list(reversed(months))
+
+
+def _forecast(app, client, user, auth_headers, today, costs):
+    from app.models import RepairEntry
+    with app.app_context():
+        vehicle = Vehicle(user_id=user.id, name='Forecast car')
+        db.session.add(vehicle); db.session.flush()
+        for day, cost in zip(_previous_months(today, len(costs)), costs):
+            db.session.add(RepairEntry(user_id=user.id, vehicle_id=vehicle.id, date=day, amount=cost,
+                                       description='Repair', currency='GBP'))
+        db.session.commit()
+        vehicle_id = vehicle.id
+    answer = client.get(f'/api/vehicles/{vehicle_id}/cost-analytics', headers=auth_headers(user.id))
+    assert answer.status_code == 200, answer.json
+    return answer.json['forecast']
+
+
+def _months_after(today, count):
+    months, year, month = [], today.year, today.month
+    for _ in range(count):
+        month += 1
+        if month == 13:
+            year, month = year + 1, 1
+        months.append(f'{year}-{month:02d}')
+    return months
+
+
+@pytest.mark.parametrize('today', [date(2026, 12, 29), date(2027, 1, 29), date(2028, 2, 29)])
+def test_a_rising_cost_is_projected_on_the_labelled_months(app, client, user, auth_headers, forecast_clock, today):
+    forecast_clock(today)
+
+    forecast = _forecast(app, client, user, auth_headers, today, [10, 20, 30])
+
+    assert [row['month'] for row in forecast['monthly']] == _months_after(today, 12)
+    assert [row['projected_cost'] for row in forecast['monthly']] == [50 + 10 * step for step in range(12)]
+    assert forecast['projected_next_12_total'] == 1260
+
+
+@pytest.mark.parametrize(('costs', 'first', 'last', 'total'), [
+    ([50, 45, 40], 30, 0, 105),
+    ([20, 20, 20], 20, 20, 240),
+    ([30, 20, 10], 0, 0, 0),
+])
+def test_falling_and_flat_costs_are_projected_on_the_labelled_months(app, client, user, auth_headers, forecast_clock, costs, first, last, total):
+    today = date(2026, 12, 29)
+    forecast_clock(today)
+
+    forecast = _forecast(app, client, user, auth_headers, today, costs)
+
+    amounts = [row['projected_cost'] for row in forecast['monthly']]
+    assert (amounts[0], amounts[-1], forecast['projected_next_12_total']) == (first, last, total)
+    assert all(amount >= 0 for amount in amounts)
+
+
+# FIX-193: whether a month or a summary is complete does not depend on a free charge being present.
+@pytest.fixture
+def coverage_case(app, user, forecast_clock, monkeypatch):
+    from decimal import Decimal
+    from app.models import ChargingEntry, FuelEntry, ParkingEntry, ServiceEntry, TaxEntry
+    from app.routes import vehicles
+    from app.services import currency
+    forecast_clock(date(2026, 12, 15))
+    for module in (vehicles, currency):
+        monkeypatch.setattr(module, 'get_rates_cached', lambda app: {'GBP': 0.8})
+
+    def build(free_charge, category_shares=False):
+        with app.app_context():
+            car = Vehicle(user_id=user.id, name='Coverage car')
+            db.session.add(car); db.session.flush()
+            if category_shares:
+                # £10 of fuel beside parking in a currency without a rate.
+                db.session.add(FuelEntry(user_id=user.id, vehicle_id=car.id, date=date(2026, 11, 6), amount=10,
+                                         total_price=10, liters=5, currency='GBP'))
+                db.session.add(ParkingEntry(user_id=user.id, vehicle_id=car.id, date=date(2026, 11, 7), amount=5,
+                                            currency='JPY', parking_type='parking'))
+            else:
+                # Two £10 services at 100 and 120 km; October also holds a tax in a currency without a rate.
+                for day, odometer in ((date(2026, 10, 2), 100), (date(2026, 11, 5), 120)):
+                    db.session.add(ServiceEntry(user_id=user.id, vehicle_id=car.id, date=day, amount=10, odometer=odometer,
+                                                service_type='oil_change', currency='GBP'))
+                db.session.add(TaxEntry(user_id=user.id, vehicle_id=car.id, date=date(2026, 10, 3), amount=10,
+                                        tax_type='road_tax', currency='JPY'))
+            if free_charge:
+                db.session.add(ChargingEntry(user_id=user.id, vehicle_id=car.id, date=date(2026, 11, 8), location_type='home',
+                                             energy_kwh=Decimal('5'), energy_basis='metered', billed_total=0, amount=0,
+                                             cost_basis='billed', currency='GBP'))
+            db.session.commit()
+            return car.id
+    return build
+
+
+@pytest.mark.parametrize('free_charge', [False, True])
+def test_a_complete_month_shows_its_cost_per_distance_whatever_charges_it_holds(client, user, auth_headers, coverage_case, free_charge):
+    car = coverage_case(free_charge)
+
+    analytics = client.get(f'/api/vehicles/{car}/cost-analytics', headers=auth_headers(user.id)).json
+
+    months = {row['month']: row for row in analytics['series']}
+    assert months['2026-10']['cost_complete'] is False and months['2026-10']['cost_per_distance'] is None
+    assert months['2026-11']['cost_complete'] is True and months['2026-11']['cost_per_distance'] == 0.5
+    assert analytics['cost_complete'] is False
+
+
+@pytest.mark.parametrize('free_charge', [False, True])
+def test_category_shares_are_marked_incomplete_whatever_charges_exist(client, user, auth_headers, coverage_case, free_charge):
+    car = coverage_case(free_charge, category_shares=True)
+
+    summary = client.get(f'/api/vehicles/{car}/expenses-summary?year=2026', headers=auth_headers(user.id)).json
+
+    assert summary['converted'] is False and summary['cost_complete'] is False
+    assert {row['month']: row['cost_complete'] for row in summary['monthly'] if row['month'] == '2026-11'} == {'2026-11': False}

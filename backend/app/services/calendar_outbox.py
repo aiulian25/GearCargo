@@ -96,6 +96,33 @@ def enqueue(user, kind, entry, action='update', *, session=None, force=False):
     return count
 
 
+# What a request to sync one entry led to. `enqueue` counts changed rows only, and a count of
+# zero covered five different situations that the single-entry answer reported as queued (FIX-057).
+OUTCOME_QUEUED = 'queued'
+OUTCOME_ALREADY_PENDING = 'already_pending'
+OUTCOME_ALREADY_APPLIED = 'already_applied'
+OUTCOME_NO_DESTINATION = 'no_destination'
+OUTCOME_INELIGIBLE = 'ineligible'
+WAITING_STATUSES = frozenset({'pending', 'sending'})
+APPLIED_STATUS = 'synced'
+
+
+def enqueue_entry(user, kind, entry, action='update', *, session=None):
+    """Queue one entry, as `enqueue` does, and say what that led to."""
+    from app.services.calendar_service import get_user_calendar_sources
+    session = session or db.session
+    if enqueue(user, kind, entry, action, session=session):
+        return OUTCOME_QUEUED
+    statuses = set(session.scalars(select(CalendarOutbox.status).where(
+        CalendarOutbox.user_id == user.id, CalendarOutbox.entry_type == kind, CalendarOutbox.entry_id == entry.id)))
+    if statuses & WAITING_STATUSES:
+        return OUTCOME_ALREADY_PENDING
+    if APPLIED_STATUS in statuses:
+        return OUTCOME_ALREADY_APPLIED
+    has_destination = user.calendar_enabled and any(source['enabled'] for source in get_user_calendar_sources(user))
+    return OUTCOME_INELIGIBLE if has_destination else OUTCOME_NO_DESTINATION
+
+
 def enqueue_all(user, *, session=None, force=True):
     from app.services.vehicle_archive import active_vehicle_condition
     session = session or db.session
@@ -246,7 +273,10 @@ def process_calendar_outbox(app, limit=50):
         for (key,) in sources:
             ids = db.session.query(CalendarOutbox.id).filter(eligible, CalendarOutbox.source_key == key).order_by(CalendarOutbox.next_attempt_at, CalendarOutbox.id).limit(min(5, limit - attempted)).all()
             for (job_id,) in ids:
-                claimed = claim(job_id, now)
+                # `now` chose the batch. Each claim reads the clock again: a lease taken at the batch's
+                # time could already have run out after the items before it, and another consumer
+                # then sent the same change while this one was sending it (FIX-257).
+                claimed = claim(job_id, utc_naive_now())
                 if not claimed:
                     continue
                 attempted += 1

@@ -1,6 +1,6 @@
 # Repeatable performance test garages (B01)
 
-Use [the fixture](../backend/tests/performance_garages.py) to prepare isolated backend tests for the [performance roadmap](../PERFORMANCE_AND_FEATURE_ROADMAP.md). The [checks](../backend/tests/test_performance_garages.py) exercise the current APIs and compare each fresh database with the same expected values. They measure data correctness. Timing the API and browser belongs to B02 and B03.
+Use [the fixture](../backend/tests/performance_garages.py) to prepare isolated backend tests for the performance tasks. The [checks](../backend/tests/test_performance_garages.py) exercise the current APIs and compare each fresh database with the same expected values. They measure data correctness. Timing the API and browser belongs to B02 and B03.
 
 ## Recreate the data
 

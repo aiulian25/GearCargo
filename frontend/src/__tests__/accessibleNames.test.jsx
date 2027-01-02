@@ -20,6 +20,8 @@ vi.mock('../contexts/LanguageContext', () => ({
       return value.replace(/\{(\w+)\}/g, (_, name) => params[name] ?? `{${name}}`)
     },
   }),
+  // The calendar formats amounts with their currency (FIX-259).
+  useCurrency: () => ({ formatCurrency: value => String(value) }),
 }))
 
 const NEW_KEYS = ['common.previous', 'auth.showPassword', 'receipt.remove', 'integrations.copyConfig']

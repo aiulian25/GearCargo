@@ -11,6 +11,8 @@ import { privateNavigationState } from '../../utils/privateNavigation'
 import { documentAction, insuranceOnly, validReceiptParam } from '../../utils/receiptReview'
 import { parseReceiptSuggestions } from '../../utils/receiptSuggestions'
 
+// The values the fuel page's energy switch reads from its address.
+const LIQUID_FUEL = 'fuel', ELECTRICITY = 'charging'
 const currencies = 'AUD BGN CAD CHF CNY CZK DKK EUR GBP HUF JPY MDL MXN NOK NZD PLN RON SEK USD'.split(' ')
 const units = { liters: 'units.liters', gallons_us: 'units.gallonsUs', gallons_uk: 'units.gallonsUk' }
 const nextStep = {
@@ -131,6 +133,9 @@ function ReviewEditor({ owner, vehicle, file, back }) {
   const { suggestions, review } = useMemo(() => parseReceiptSuggestions(text), [text])
   const [edits, setEdits] = useState({})
   const [error, setError] = useState(null)
+  // A fuel receipt can be an electricity bill. Choosing that here lets a genuine zero bill through,
+  // which a liquid fill never is; review used to refuse it before the choice existed (FIX-228).
+  const [energy, setEnergy] = useState(LIQUID_FUEL)
   const [checking, setChecking] = useState(false)
   const pending = useRef(null)
   useEffect(() => () => { pending.current = null }, [])
@@ -173,7 +178,8 @@ function ReviewEditor({ owner, vehicle, file, back }) {
   const amountValue = isConsumable
     ? edits.consumableAmount ?? (multipleItems ? '' : suggestions.totalPaid?.value ?? '')
     : value(amountField)
-  const showFuel = kind === 'fuel' || (!kind && !policyOnly && categories.length === 1 && !review.category)
+  const electricity = kind === 'fuel' && energy === ELECTRICITY
+  const showFuel = !electricity && (kind === 'fuel' || (!kind && !policyOnly && categories.length === 1 && !review.category))
   const chooseWorkshop = review.category?.workshop && !kind
   const needsReview = Object.keys(review).some(key => {
     if (editKey(key) in edits || (key === 'category' && chooseWorkshop)) return false
@@ -208,8 +214,9 @@ function ReviewEditor({ owner, vehicle, file, back }) {
     const unitPrice = value('unitPrice').replace(',', '.')
     if (isInsurance && !value('insuranceProvider').trim()) return setError('addInsurance.providerRequired')
     if (isConsumable && !value(description).trim()) return setError('receiptReview.descriptionRequired')
-    if (!(Number(amount) > 0)) return setError(isInsurance ? 'addInsurance.invalidAmount' : 'addFuel.invalidAmount')
-    if (kind === 'fuel' && (![fuelVolume, unitPrice].every(n => !n || Number(n) > 0) || ((fuelVolume || unitPrice) && !unit))) {
+    const acceptedAmount = Number(amount) > 0 || (electricity && amount !== '' && Number(amount) === 0)
+    if (!acceptedAmount) return setError(isInsurance ? 'addInsurance.invalidAmount' : 'addFuel.invalidAmount')
+    if (kind === 'fuel' && !electricity && (![fuelVolume, unitPrice].every(n => !n || Number(n) > 0) || ((fuelVolume || unitPrice) && !unit))) {
       setError('receiptReview.invalid')
       return
     }
@@ -233,11 +240,12 @@ function ReviewEditor({ owner, vehicle, file, back }) {
     } : {
       ...((showMerchant || isParking) && { vendor: value(isParking ? 'parkingLocation' : 'merchant').trim() }),
       date: value('purchaseDate'), currency: value('currency'), amount,
-      receipt: kind === 'fuel' ? { ...receipt, fuelVolume, unitPrice, unit } : receipt,
+      receipt: kind === 'fuel' && !electricity ? { ...receipt, fuelVolume, unitPrice, unit } : receipt,
       ...(description && { [description]: value(description).trim() }),
     }
     const state = privateNavigationState({ prefill })
-    if (state) leave(`/vehicles/${vehicle.id}/${kind}/add?receipt=${file.id}`, state)
+    const energyChoice = electricity ? `&energy=${ELECTRICITY}` : ''
+    if (state) leave(`/vehicles/${vehicle.id}/${kind}/add?receipt=${file.id}${energyChoice}`, state)
   }
 
   function field(name, props = {}, choices, label = name) {
@@ -305,6 +313,17 @@ function ReviewEditor({ owner, vehicle, file, back }) {
             {isTax && field(description)}
             {isInsurance && field('insuranceProvider', { maxLength: 255, required: true })}
             {showMerchant && field('merchant', { maxLength: 100 }, null, workshop ? 'workshop' : 'merchant')}
+            {kind === 'fuel' && <fieldset>
+              <legend className="label">{t('chargingForm.source')}</legend>
+              <div className="grid grid-cols-2 gap-2">
+                {[[LIQUID_FUEL, 'liquid'], [ELECTRICITY, 'electricity']].map(([choice, label]) =>
+                  <label key={choice} className="flex items-center gap-2 cursor-pointer min-h-11 rounded-lg px-3 py-2 text-sm font-medium bg-(--color-bg-tertiary)">
+                    <input type="radio" name="receipt-energy" value={choice} checked={energy === choice}
+                      className="size-4 shrink-0 accent-(--color-accent)" onChange={() => setEnergy(choice)} />
+                    {t('chargingForm.' + label)}
+                  </label>)}
+              </div>
+            </fieldset>}
             {!isInsurance && field('purchaseDate', { required: true, type: 'date' }, null, kind && kind !== 'fuel' ? kind + 'Date' : 'purchaseDate')}
             {isInsurance && <p className="text-sm">{t('receiptReview.premiumHelp')}</p>}
             <div className="grid grid-cols-2 gap-3">

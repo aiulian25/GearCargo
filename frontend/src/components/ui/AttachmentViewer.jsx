@@ -1,3 +1,4 @@
+import { categoryChoices, categoryLabelKey, NO_CATEGORY } from '../../config/documentCategories'
 import { mutationOptions } from '../../utils/mutationProtocol'
 import { ocrFailed, ocrLabel } from '../../utils/ocrStatus'
 import { useCallback, useState, useEffect, useRef } from 'react'
@@ -70,17 +71,6 @@ const Icons = {
 }
 
 // Attachment categories
-const ATTACHMENT_CATEGORIES = [
-  'receipt',
-  'invoice',
-  'insurance',
-  'registration',
-  'maintenance',
-  'warranty',
-  'photo',
-  'document',
-  'other'
-]
 
 // Keyed by attachment and unmounted on close, including while a retry is pending.
 function ScanPanel({ attachmentId }) {
@@ -144,6 +134,11 @@ const AttachmentViewer = ({
   
   // Edit state
   const [showEditModal, setShowEditModal] = useState(false)
+  // FIX-217: the document the open edit belongs to. A link that opens late can replace the document on
+  // show; the draft and its save stay with the one Edit was pressed on, at the revision it had then.
+  const [editTarget, setEditTarget] = useState(null)
+  // Counts edits, so the answer to a save only closes or marks the edit that sent it.
+  const editSession = useRef(0)
   const [editDescription, setEditDescription] = useState('')
   const [editCategory, setEditCategory] = useState('')
   const [isSaving, setIsSaving] = useState(false)
@@ -241,13 +236,17 @@ const AttachmentViewer = ({
     activeThumbnail.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
   }, [currentIndex, isOpen])
 
+  const editIsDirty = Boolean(editTarget) && (editDescription !== (editTarget.description || '') ||
+    editCategory !== (editTarget.category ?? NO_CATEGORY))
+
   // Handle keyboard navigation
   useEffect(() => {
     if (!isOpen) return
 
     const handleKeyDown = (e) => {
       if (showEditModal) {
-        if (e.key === 'Escape') setShowEditModal(false)
+        // Escape leaves an untouched edit. Typed changes go only with Cancel or the close button.
+        if (e.key === 'Escape' && !editIsDirty) setShowEditModal(false)
         return
       }
       switch (e.key) {
@@ -272,7 +271,7 @@ const AttachmentViewer = ({
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [isOpen, currentIndex, selectAttachment, onClose, showEditModal])
+  }, [isOpen, currentIndex, selectAttachment, onClose, showEditModal, editIsDirty])
 
   if (!isOpen || !currentAttachment) return null
 
@@ -290,43 +289,45 @@ const AttachmentViewer = ({
   const viewUrl = attachmentApi.getViewUrl(currentAttachment.id)
 
   const handleOpenEdit = () => {
+    editSession.current += 1
+    setEditTarget(currentAttachment)
     setEditDescription(currentAttachment.description || '')
-    setEditCategory(currentAttachment.category || 'document')
+    setEditCategory(currentAttachment.category ?? NO_CATEGORY)
     setSaveError('')
+    setIsSaving(false)
     setShowEditModal(true)
   }
 
   const handleSaveEdit = async () => {
+    const target = editTarget
+    const session = editSession.current
+    const draft = { description: editDescription, category: editCategory || null }
+    const isStillThisEdit = () => editSession.current === session
     setIsSaving(true)
     setSaveError('')
-    
+
     try {
-      const response = await attachmentApi.update(currentAttachment.id, {
-        description: editDescription,
-        category: editCategory,
-      }, mutationOptions(currentAttachment))
-      
+      const response = await attachmentApi.update(target.id, draft, mutationOptions(target))
+
       // Update the attachment in place
       if (response.data.attachment) {
-        currentAttachment.revision = response.data.attachment.revision
-        currentAttachment.description = response.data.attachment.description
-        currentAttachment.category = response.data.attachment.category
+        target.revision = response.data.attachment.revision
+        target.description = response.data.attachment.description
+        target.category = response.data.attachment.category
       }
-      
+
       // Notify parent of update if callback provided
       if (onUpdate) {
-        onUpdate(currentAttachment.id, {
-          revision: response.data.attachment?.revision,
-          description: editDescription,
-          category: editCategory,
-        })
+        onUpdate(target.id, { revision: response.data.attachment?.revision, ...draft })
       }
-      
-      setShowEditModal(false)
+
+      if (isStillThisEdit()) setShowEditModal(false)
     } catch (err) {
-      setSaveError(err.response?.data?.error || t('attachments.failedToUpdate') || 'Failed to update attachment')
+      if (isStillThisEdit()) {
+        setSaveError(err.response?.data?.error || t('attachments.failedToUpdate') || 'Failed to update attachment')
+      }
     } finally {
-      setIsSaving(false)
+      if (isStillThisEdit()) setIsSaving(false)
     }
   }
 
@@ -591,7 +592,7 @@ const AttachmentViewer = ({
       {showEditModal && (
         <div 
           className="fixed inset-0 z-60 flex items-center justify-center bg-black/70 p-4"
-          onClick={() => setShowEditModal(false)}
+          onClick={() => !editIsDirty && setShowEditModal(false)}
         >
           <div ref={editPanel}
             className="bg-(--color-bg-card) rounded-2xl w-full max-w-md overflow-hidden"
@@ -645,18 +646,16 @@ const AttachmentViewer = ({
                   onChange={(e) => setEditCategory(e.target.value)}
                   className="input w-full"
                 >
-                  {ATTACHMENT_CATEGORIES.map(cat => (
-                    <option key={cat} value={cat}>
-                      {t(`attachments.category.${cat}`) || cat.charAt(0).toUpperCase() + cat.slice(1)}
-                    </option>
+                  {categoryChoices(editTarget?.category ?? NO_CATEGORY).map(category => (
+                    <option key={category} value={category}>{t(categoryLabelKey(category))}</option>
                   ))}
                 </select>
               </div>
               
               {/* File info (read-only) */}
               <div className="text-xs text-(--color-text-muted) p-3 wrap-anywhere bg-(--color-bg-tertiary) rounded-lg">
-                <p><strong>{t('common.filename') || 'Filename'}:</strong> {currentAttachment.original_filename || currentAttachment.filename}</p>
-                <p><strong>{t('common.size') || 'Size'}:</strong> {currentAttachment.file_size ? `${(currentAttachment.file_size / 1024).toFixed(1)} KB` : '-'}</p>
+                <p><strong>{t('common.filename') || 'Filename'}:</strong> {editTarget.original_filename || editTarget.filename}</p>
+                <p><strong>{t('common.size') || 'Size'}:</strong> {editTarget.file_size ? `${(editTarget.file_size / 1024).toFixed(1)} KB` : '-'}</p>
               </div>
             </div>
             

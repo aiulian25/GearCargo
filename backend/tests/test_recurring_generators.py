@@ -15,6 +15,7 @@ and how far they go:
 
 from datetime import timedelta
 
+import pytest
 from dateutil.relativedelta import relativedelta
 
 from app import db
@@ -229,3 +230,46 @@ def test_quarterly_tax_template_advances_by_three_months(app, user):
     with app.app_context():
         template = db.session.get(TaxEntry, template_id)
         assert template.next_due_date == next_due + relativedelta(months=3)
+
+
+# --- what the cap leaves (FIX-262) -----------------------------------------------
+
+FROZEN_TODAY = utc_today().replace(year=2026, month=12, day=15)
+
+
+def _monthly_parking(user_id, vehicle_id, entry_date):
+    template = ParkingEntry(user_id=user_id, vehicle_id=vehicle_id, date=entry_date, amount=30, title='Permit',
+                            parking_type='permit', recurring=True, recurrence_type='monthly',
+                            next_due_date=entry_date + relativedelta(months=1))
+    db.session.add(template)
+    db.session.commit()
+    return template.id
+
+
+@pytest.mark.parametrize('due, unchecked', [
+    (119, None), (120, None),
+    (121, ('2026-12-15', '2026-12-15')),
+    (132, ('2026-01-15', '2026-12-15')),
+])
+@pytest.mark.parametrize('kind', ['tax', 'parking'])
+def test_the_cap_warning_names_the_newest_unchecked_dates_and_only_when_there_are_some(
+        app, user, monkeypatch, caplog, due, unchecked, kind):
+    monkeypatch.setattr('app.services.utc_today', lambda: FROZEN_TODAY)
+    entry_date = FROZEN_TODAY - relativedelta(months=due)
+    with app.app_context():
+        vehicle = _vehicle(user.id)
+        if kind == 'tax':
+            _recurring_tax(user.id, vehicle.id, entry_date=entry_date, next_due=entry_date + relativedelta(months=1))
+        else:
+            _monthly_parking(user.id, vehicle.id, entry_date)
+
+    with caplog.at_level('WARNING'):
+        (process_recurring_tax_entries if kind == 'tax' else process_recurring_parking_entries)(app)
+
+    warnings = [record.getMessage() for record in caplog.records if 'backfill cap' in record.getMessage()]
+    if unchecked is None:
+        assert warnings == []
+        return
+    assert len(warnings) == 1
+    assert f'from {unchecked[0]} to {unchecked[1]}' in warnings[0]
+    assert 'older occurrences' not in warnings[0]

@@ -21,6 +21,10 @@ fi
 
 SUPERUSER=postgres
 MIGRATION_ROLE=gearcargo_role_migration
+# Written once the app's role and database are known to exist. A cluster without it is checked
+# on the next start: initdb alone leaves a valid-looking cluster with neither (FIX-106).
+SETUP_COMPLETE_MARKER="$PGDATA/gearcargo-setup-complete"
+SERVER_SETTINGS_HEADING='# --- GearCargo single-image overrides ---'
 export PGHOST=/tmp PGPORT="$GC_DB_PORT"
 
 sql() {  # sql ROLE DATABASE [psql options] < statements
@@ -49,11 +53,35 @@ HBA
     chown postgres:postgres "$PGDATA/pg_hba.conf"
 }
 
-init_cluster() {
+refuse_superuser_name() {
     if [ "$GC_DB_USER" = "$SUPERUSER" ]; then
         echo "[postgres-setup] ERROR: DATABASE_URL uses the role name '$SUPERUSER', which belongs to the database superuser. Choose another user name." >&2
         exit 1
     fi
+}
+
+write_server_settings() {
+    grep -qF -- "$SERVER_SETTINGS_HEADING" "$PGDATA/postgresql.conf" && return 0
+    # Loopback-only, sane defaults (tunable via env at build/run time).
+    cat >> "$PGDATA/postgresql.conf" <<CONF
+
+$SERVER_SETTINGS_HEADING
+listen_addresses = '127.0.0.1'
+port = ${GC_DB_PORT}
+unix_socket_directories = '/tmp'
+shared_buffers = '${PG_SHARED_BUFFERS:-128MB}'
+max_connections = ${PG_MAX_CONNECTIONS:-100}
+CONF
+    chown postgres:postgres "$PGDATA/postgresql.conf"
+}
+
+mark_setup_complete() {
+    : > "$SETUP_COMPLETE_MARKER"
+    chown postgres:postgres "$SETUP_COMPLETE_MARKER"
+}
+
+init_cluster() {
+    refuse_superuser_name
     echo "[postgres-setup] Initialising new PostgreSQL 16 cluster at $PGDATA ..."
 
     # initdb refuses a non-empty dir; a bind-mount can contain a stray lost+found.
@@ -68,17 +96,7 @@ init_cluster() {
         --auth-host=scram-sha-256 \
         --encoding=UTF8 --lc-collate=C --lc-ctype=C
 
-    # Loopback-only, sane defaults (tunable via env at build/run time).
-    cat >> "$PGDATA/postgresql.conf" <<CONF
-
-# --- GearCargo single-image overrides ---
-listen_addresses = '127.0.0.1'
-port = ${GC_DB_PORT}
-unix_socket_directories = '/tmp'
-shared_buffers = '${PG_SHARED_BUFFERS:-128MB}'
-max_connections = ${PG_MAX_CONNECTIONS:-100}
-CONF
-    chown postgres:postgres "$PGDATA/postgresql.conf"
+    write_server_settings
     write_access_rules
 
     echo "[postgres-setup] Creating role '$GC_DB_USER' and database '$GC_DB_NAME' ..."
@@ -91,7 +109,58 @@ CREATE ROLE :"app_role" LOGIN PASSWORD :'app_password' NOSUPERUSER NOCREATEROLE 
 CREATE DATABASE :"app_database" OWNER :"app_role";
 SQL
     stop_server
+    mark_setup_complete
     echo "[postgres-setup] Cluster initialised."
+}
+
+# complete: the app's role and database exist. unfinished: a cluster with no database and no role
+# of anyone's, which is what an interrupted first start leaves. Anything else is someone's data.
+setup_state() {
+    sql "$SUPERUSER" postgres -v app_role="$GC_DB_USER" -v app_database="$GC_DB_NAME" <<'SQL'
+SELECT CASE
+    WHEN EXISTS (SELECT FROM pg_roles WHERE rolname = :'app_role')
+     AND EXISTS (SELECT FROM pg_database WHERE datname = :'app_database') THEN 'complete'
+    WHEN NOT EXISTS (SELECT FROM pg_database WHERE datname NOT IN ('postgres', 'template0', 'template1'))
+     AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname !~ '^pg_' AND rolname NOT IN (current_user, :'app_role'))
+        THEN 'unfinished'
+    ELSE 'ambiguous'
+END;
+SQL
+}
+
+finish_first_setup() {
+    refuse_superuser_name
+    echo "[postgres-setup] The first start stopped before the app's role and database existed — finishing it ..."
+    GC_APP_PASSWORD="$GC_DB_PASS" sql "$SUPERUSER" postgres \
+        -v app_role="$GC_DB_USER" -v app_database="$GC_DB_NAME" <<'SQL'
+\getenv app_password GC_APP_PASSWORD
+SELECT format('CREATE ROLE %I', :'app_role') WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'app_role') \gexec
+ALTER ROLE :"app_role" LOGIN PASSWORD :'app_password' NOSUPERUSER NOCREATEROLE CREATEDB;
+CREATE DATABASE :"app_database" OWNER :"app_role";
+SQL
+}
+
+# For a cluster that has never been confirmed: finish an interrupted first start, accept a
+# finished one, and stop without changing anything when the data is not recognisably either.
+confirm_existing_cluster() {
+    local state
+    write_server_settings
+    start_on_socket
+    state=$(setup_state) || state=unverifiable
+    case "$state" in
+        complete) ;;
+        unfinished) finish_first_setup ;;
+        unverifiable)
+            stop_server
+            echo "[postgres-setup] WARNING: could not sign in as '$SUPERUSER' to check that the role '$GC_DB_USER' and the database '$GC_DB_NAME' exist; continuing as before." >&2
+            return 0 ;;
+        *)
+            stop_server
+            echo "[postgres-setup] ERROR: $PGDATA holds a PostgreSQL cluster with data in it, but not both the role '$GC_DB_USER' and the database '$GC_DB_NAME' that DATABASE_URL names. Nothing was changed. If DATABASE_URL was edited, restore the user and database name this installation was created with; see DEPLOY.md, \"The database does not match DATABASE_URL\"." >&2
+            exit 1 ;;
+    esac
+    stop_server
+    mark_setup_complete
 }
 
 app_role_is_superuser() {
@@ -165,6 +234,7 @@ fi
 
 if ! grep -qE '^local[[:space:]].*[[:space:]]trust$' "$PGDATA/pg_hba.conf"; then
     echo "[postgres-setup] Existing cluster found (PG_VERSION=$(cat "$PGDATA/PG_VERSION")) — no initdb."
+    [ -e "$SETUP_COMPLETE_MARKER" ] || confirm_existing_cluster
     exit 0
 fi
 
@@ -178,3 +248,5 @@ if role_exists "$MIGRATION_ROLE"; then
 fi
 write_access_rules
 stop_server
+# Only a cluster that already served the app was ever set up this way.
+mark_setup_complete

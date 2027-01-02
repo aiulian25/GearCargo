@@ -1,6 +1,6 @@
 # Receipt suggestions from existing OCR text
 
-[F01-B](../PERFORMANCE_AND_FEATURE_ROADMAP.md#f01-b--extract-conservative-receipt-suggestions)
+F01-B
 adds a [local parser](../frontend/src/utils/receiptSuggestions.js) for a single receipt.
 It works offline with text already available to the signed-in user. It has no
 access to the account, attachment, network, clock, locale or storage. It cannot

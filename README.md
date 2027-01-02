@@ -259,9 +259,16 @@ sh gearcargo-install.sh          # writes docker-compose.yml, .env.example, setu
 # 3. Open the printed URL and create your admin account.
 ```
 
-`setup.sh` asks only for your URL (and whether a reverse proxy runs on this host);
+`setup.sh` asks only for the app port, your URL (it suggests `http://localhost:<port>` for the
+port you chose) and whether a reverse proxy runs on this host;
 it generates all secrets **inside the image** — including a valid Fernet
 `ENCRYPTION_KEY` and VAPID push keys — so the host needs nothing but Docker.
+
+Running it again on an installed folder changes nothing and starts the app. It
+refuses, without writing anything, a folder that has `secrets/vapid_private_key`,
+`secrets/backup_passphrase` or a database in `volumes/pgdata` but no `.env`:
+new secrets could not read those. Put the installation's `.env` back, or move
+those files away to start over ([DEPLOY.md](DEPLOY.md#2-download-the-compose-file)).
 
 In the bundled configuration, only the app port is published; PostgreSQL and
 Redis listen on `127.0.0.1` **inside** the container. Put a reverse proxy in front for HTTPS
@@ -269,6 +276,9 @@ Redis listen on `127.0.0.1` **inside** the container. Put a reverse proxy in fro
 HTTPS. On this machine, `http://localhost:<APP_PORT>` also works when that exact address is your
 `APP_URL` (while `CSRF_TRUSTED_ORIGINS` is empty) or an entry in `CSRF_TRUSTED_ORIGINS`; see
 [Sign-in fails with "Login failed" or "Request verification failed"](#sign-in-fails-with-login-failed-or-request-verification-failed).
+An installation made by an earlier `setup.sh` with another port kept `http://localhost:5000`; set
+`APP_URL` and `CORS_ORIGINS` in `.env` to the address you open and run `docker compose up -d`.
+No secret changes.
 
 Client IP addresses (rate limits, IP blocks, audit log) come from `X-Forwarded-For`
 only when you name the proxy; nothing is trusted by default. `setup.sh` writes
@@ -463,14 +473,20 @@ openssl rand -hex 32
 > backup passphrases) via HKDF. Preserve recovery copies of the old keys and
 > verify re-encryption before removing them:
 > 1. Generate a new key (command above).
-> 2. Redeploy with the new value in `ENCRYPTION_KEY` and the **old** value in
->    `ENCRYPTION_KEYS_OLD` (comma-separated for multiple). New data is written
+> 2. Put the new value in `ENCRYPTION_KEY` in `.env` and the **old** value
+>    (comma-separated for several) in the file `secrets/encryption_keys_old`, readable by
+>    UID 1000 (`chmod 600`, owner 1000), then `docker compose up -d`. Compose does not pass an
+>    `ENCRYPTION_KEYS_OLD` line from `.env` into the container; the app reads the mounted
+>    file first and the variable only when it runs without Compose. New data is written
 >    under the new key; retained old keys allow older ciphertext to decrypt.
 > 3. Re-encrypt all existing rows under the new key:
 >    `docker compose exec gearcargo python scripts/reencrypt_pii.py --execute`
 >    (run without `--execute` first for a dry run).
-> 4. Once it reports `0` undecryptable rows, remove `ENCRYPTION_KEYS_OLD` and
->    redeploy.
+> 4. Once it says `Done` and exits 0, delete `secrets/encryption_keys_old` and redeploy.
+>    That means every stored value, queued e-mail, push and backup deliveries
+>    included, was read back with the new key alone. `NOT COMPLETE` (exit 2)
+>    means keep the old key and run it again. It does not run during a restore
+>    (exit 3).
 
 #### 5. DB_PASSWORD (PostgreSQL password)
 
@@ -512,15 +528,13 @@ pip install py-vapid
 
 python3 -c "
 from py_vapid import Vapid
-from cryptography.hazmat.primitives.serialization import (
-    Encoding, PublicFormat, PrivateFormat, NoEncryption
-)
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 import base64
 v = Vapid()
 v.generate_keys()
-priv = base64.urlsafe_b64encode(
-    v._private_key.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
-).rstrip(b'=').decode()
+# Private: the raw 32-byte scalar in URL-safe base64 (P-256 keys have no Raw private format)
+priv = base64.urlsafe_b64encode(v._private_key.private_numbers().private_value.to_bytes(32, 'big')).rstrip(b'=').decode()
+# Public: uncompressed P-256 point (65 bytes) in URL-safe base64 (required by browsers)
 pub = base64.urlsafe_b64encode(
     v._private_key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
 ).rstrip(b'=').decode()
@@ -843,15 +857,17 @@ Destination order is significant: the first enabled destination is treated as pr
 
 ### Restore from Backup
 
-**Using the web interface (recommended):**
-1. Go to Settings > Backup
-2. Click "Restore"
-3. Upload your backup file
-4. Choose merge or replace mode
+There are two kinds of restore, for two different jobs:
 
-The web restore runs inside the container against the embedded database, so no
-CLI restore script is needed. For a full deployment move, use the admin
-full-state export/import endpoints described above.
+**Your own data, in the web interface:** Settings > Backup > Restore takes a personal
+backup (`.zip`, or an encrypted `.zip.gcb` with its passphrase) and **merges** it into
+your account: it adds what is missing and does not delete anything. There is no
+replace choice on this screen.
+
+**A whole installation, as an administrator:** a system archive (`.tar.gz`, or
+`.tar.gz.gcb`) **replaces** every account, record and file. There is no screen for
+this; use the admin API (`POST /api/backup/system/import`, described above) or the
+command below for an archive already on the server.
 
 **From a file already on the server (system archives):**
 ```bash
@@ -955,7 +971,7 @@ Base URL: `/api/`
 ### Widget API (Gethomepage)
 | Endpoint | Method | Auth | Description |
 |----------|--------|------|-------------|
-| `/api/widget/v1/homepage` | GET | API Key | Summary stats (vehicles, services, reminders) |
+| `/api/widget/v1/homepage` | GET | API Key | Summary stats (vehicles, services, reminders). `reminders` counts every open reminder; `due_soon` counts the actionable due groups that are overdue or due within your alert window (Settings, 14 days unless changed), without snoozed ones, alike items grouped, at most 60; `due_available` is `false` when those could not be read, so `due_soon: 0` and `next_due: None` then mean unknown. `fines_owed` is the outstanding fines converted to the profile currency, or `N/A` when a fine's currency has no rate |
 | `/api/widget/v1/vehicles` | GET | API Key | Per-vehicle detail stats |
 | `/api/widget/api-key` | POST | JWT + password (and 2FA code) | Generate/regenerate API key; a new password revokes it |
 | `/api/widget/api-key` | GET | JWT | Get current API key |

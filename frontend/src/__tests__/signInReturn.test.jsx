@@ -7,7 +7,7 @@ import { signInPath, signInReturnPath } from '../utils/signInReturn'
 
 const auth = vi.hoisted(() => ({ isAuthenticated: true, isLoading: false, user: { id: 1 } }))
 vi.mock('../contexts/AuthContext', () => ({ useAuth: () => auth }))
-vi.mock('../contexts/LanguageContext', () => ({ useTranslation: () => ({ t: key => key.split('.').reduce((value, part) => value?.[part], translations.en) || key }) }))
+vi.mock('../contexts/LanguageContext', () => ({ useTranslation: () => ({ t: key => key.split('.').reduce((value, part) => value?.[part], translations.en) || key }), useCurrency: () => ({ symbolFor: code => code }) }))
 vi.mock('../layouts/AppLayout', () => ({ default: () => <Outlet /> }))
 vi.mock('../layouts/AuthLayout', () => ({ default: ({ children }) => children }))
 vi.mock('../components/PWA', () => ({ InstallPrompt: () => null, UpdatePrompt: () => null, PullToRefresh: () => null }))

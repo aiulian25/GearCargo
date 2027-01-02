@@ -105,6 +105,8 @@ class Backup(db.Model):
 QUARTER_MONTHS = (1, 4, 7, 10)
 FIRST_DAY_OF_MONTH = 1
 MONDAY = 0
+# A quarterly schedule repeats within about three months; a year bounds the search with room to spare.
+NEXT_RUN_LOOKAHEAD_DAYS = 370
 
 
 class BackupSchedule(db.Model):
@@ -264,59 +266,28 @@ class BackupSchedule(db.Model):
         return False
 
     def calculate_next_run(self):
-        """Calculate the next run date based on frequency."""
-        from datetime import timedelta
-        
+        """The slot the dispatcher will take next, or None when the schedule is off.
+
+        The dispatcher runs a schedule during its hour on a day it is due, once a day. Dates alone
+        were compared, so a slot later today was reported as the next period's (FIX-247).
+        """
+        from datetime import time, timedelta
+
+        if self.enabled is False:
+            self.next_run_at = None
+            return None
         now = datetime.now(timezone.utc)
-        
-        if self.frequency == 'weekly':
-            # Next occurrence of the specified day of week
-            days_ahead = self.day_of_week - now.weekday()
-            if days_ahead <= 0:  # Target day already happened this week
-                days_ahead += 7
-            next_date = now.date() + timedelta(days=days_ahead)
-            self.next_run_at = datetime.combine(next_date, datetime.min.time().replace(hour=self.hour))
-            
-        elif self.frequency == 'monthly':
-            # Next occurrence on the specified day of month
-            year = now.year
-            month = now.month
-            day = self.scheduled_day(year, month)
-            
-            if now.day >= day:  # Already passed this month
-                month += 1
-                if month > 12:
-                    month = 1
-                    year += 1
-                day = self.scheduled_day(year, month)
-            
-            self.next_run_at = datetime(year, month, day, self.hour)
-            
-        elif self.frequency == 'quarterly':
-            # R4-22: the first quarter month that is still ahead — including the
-            # CURRENT month when its day has not passed yet. The previous code
-            # shifted the month by `3 - 3` (a no-op) and then searched strictly
-            # `qm > month`, which excluded the current quarter month and landed a
-            # whole quarter late (3 October reported January, not 15 October).
-            year = now.year
-            day_this_month = self.scheduled_day(year, now.month)
+        today = now.date()
+        ran_today = self.last_run_at is not None and self.last_run_at.date() == today
+        todays_slot_open = now.hour <= self.hour and not ran_today
+        for offset in range(NEXT_RUN_LOOKAHEAD_DAYS):
+            day = today + timedelta(days=offset)
+            if (offset or todays_slot_open) and self.is_due_on(day):
+                self.next_run_at = datetime.combine(day, time(self.hour))
+                return self.next_run_at
+        self.next_run_at = None
+        return None
 
-            next_quarter = next(
-                (quarter_month for quarter_month in QUARTER_MONTHS
-                 if quarter_month > now.month
-                 or (quarter_month == now.month and now.day < day_this_month)),
-                None,
-            )
-            if next_quarter is None:      # past the last quarter month this year
-                next_quarter = QUARTER_MONTHS[0]
-                year += 1
-
-            month = next_quarter
-            day = self.scheduled_day(year, month)
-            self.next_run_at = datetime(year, month, day, self.hour)
-        
-        return self.next_run_at
-    
     def to_dict(self):
         """Convert to dictionary."""
         destinations = self.get_external_destinations()

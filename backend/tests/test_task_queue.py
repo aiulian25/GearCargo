@@ -1,3 +1,4 @@
+import pytest
 """Unit tests for the background task queue abstraction.
 
 See app/services/task_queue.py. ``resolve_backend`` is a pure selector; the
@@ -94,3 +95,32 @@ def test_thread_backend_bounds_running_and_waiting_tasks(monkeypatch):
         finally:
             release.set()
     assert count == 102
+
+
+# FIX-115: dispatch and readiness read the backend setting the same way, whatever its case or spaces.
+@pytest.mark.parametrize('setting, queued_on_rq', [
+    ('rq', True), ('RQ', True), ('  RQ  ', True), ('Rq', True), ('thread', False), (None, False),
+])
+def test_readiness_watches_the_queue_that_dispatch_uses(app, monkeypatch, setting, queued_on_rq):
+    from app.services import task_queue
+    from app.services.readiness import Readiness
+    queued = []
+
+    class Queue:
+        def enqueue(self, func, *args, **kwargs):
+            queued.append(func)
+
+    monkeypatch.setattr(task_queue, '_rq_queue', Queue)
+    monkeypatch.setattr(task_queue, '_spawn_thread', lambda func, args, kwargs: None)
+    if setting is None:
+        app.config.pop('TASK_QUEUE_BACKEND', None)
+    else:
+        app.config['TASK_QUEUE_BACKEND'] = setting
+    app.config['REDIS_URL'] = 'redis://127.0.0.1:6399/0'
+
+    with app.app_context():
+        task_queue.enqueue_task(print)
+        watched = 'task_queue' in Readiness(app).specification()['redis_dependencies']
+
+    assert bool(queued) is queued_on_rq
+    assert watched is queued_on_rq

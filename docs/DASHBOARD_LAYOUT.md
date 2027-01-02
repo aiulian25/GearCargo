@@ -72,7 +72,9 @@ Fuel, one-off repairs and other unscheduled costs are excluded.
 
 - The dashed line shows the sum of monthly budgets set for active vehicles.
   Vehicles without budgets still contribute costs. With no budget set, the
-  chart shows the estimates alone. A budget of zero is a set budget.
+  chart shows the estimates alone. A budget of zero is a set budget, and vehicle
+  responses return it as 0. A budget is given when the vehicle is created
+  (`monthly_budget`); the ordinary vehicle update leaves it unchanged.
 - If a conversion is missing, the breakdown still shows known amounts.
   The affected month has no total. The year total, budget line and all
   over-budget indicators stay hidden until the figures are complete.
@@ -123,7 +125,9 @@ and only appear with the garage. Before F02-C, every row made nine API reads.
   **Quick actions** in the editor loads the list once for the favourite selector.
   The editor retains the list across preview and back.
 - The garage and both feeds [share the vehicle list](../frontend/src/hooks/useDashboardData.js).
-  The feeds need to know whether any vehicles are active. A failed first
+  The feeds need to know whether any vehicles are active. The due feed is the
+  exception once it has loaded: reminders and tasks that belong to no vehicle are
+  listed with an empty garage too. A failed first
   read keeps its retry action even with the garage hidden. Hiding the last
   consumer stops retries. A synced receipt that changes mileage while only a
   feed is visible marks the list for refresh when the garage returns.

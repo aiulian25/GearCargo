@@ -1,6 +1,6 @@
 /* eslint-disable no-undef */
 // Real Chromium + built service worker + Flask cookie-authentication acceptance.
-// See docs/OFFLINE_WRITES.md for the isolated fixture and invocation.
+// See docs/OFFLINE_RECOVERY.md (isolated browser checks) for the fixture and invocation.
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { readFile, mkdir } from 'node:fs/promises'

@@ -140,3 +140,109 @@ def test_dismiss_is_idempotent(app, client, user, auth_headers):
                            headers=auth_headers(user.id)).status_code == 200
     with app.app_context():
         assert DueDismissal.query.filter_by(kind='tax', ref_id=tx_id).count() == 1
+
+
+# FIX-175: a dismissal and its Undo apply to the occurrence that was on screen.
+import pytest
+
+
+@pytest.fixture
+def tax(app, client, user, auth_headers):
+    """A tax due in two days, with helpers to move it, act on it and read what is stored."""
+    with app.app_context():
+        tax_id = _mk_due_tax(user.id, _mk_vehicle(user.id).id, next_due=TODAY + timedelta(days=2)).id
+    headers = auth_headers(user.id)
+
+    def day(offset):
+        return (TODAY + timedelta(days=offset)).isoformat()
+
+    def move_to(offset):
+        with app.app_context():
+            db.session.get(TaxEntry, tax_id).next_due_date = TODAY + timedelta(days=offset)
+            db.session.commit()
+
+    def act(action, **occurrence):
+        return client.post(f'/api/due/{action}', headers=headers, json={'kind': 'tax', 'ref_id': tax_id, **occurrence})
+
+    def stored_offsets():
+        with app.app_context():
+            return sorted((row.due_date - TODAY).days for row in DueDismissal.query.filter_by(ref_id=tax_id))
+
+    def is_listed():
+        return any(item['kind'] == 'tax' for item in client.get('/api/due?days=60', headers=headers).get_json()['items'])
+
+    return day, move_to, act, stored_offsets, is_listed
+
+
+def test_a_dismissal_of_a_date_the_item_no_longer_has_is_refused(tax):
+    day, move_to, act, stored_offsets, is_listed = tax
+    move_to(5)
+
+    stale = act('dismiss', due_date=day(2))
+
+    assert (stale.status_code, stale.get_json()['code'], stale.get_json()['due_date']) == (409, 'DUE_ITEM_CHANGED', day(5))
+    assert stored_offsets() == [] and is_listed()
+
+    current = act('dismiss', due_date=day(5))
+    assert (current.status_code, current.get_json()['due_date']) == (200, day(5))
+    assert stored_offsets() == [5] and not is_listed()
+
+
+def test_undo_restores_the_occurrence_it_names_and_leaves_an_earlier_dismissal(tax):
+    day, move_to, act, stored_offsets, is_listed = tax
+    move_to(5)
+    act('dismiss', due_date=day(5))
+    move_to(9)
+    act('dismiss', due_date=day(9))
+    assert stored_offsets() == [5, 9]
+
+    assert act('undismiss', due_date=day(9)).status_code == 200
+
+    assert stored_offsets() == [5] and is_listed()
+    move_to(5)
+    assert not is_listed()
+
+
+def test_a_repeated_dismissal_stores_one_row(tax):
+    day, _, act, stored_offsets, _ = tax
+
+    assert [act('dismiss', due_date=day(2)).status_code for _ in range(3)] == [200, 200, 200]
+
+    assert stored_offsets() == [2]
+
+
+def test_a_client_that_names_no_occurrence_still_works_as_before(tax):
+    day, move_to, act, stored_offsets, is_listed = tax
+    move_to(5)
+    assert act('dismiss').status_code == 200
+    move_to(9)
+    assert act('dismiss').status_code == 200
+    assert stored_offsets() == [5, 9]
+
+    assert act('undismiss').status_code == 200
+
+    assert stored_offsets() == [] and is_listed()
+
+
+def test_a_date_that_is_not_a_date_is_refused(tax):
+    _, _, act, stored_offsets, _ = tax
+
+    assert act('dismiss', due_date='soon').status_code == 400
+    assert stored_offsets() == []
+
+
+def test_a_reminder_is_held_to_its_shown_date_too(app, client, user, auth_headers):
+    with app.app_context():
+        reminder = Reminder(user_id=user.id, vehicle_id=_mk_vehicle(user.id).id, title='MOT', due_date=TODAY + timedelta(days=3))
+        db.session.add(reminder)
+        db.session.commit()
+        reminder_id = reminder.id
+    headers = auth_headers(user.id)
+    body = {'kind': 'reminder', 'ref_id': reminder_id}
+
+    stale = client.post('/api/due/dismiss', headers=headers, json={**body, 'due_date': (TODAY + timedelta(days=1)).isoformat()})
+    shown = client.post('/api/due/dismiss', headers=headers, json={**body, 'due_date': (TODAY + timedelta(days=3)).isoformat()})
+
+    assert (stale.status_code, shown.status_code) == (409, 200)
+    with app.app_context():
+        assert db.session.get(Reminder, reminder_id).dismissed is True

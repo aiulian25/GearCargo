@@ -11,6 +11,9 @@ import { useUnsavedChanges } from '../../hooks/useUnsavedChanges'
 import { taxApi, insuranceApi } from '../../services/api'
 import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import ReceiptUpload from '../../components/ReceiptUpload'
+import { UNKNOWN_CURRENCY_SYMBOL, formCurrency, withoutUnknownCurrency } from '../../utils/entryCurrency'
+import { withSavedOption } from '../../utils/savedOption'
+import { lowestAmount } from '../../utils/statedAmount'
 
 // SVG Icons
 const Icons = {
@@ -45,6 +48,9 @@ const Icons = {
   ),
 }
 
+// Types the server accepts and this form does not offer for a new record.
+const SAVED_TYPE_LABELS = { insurance: 'taxTypes.insurance' }
+
 export default function AddVehicleTax() {
   return <VehicleRecordForm acceptReceipt="tax" form={TaxForm} getRecord={taxApi.get} getPolicies={insuranceApi.getAll} />
 }
@@ -77,7 +83,7 @@ function TaxForm({ vehicleId, editId, vehicle, entry, mutation, prefill, insuran
       ...(hasDescription && { description: entry.description }),
       tax_type: entry?.tax_type || '',
       amount: entry?.amount ?? prefill?.amount ?? '',
-      currency: entry?.currency || prefill?.currency || currency.code,
+      currency: formCurrency(entry, prefill, currency.code),
       status: entry?.status || 'paid',
       // The API returns the valid-until date as due_date.
       valid_until: entry?.due_date?.split('T')[0] || '',
@@ -88,7 +94,7 @@ function TaxForm({ vehicleId, editId, vehicle, entry, mutation, prefill, insuran
       insurance_policy_id: entry?.insurance_policy_id || '',
     }
   })
-  const entryCurrencySymbol = symbolFor(watch('currency'))
+  const entryCurrencySymbol = watch('currency') ? symbolFor(watch('currency')) : UNKNOWN_CURRENCY_SYMBOL
   
   // Watch recurring toggle
   const isRecurring = useWatch({ control, name: 'recurring' })
@@ -111,13 +117,13 @@ function TaxForm({ vehicleId, editId, vehicle, entry, mutation, prefill, insuran
     setError('')
 
     try {
-      const payload = {
+      const payload = withoutUnknownCurrency({
         ...data,
         ...review.link,
         vehicle_id: parseInt(vehicleId),
         amount: parseFloat(data.amount),
         insurance_policy_id: data.insurance_policy_id ? parseInt(data.insurance_policy_id) : null,
-      }
+      })
       if (receipt) {
         payload.status = 'paid'
         payload.valid_until = data.valid_until || null
@@ -156,14 +162,15 @@ function TaxForm({ vehicleId, editId, vehicle, entry, mutation, prefill, insuran
     }
   }
   
-  const taxTypes = [
+  // A record keeps the type it was saved with, also one this list does not offer for new records.
+  const taxTypes = withSavedOption([
     { value: 'road_tax', label: t('taxTypes.roadTax') || 'Road Tax' },
     { value: 'registration', label: t('taxTypes.registration') || 'Registration' },
     { value: 'inspection', label: t('taxTypes.inspection') || 'Technical Inspection (MOT/ITV)' },
     { value: 'emissions', label: t('taxTypes.emissions') || 'Emissions Test' },
     { value: 'toll', label: t('taxTypes.toll') || 'Toll/Vignette' },
     { value: 'other', label: t('taxTypes.other') || 'Other Tax/Fee' },
-  ]
+  ], entry?.tax_type, entry?.tax_type && SAVED_TYPE_LABELS[entry.tax_type] && t(SAVED_TYPE_LABELS[entry.tax_type]))
 
   return (
     <div className="pb-4">
@@ -274,7 +281,7 @@ function TaxForm({ vehicleId, editId, vehicle, entry, mutation, prefill, insuran
                 {...register('amount', {
                   ...review.rules.total_cost,
                   required: t('addTax.amountRequired') || 'Amount is required',
-                  min: { value: Number(prefill?.amount) < 0 ? -99999999.99 : 0.01, message: t('addTax.invalidAmount') || 'Invalid amount' }
+                  min: { value: lowestAmount(entry, prefill), message: t('addTax.invalidAmount') || 'Invalid amount' }
                 })}
                 className="input"
                 placeholder="0.00"

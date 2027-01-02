@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, within, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { LanguageProvider, useLanguage } from '../contexts/LanguageContext'
 import { translations } from '../i18n/translations'
 import Checklists from '../pages/checklists/Checklists'
 import api, { checklistApi, vehicleApi } from '../services/api'
+import toast from 'react-hot-toast'
 
 const user = vi.hoisted(() => ({ id: 7 }))
 vi.mock('../contexts/AuthContext', () => ({ useAuth: () => ({ user }) }))
@@ -278,7 +279,7 @@ it('logs one service, refreshes only alerts and retries a failed refresh without
   fireEvent.click(confirm)
   fireEvent.click(confirm)
   expect(vehicleApi.completeHealthAction).toHaveBeenCalledWith(1,
-    { component: 'general_service', mileage: 12345, notes: 'Changed filter' })
+    { component: 'general_service', mileage: 12345, notes: 'Changed filter' }, expect.anything())
   expect(checklistApi.getRecommendations).toHaveBeenCalledTimes(1)
   await act(async () => save.resolve({ data: { success: true, service_entry_id: 7 } }))
   expect(dialog.getByRole('status').textContent).toContain(health.markDoneSuccess)
@@ -315,7 +316,7 @@ it.each([
   fireEvent.click(await alerts.findByRole('button', markDone))
   fireEvent.click(screen.getByRole('button', { name: health.markDoneConfirm }))
   await screen.findByText(health.markDoneSuccess)
-  expect(vehicleApi.completeHealthAction).toHaveBeenCalledWith(1, { component: 'general_service' })
+  expect(vehicleApi.completeHealthAction).toHaveBeenCalledWith(1, { component: 'general_service' }, expect.anything())
   expect(checklistApi.getRecommendations).toHaveBeenCalledTimes(2)
   expect(Boolean(alerts.queryByRole('link'))).toBe(visible)
   expect(Boolean(alerts.queryByText(translations.en.checklistsPage.allGood))).toBe(!visible)
@@ -335,4 +336,103 @@ it('keeps a failed Mark Done editable without refreshing either section', async 
   expect(document.activeElement).toBe(button)
   expect(checklistApi.getRecommendations).toHaveBeenCalledTimes(1)
   expect(checklistApi.getChecklists).toHaveBeenCalledTimes(1)
+})
+
+
+// FIX-169: a completion that is tried again carries the same operation key; a different one does not.
+it('sends one operation key for a retried Mark Done and a new one after the note changes or it succeeds', async () => {
+  const complete = vi.spyOn(vehicleApi, 'completeHealthAction')
+    .mockRejectedValueOnce({ response: { data: { error: 'Try later' } } })
+    .mockRejectedValueOnce({ response: { data: { error: 'Try later' } } })
+    .mockResolvedValue({ data: { success: true, service_entry_id: 9 } })
+  const alerts = await openPage()
+  fireEvent.click(await alerts.findByRole('button', markDone))
+  const dialog = within(screen.getByRole('dialog'))
+  const confirm = () => fireEvent.click(dialog.getByRole('button', { name: health.markDoneConfirm }))
+  const keyOf = call => complete.mock.calls[call][2].headers['Idempotency-Key']
+
+  confirm()
+  await dialog.findByRole('alert')
+  confirm()
+  await waitFor(() => expect(complete).toHaveBeenCalledTimes(2))
+  expect(keyOf(1)).toBe(keyOf(0))
+
+  await dialog.findByRole('alert')
+  fireEvent.change(dialog.getByRole('textbox'), { target: { value: 'Changed filter' } })
+  confirm()
+  await waitFor(() => expect(complete).toHaveBeenCalledTimes(3))
+  expect(keyOf(2)).not.toBe(keyOf(0))
+  expect(complete.mock.calls[2][2].headers['X-GearCargo-Mutation-Version']).toBe('1')
+})
+
+// FIX-085: the odometer is sent as typed when it is a whole number of zero or more, and refused otherwise.
+it.each([
+  ['', undefined, false],
+  ['0', 0, false],
+  ['1', 1, false],
+  ['9999999', 9999999, false],
+  ['1e3', 1000, false],
+  ['4.99', undefined, true],
+  ['-1', undefined, true],
+])('sends the odometer %j from Mark Done as %j', async (typed, sent, refused) => {
+  checklistApi.getRecommendations.mockResolvedValue(grouped([service]))
+  vi.spyOn(vehicleApi, 'completeHealthAction').mockResolvedValue({ data: { success: true, service_entry_id: 9 } })
+  const alerts = await openPage()
+  fireEvent.click(await alerts.findByRole('button', markDone))
+  const dialog = within(screen.getByRole('dialog', { name: health.markDoneTitle }))
+  fireEvent.change(dialog.getByRole('spinbutton'), { target: { value: typed } })
+  await act(async () => { fireEvent.click(dialog.getByRole('button', { name: health.markDoneConfirm })) })
+
+  if (refused) {
+    expect(vehicleApi.completeHealthAction).not.toHaveBeenCalled()
+    expect(dialog.getByText(translations.en.validation.wholeNumber)).toBeTruthy()
+    return
+  }
+  const expected = sent === undefined ? { component: 'general_service' } : { component: 'general_service', mileage: sent }
+  expect(vehicleApi.completeHealthAction).toHaveBeenCalledWith(1, expected, expect.anything())
+})
+
+// FIX-084: only an accepted item clears the box, and only the text that was sent.
+describe('adding a custom checklist item', () => {
+  const labels = translations.en.seasonalChecklists
+  async function openWinter() {
+    await openPage()
+    fireEvent.click(await screen.findByText(labels.winter.title))
+    return screen.getByRole('textbox', { name: labels.addItem })
+  }
+  const add = async (box, label) => {
+    fireEvent.change(box, { target: { value: label } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: labels.addItem })) })
+  }
+
+  it.each([
+    ['refused', { response: { status: 400, data: { error: 'Too many custom items (max 20)' } } }, labels.addItemRefused],
+    ['unreachable', new Error('Network Error'), labels.addItemFailed],
+  ])('keeps the text and says so when the item is %s, and a retry adds it', async (_name, failure, message) => {
+    const toastError = vi.spyOn(toast, 'error')
+    vi.spyOn(checklistApi, 'addChecklistItem').mockRejectedValueOnce(failure).mockResolvedValueOnce({})
+    const box = await openWinter()
+    await add(box, 'Pack chains')
+    expect(box.value).toBe('Pack chains')
+    expect(toastError).toHaveBeenCalledWith(message)
+
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: labels.addItem })) })
+    expect(checklistApi.addChecklistItem).toHaveBeenCalledTimes(2)
+    expect(screen.getByRole('textbox', { name: labels.addItem }).value).toBe('')
+  })
+
+  it('keeps what was typed while a slow addition was saved, and the box after a failed refresh', async () => {
+    const saved = Promise.withResolvers()
+    vi.spyOn(checklistApi, 'addChecklistItem').mockReturnValueOnce(saved.promise)
+    const toastError = vi.spyOn(toast, 'error')
+    const box = await openWinter()
+    await add(box, 'Pack chains')
+    fireEvent.change(box, { target: { value: 'New draft' } })
+    checklistApi.getChecklists.mockRejectedValueOnce(new Error('offline'))
+
+    await act(async () => { saved.resolve({}) })
+
+    expect(screen.getByRole('textbox', { name: labels.addItem }).value).toBe('New draft')
+    expect(toastError).toHaveBeenCalledWith(labels.addItemRefreshFailed)
+  })
 })

@@ -16,6 +16,14 @@ function isoDate(year, month, day) {
   return year >= 1900 && year <= 2100 && parseCalendarDate(date) ? date : null
 }
 
+const invoiceDateLabel = /^(?:invoice date|data facturii|fecha de factura)\b/
+const carriesDate = /\d{1,4}[-/.]\d{1,2}[-/.]\d|\d{1,2} (?:de )?[a-z]+\.? (?:de )?\d{4}|[a-z]+\.? \d{1,2},? \d{4}/
+
+// The line above a standalone date is its heading, unless that line holds a date of its own.
+function headingAbove(previous = '') {
+  return carriesDate.test(previous) ? '' : previous
+}
+
 const paymentLabel = /^(?:payment date|date (?:of payment|paid)|paid on|data platii|fecha de pago)\b *[:=-]? */
 
 function purchaseDate(text) {
@@ -350,12 +358,13 @@ export function parseReceiptSuggestions(text) {
     }
     const date = purchaseDate(text)
     if (date !== undefined) {
-      const previous = rows[index - 1]?.text || ''
       const payment = paymentLabel.test(text)
-      if (taxDocument && /^(?:invoice date|data facturii|fecha de factura)\b/.test(text)) continue
-      if (payment || !otherDate.test(previous) || /\d/.test(previous)) {
-        dates.push({ date, evidence, payment })
-      }
+      // A date on a line of its own belongs to the heading above it. Digits in that heading, such as a
+      // duration, used to detach the date from a renewal or invoice heading and offer it as paid (FIX-227).
+      const heading = /^\d/.test(text) ? headingAbove(rows[index - 1]?.text) : ''
+      const isInvoiceDate = taxDocument && (invoiceDateLabel.test(text) || invoiceDateLabel.test(heading))
+      if (isInvoiceDate) continue
+      if (payment || !otherDate.test(heading)) dates.push({ date, evidence, payment })
       continue
     }
 

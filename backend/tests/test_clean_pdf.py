@@ -117,3 +117,27 @@ def test_page_pixel_budget_checked_before_reading_pixel_data(monkeypatch):
     with pytest.raises(ValueError):
         clean_pdf._read_pages(stream)
     assert len(stream.read()) >= 75
+
+
+# FIX-218: the renderer gets a font cache folder of its own, and it is gone afterwards.
+def test_renderer_gets_a_private_font_cache_that_is_removed(tmp_path, monkeypatch):
+    seen = {}
+    real_popen = clean_pdf.subprocess.Popen
+
+    def recording_popen(command, **options):
+        seen['cache'] = options['env']['XDG_CACHE_HOME']
+        seen['existed'] = clean_pdf.Path(seen['cache']).is_dir()
+        seen['environment'] = set(options['env'])
+        return real_popen(command, **options)
+
+    monkeypatch.setattr(clean_pdf.subprocess, 'Popen', recording_popen)
+    monkeypatch.setenv('HOME', '/nonexistent')
+    monkeypatch.delenv('XDG_CACHE_HOME', raising=False)
+    source = tmp_path / 'source.pdf'
+    _invoice(source)
+
+    clean_pdf.export_clean_pdf(str(source), str(tmp_path / 'clean.pdf'))
+
+    assert len(PdfReader(tmp_path / 'clean.pdf').pages) == 2
+    assert seen['existed'] and not clean_pdf.Path(seen['cache']).exists()
+    assert seen['environment'] == {'PATH', 'LC_ALL', 'XDG_CACHE_HOME'}

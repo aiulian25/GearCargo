@@ -49,7 +49,7 @@ class ServiceEntry(Entry):
     warranty_notes = db.Column(db.Text)
     warranty_expires = db.Column(db.Date)
     # F2: set once we've pushed a "warranty expiring soon" notification.
-    warranty_notified = db.Column(db.Boolean, default=False)
+    warranty_notified = db.Column(db.Boolean, default=False, nullable=False, server_default=db.false())
 
     # Next service
     next_due_date = db.Column(db.Date)

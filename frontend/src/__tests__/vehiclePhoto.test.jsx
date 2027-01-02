@@ -5,6 +5,7 @@ import VehiclePhoto from '../components/vehicles/VehiclePhoto'
 import { LanguageProvider } from '../contexts/LanguageContext'
 import Vehicles from '../pages/vehicles/Vehicles'
 import { vehicleApi } from '../services/api'
+import { translations } from '../i18n/translations'
 
 const original = '/uploads/vehicles/car.jpg?sig=original'
 const small = '/uploads/vehicle-thumbnails/car-128.webp?sig=list'
@@ -72,4 +73,23 @@ it('skips expired candidates online and leaves cached URLs intact offline', () =
   vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
   rerender(<VehiclePhoto vehicle={expired} />)
   expect(image().getAttribute('src')).toBe(expired.photo_thumbnails[640])
+})
+
+// FIX-086: a failed garage read says so and offers Retry, instead of the first-vehicle prompt.
+it('tells a failed garage read from an empty garage and retries it', async () => {
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+  const read = vi.spyOn(vehicleApi, 'getAll')
+    .mockRejectedValueOnce({ response: { status: 503 } })
+    .mockResolvedValueOnce({ data: { vehicles: [] } })
+  localStorage.setItem('language', 'en')
+  render(<LanguageProvider><MemoryRouter><Vehicles /></MemoryRouter></LanguageProvider>)
+
+  expect((await screen.findByRole('alert')).textContent).toBe(translations.en.empty.vehiclesLoadError)
+  expect(screen.queryByText(translations.en.empty.vehiclesTitle)).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: translations.en.common.retry }))
+
+  expect(await screen.findByText(translations.en.empty.vehiclesTitle)).toBeTruthy()
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(read).toHaveBeenCalledTimes(2)
+  localStorage.removeItem('language')
 })

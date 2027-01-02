@@ -5,8 +5,9 @@ GearCargo - Fuel Entry Routes
 from itertools import chain
 
 from flask import Blueprint, request, jsonify, current_app
-from sqlalchemy import case, func
-from sqlalchemy.orm import selectinload
+from sqlalchemy import case, func, null
+from sqlalchemy.orm import contains_eager, selectinload
+from app.services.fleet_rows import with_parent_vehicle
 
 from app import db
 from app.services.mutations import mutation_endpoint, commit_mutation
@@ -31,19 +32,33 @@ from app.utils.timeutils import utc_today
 fuel_bp = Blueprint('fuel', __name__)
 
 
-def _recalculate_vehicle_current_mileage(user_id, vehicle_id):
-    """Set current mileage to the max recorded odometer for this vehicle."""
-    vehicle = Vehicle.query.filter_by(id=vehicle_id, user_id=user_id).first()
-    if not vehicle:
-        return
-
-    max_odometer = db.session.query(func.max(Entry.odometer)).filter(
+def _highest_recorded_odometer(user_id, vehicle_id):
+    return db.session.query(func.max(Entry.odometer)).filter(
         Entry.user_id == user_id,
         Entry.vehicle_id == vehicle_id,
         Entry.odometer.isnot(None)
-    ).scalar()
+    ).scalar() or 0
 
-    vehicle.current_mileage = max_odometer or 0
+
+def _recorded_mileage_before_change(user_id, vehicle_id):
+    """The vehicle, locked, and its highest recorded odometer, read before an entry is changed or deleted."""
+    vehicle = Vehicle.query.filter_by(id=vehicle_id, user_id=user_id).with_for_update().first()
+    return vehicle, _highest_recorded_odometer(user_id, vehicle_id)
+
+
+def _follow_recorded_mileage(user_id, vehicle, highest_before):
+    """Bring the vehicle's mileage in line with its entries after one of them changed or went.
+
+    A reading the owner entered above every recorded odometer is theirs and is never lowered here
+    (FIX-043): an edit of a fill's notes used to set the vehicle back to the highest fill, which hid
+    due work and revived a warranty that had run out by distance. A mileage that only followed the
+    entries keeps following them, so correcting or deleting the highest reading still lowers it.
+    """
+    if not vehicle:
+        return
+    highest_now = _highest_recorded_odometer(user_id, vehicle.id)
+    entered_by_owner = (vehicle.current_mileage or 0) > highest_before
+    vehicle.current_mileage = max(vehicle.current_mileage, highest_now) if entered_by_owner else highest_now
 
 
 def _entry_payload(entry, measurement_status):
@@ -78,14 +93,14 @@ def get_fuel_entries(current_user):
     # FuelEntry inherits date from Entry
     # R4-15: batch the attachments the rows serialize — one query for the
     # page instead of one per entry.
-    entries = query.options(selectinload(FuelEntry.attachments)) \
+    entries = query.options(selectinload(FuelEntry.attachments), contains_eager(FuelEntry.vehicle)) \
         .order_by(FuelEntry.date.desc(), FuelEntry.id.desc()).paginate(
         page=page, per_page=per_page, error_out=False
     )
     statuses = measurement_statuses(current_user.id, entries.items)
 
     return jsonify({
-        'entries': [_entry_payload(entry, statuses.get(entry.id)) for entry in entries.items],
+        'entries': [with_parent_vehicle(entry, _entry_payload(entry, statuses.get(entry.id))) for entry in entries.items],
         'total': entries.total,
         'pages': entries.pages,
         'current_page': page,
@@ -151,7 +166,9 @@ def create_fuel_entry(current_user):
         vehicle_id=vehicle.id,
         date=entry_date,
         odometer=odometer,
-        amount=total_price,
+        # A fill with no price is of unknown cost, not free (FIX-189). Left as None, the column's
+        # default of zero would be stored and every total would count the fill as paid for with nothing.
+        amount=total_price if total_price is not None else null(),
         currency=currency,
         liters=liters,
         price_per_liter=price_per_liter,
@@ -263,6 +280,7 @@ def update_fuel_entry(current_user, entry_id):
         return jsonify(payload), status
 
     previous_position = (entry.date, entry.id)
+    vehicle, highest_before = _recorded_mileage_before_change(current_user.id, entry.vehicle_id)
     for column, value in parsed_columns.items():
         setattr(entry, column, value)
 
@@ -281,7 +299,7 @@ def update_fuel_entry(current_user, entry_id):
     if 'notes' in data:
         entry.notes = data['notes']
 
-    _recalculate_vehicle_current_mileage(current_user.id, entry.vehicle_id)
+    _follow_recorded_mileage(current_user.id, vehicle, highest_before)
     # A date move affects its old and new windows, including same-day ID order.
     measurements = recalculate_efficiencies(entry.vehicle_id, current_user.id,
                                             positions=[previous_position, (entry.date, entry.id)])
@@ -309,9 +327,10 @@ def delete_fuel_entry(current_user, entry_id):
     from app.routes.attachments import documents_deletion_requested, remove_attachments
     if documents_deletion_requested():
         remove_attachments(entry.attachments)
+    vehicle, highest_before = _recorded_mileage_before_change(current_user.id, vehicle_id)
     db.session.delete(entry)
     db.session.flush()
-    _recalculate_vehicle_current_mileage(current_user.id, vehicle_id)
+    _follow_recorded_mileage(current_user.id, vehicle, highest_before)
     recalculate_efficiencies(vehicle_id, current_user.id, positions=[previous_position])
     commit_mutation()
     
@@ -481,11 +500,13 @@ def get_fuel_stats(current_user):
     unconverted = {}
     # Display amounts already have cent precision. Round foreign fill-ups
     # individually just like the ledger, streaming only those two columns.
-    local = [(ccy, amt) for ccy, amt, _, _ in ccy_rows if not ccy or ccy == display_ccy]
+    # Fills without a currency are taken one by one as well (FIX-190): summed first, a +10 and a
+    # −10 of unknown currencies came to nothing and the warning that amounts were left out went away.
+    local = [(ccy, amt) for ccy, amt, _, _ in ccy_rows if ccy == display_ccy]
     foreign = ()
     if len(local) != len(ccy_rows):
         foreign = (db.session.query(currency, cost).select_from(FuelEntry)
-                   .join(Vehicle).filter(*filters, currency != display_ccy, currency != '')
+                   .join(Vehicle).filter(*filters, db.or_(FuelEntry.currency.is_(None), currency != display_ccy))
                    .yield_per(500))
     total_cost, converted, fx_applied = sum_to_display(
         chain(local, foreign), display_ccy, rates, unconverted=unconverted)

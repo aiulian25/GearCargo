@@ -1,3 +1,4 @@
+import { nonNegativeWholeNumber } from '../../utils/wholeNumber'
 import { calendarDaysBetween, parseCalendarDate } from '../../utils/dateFormat'
 import { useState, useEffect, useMemo, useRef } from 'react'
 import { Link } from 'react-router-dom'
@@ -6,6 +7,7 @@ import { useTranslation } from '../../contexts/LanguageContext'
 import { useAuth } from '../../contexts/AuthContext'
 import SeasonalChecklists from '../../components/checklists/SeasonalChecklists'
 import { formatFuelEconomy, resolveFuelSystem } from '../../utils/fuelEconomy'
+import { useOperationKey } from '../../hooks/useMutationIntent'
 
 // SVG Icons
 const Icons = {
@@ -159,6 +161,7 @@ function VehicleRecommendations({ onGarage }) {
   // Mark Done state
   const [completingRec, setCompletingRec] = useState(null)
   const [recForm, setRecForm] = useState({ mileage: '', notes: '' })
+  const completion = useOperationKey(JSON.stringify([completingRec?.occurrence, recForm.mileage, recForm.notes]))
   const [completing, setCompleting] = useState(false)
   const [recError, setRecError] = useState(null)
   const [recSuccess, setRecSuccess] = useState(false)
@@ -181,16 +184,18 @@ function VehicleRecommendations({ onGarage }) {
       const payload = {
         component: 'general_service',
       }
-      if (recForm.mileage !== '') {
-        const mileageInt = parseInt(recForm.mileage, 10)
-        if (!isNaN(mileageInt) && mileageInt > 0) {
-          payload.mileage = mileageInt
-        }
+      // Zero is a reading, and "1e3" is 1000, not 1; a fraction is refused, not cut (FIX-085).
+      const mileage = nonNegativeWholeNumber(recForm.mileage)
+      if (Number.isNaN(mileage)) {
+        setRecError(t('validation.wholeNumber'))
+        return
       }
+      if (mileage !== null) payload.mileage = mileage
       if (recForm.notes.trim()) {
         payload.notes = recForm.notes.trim()
       }
-      const { data } = await vehicleApi.completeHealthAction(completingRec.vehicleId, payload)
+      const { data } = await vehicleApi.completeHealthAction(completingRec.vehicleId, payload, completion.request)
+      completion.finish()
       setRecSuccess(true)
       setCompleted(prev => new Set(prev).add(completingRec.occurrence).add(`service:${data.service_entry_id}`))
       refreshAlerts()

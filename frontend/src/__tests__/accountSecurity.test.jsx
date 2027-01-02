@@ -31,7 +31,7 @@ vi.mock('../contexts/LanguageContext', () => {
     if (typeof value !== 'string') throw new Error(`Missing translation: ${key}`)
     return value.replace(/\{(\w+)\}/g, (_, name) => params[name] ?? `{${name}}`)
   }
-  return { useTranslation: () => ({ t }) }
+  return { useTranslation: () => ({ t }), useCurrency: () => ({ symbolFor: code => code }) }
 })
 vi.mock('../hooks/useDateFormat', () => ({
   useDateFormat: () => ({ formatDateTime: (value) => String(value).slice(0, 16) }),

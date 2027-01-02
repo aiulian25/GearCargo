@@ -130,6 +130,25 @@ export function durableQueue(origin) {
         await mutationDb.pending.put({ ...row, timestamp: existing?.timestamp || row.timestamp })
       })
     },
+    // The 20-second lease can run out while a request is still in flight, and another worker may
+    // then send the same draft and finish it. An attempt marks the row it is about to send; only
+    // the attempt whose mark is still on a live row may write a retry (FIX-267). A row from before
+    // this marker simply gets one on its first claim, and a crashed worker's mark is replaced by
+    // the next claim.
+    claim: entry => mutationDb.transaction('rw', mutationDb.pending, async () => {
+      const current = await mutationDb.pending.get(entry.metadata.id)
+      if (current?.metadata.operationId !== entry.metadata.operationId) return null
+      const attempt = crypto.randomUUID()
+      await mutationDb.pending.put({ ...current, metadata: { ...current.metadata, attempt } })
+      return attempt
+    }),
+    retryLater: (entry, attempt, changes) => mutationDb.transaction('rw', mutationDb.pending, async () => {
+      const current = await mutationDb.pending.get(entry.metadata.id)
+      const isThisAttempt = !!attempt && current?.metadata.operationId === entry.metadata.operationId && current.metadata.attempt === attempt
+      if (!isThisAttempt) return false
+      await mutationDb.pending.put({ ...current, metadata: { ...current.metadata, ...changes } })
+      return true
+    }),
     complete: (entry, result) => mutationDb.transaction('rw', mutationDb.pending, mutationDb.state, mutationDb.receipts, async () => {
       const current = await mutationDb.pending.get(entry.metadata.id)
       if (current?.metadata.operationId !== entry.metadata.operationId) return
@@ -144,6 +163,7 @@ export function durableQueue(origin) {
       if (receipt) {
         const parent = parentResult(receipt.resource, result?.data)
         if (!Number.isSafeInteger(parent?.id) || parent.id < 1 || parent.vehicle_id !== receipt.vehicleId
+            || !Number.isSafeInteger(parent.revision) || parent.revision < 1
             || (receipt.resource === 'charging') !== !!charge
             || (!charge && current.method === 'PUT' && current.path !== `/api/${receipt.resource}/${parent.id}`)) {
           throw new Error('The receipt parent could not be verified. The original operation will be retried.')
@@ -164,10 +184,11 @@ export function durableQueue(origin) {
           linked = { ...receipt, parentId: parent.id }
           await mutationDb.receipts.delete(receipt.id)
         } else {
-          // Link a charging upload against exactly the acknowledged session
-          // revision, even after a worker restart or a delayed upload.
+          // FIX-264: link the upload against exactly the acknowledged revision of its parent, even
+          // after a worker restart or a delayed upload. The number alone can come to mean an edited
+          // policy, or another expense once the first was deleted.
           await mutationDb.receipts.update(receipt.id, {
-            parentId: parent.id, ...(charge && { parentRevision: parent.revision }),
+            parentId: parent.id, parentRevision: parent.revision,
             status: 'pending', identity: entry.metadata.identity,
             bindingRevision: entry.metadata.revision, version: crypto.randomUUID(),
           })

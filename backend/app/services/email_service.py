@@ -5,12 +5,13 @@ Handles all email notifications: alerts, reminders, reports
 
 from collections import defaultdict
 from datetime import datetime, date, timedelta, timezone
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from flask import current_app, render_template_string
 from flask_mail import Message
 from app import mail, db
 from app.services.shared_report import report_cost_note, report_rate_note
 from app.utils.timeutils import utc_today
+from app.utils.units import KM_PER_MILE, distance_to_km, distance_unit
 from typing import List, Dict, Any, Tuple
 import logging
 import re
@@ -28,6 +29,14 @@ def build_unsubscribe_url(user):
         return None
     raw_token = user.generate_unsubscribe_token()
     return f"{link_domain_for(user)}/api/auth/unsubscribe?token={raw_token}"
+
+
+def _account_for_address(address):
+    """The account a message goes to: by sign-in address, else by notification address."""
+    from app.models import User
+    from app.utils.encryption import hash_email
+    return (User.query.filter_by(email=address).first()
+            or User.query.filter_by(notification_email_hash=hash_email(address)).first())
 
 
 def link_domain_for(user=None) -> str:
@@ -261,6 +270,7 @@ MONTHLY_REPORT_TEMPLATE = """
                 <th>Fuel</th>
                 {% if summary.charging_entries %}<th>Charging</th>{% endif %}
                 <th>Service</th>
+                <th>Repairs, parking, tax &amp; insurance</th>
                 <th>Total</th>
             </tr>
         </thead>
@@ -271,6 +281,7 @@ MONTHLY_REPORT_TEMPLATE = """
                 <td class="currency">{{ summary.currency }}{{ v.fuel }}</td>
                 {% if summary.charging_entries %}<td class="currency">{{ summary.currency }}{{ v.charging }}</td>{% endif %}
                 <td class="currency">{{ summary.currency }}{{ v.service }}</td>
+                <td class="currency">{{ summary.currency }}{{ v.other }}</td>
                 <td class="currency" style="font-weight: 500;">{{ summary.currency }}{{ v.total }}</td>
             </tr>
         {% endfor %}
@@ -309,9 +320,15 @@ class EmailService:
         subject: str,
         content_html: str,
         reply_to: str = None,
-        unsubscribe_url: str = None
+        unsubscribe_url: str = None,
+        link_domain: str = None
     ) -> bool:
-        """Send an email with the base template."""
+        """Send an email with the base template.
+
+        The footer's Open App and Manage Notifications go to the recipient's own domain, as the body's links
+        do (FIX-142): *link_domain* when the caller knows the account, otherwise the domain of the account the
+        address belongs to, and APP_URL for an address with no account.
+        """
         if not EmailService.is_enabled():
             logger.warning("Email not enabled, skipping send")
             return False
@@ -319,13 +336,15 @@ class EmailService:
         try:
             app_url = current_app.config.get('APP_URL', 'http://localhost:5000')
             logo_url = f"{app_url}/icons/logo.png"
+            recipient = None if link_domain else _account_for_address(to)
+            footer_url = link_domain or (link_domain_for(recipient) if recipient else app_url)
             
             # Wrap content in base template
             full_html = render_template_string(
                 BASE_TEMPLATE,
                 content=content_html,
                 year=datetime.now(timezone.utc).year,
-                app_url=app_url,
+                app_url=footer_url,
                 logo_url=logo_url,
                 unsubscribe_url=unsubscribe_url or ''
             )
@@ -361,13 +380,8 @@ class EmailService:
     def _log_email_delivery(to_email, subject, status='sent', error=None):
         """Log email delivery to NotificationLog for tracking."""
         try:
-            from app.models import User, NotificationLog
-            user = User.query.filter_by(email=to_email).first()
-            if not user:
-                # Check by notification_email_hash
-                from app.utils.encryption import hash_email
-                email_h = hash_email(to_email)
-                user = User.query.filter_by(notification_email_hash=email_h).first()
+            from app.models import NotificationLog
+            user = _account_for_address(to_email)
             
             if user:
                 log_entry = NotificationLog(
@@ -533,7 +547,7 @@ class EmailService:
         if (EmailService.is_enabled() and run and run.name != 'check_reminders'
                 and enqueue_effect('email', user.id, delivery_key, payload)):
             return True
-        return EmailService.send_email(**payload)
+        return EmailService.send_email(**payload, link_domain=link_domain_for(user))
     
     @staticmethod
     def send_test_email(user) -> bool:
@@ -549,20 +563,14 @@ class EmailService:
         <div class="header">
             <img src="{{ logo_url }}" alt="GearCargo" class="header-logo">
             <h1>✅ Test Email</h1>
-            <p class="header-subtitle">Email Configuration Verified</p>
+            <p class="header-subtitle">Email Delivery Verified</p>
         </div>
         <div class="content">
             <p>Hi {{ user_name }},</p>
-            <p>This is a test email to confirm your email notifications are working correctly.</p>
+            <p>This is a test email: it confirms that mail from GearCargo reaches this address.</p>
             <div class="alert-card info">
-                <div class="alert-title">Email Configuration: OK</div>
-                <div class="alert-subtitle">You will receive alerts for:</div>
-                <div class="alert-detail">
-                    • Insurance expiry reminders<br>
-                    • Road tax due dates<br>
-                    • Service and maintenance alerts<br>
-                    • Weekly/Monthly reports (if enabled)
-                </div>
+                <div class="alert-title">Email delivery: OK</div>
+                <div class="alert-detail">Which alerts and reports you receive, and whether they are paused, is set in your notification settings.</div>
             </div>
             <a href="{{ app_url }}/settings" class="btn">Manage Notification Settings</a>
         </div>
@@ -659,6 +667,28 @@ def get_tax_alerts(user_id: int, days_ahead: int = 30) -> List[Dict]:
     return alerts
 
 
+def _not_snoozed(reminder_model):
+    return db.or_(reminder_model.snoozed_until.is_(None), reminder_model.snoozed_until <= datetime.now(timezone.utc))
+
+
+def without_repeated_reminders(alerts_by_category, per_category=None):
+    """The same (category, alerts) pairs with each reminder kept in the first category that shows it.
+
+    A maintenance reminder qualifies both as a service and as a reminder, and appeared twice in the
+    daily and weekly e-mails (FIX-058). Distinct reminders with the same title are all kept.
+    `per_category` caps each category after repeats are left out, so a later category fills its
+    places with reminders the earlier ones did not show.
+    """
+    shown = set()
+    result = []
+    for category, alerts in alerts_by_category:
+        kept = [alert for alert in alerts if alert.get('reminder_id') is None or alert['reminder_id'] not in shown]
+        kept = kept[:per_category]
+        shown.update(alert['reminder_id'] for alert in kept if alert.get('reminder_id') is not None)
+        result.append((category, kept))
+    return result
+
+
 def get_service_alerts(user_id: int, days_ahead: int = 30) -> List[Dict]:
     """Get service/maintenance reminders due within days_ahead."""
     from app.models import Reminder, Vehicle
@@ -679,7 +709,9 @@ def get_service_alerts(user_id: int, days_ahead: int = 30) -> List[Dict]:
         # Selected reminders use the reminder category and its own email
         # preference and snooze filter. Never also include them as services.
         Reminder.maintenance_component.is_(None),
-        Reminder.reminder_type.in_(SERVICE_TYPES)
+        Reminder.reminder_type.in_(SERVICE_TYPES),
+        # A snooze holds the reminder back from every list, not only the reminder list (FIX-058).
+        _not_snoozed(Reminder),
     ).all()
 
     for reminder in reminders:
@@ -688,6 +720,7 @@ def get_service_alerts(user_id: int, days_ahead: int = 30) -> List[Dict]:
         severity = "urgent" if is_overdue or days_left <= 7 else "warning" if days_left <= 14 else "info"
 
         alerts.append({
+            'reminder_id': reminder.id,
             'title': reminder.title,
             'subtitle': f"{'OVERDUE - was due' if is_overdue else 'Due on'} {reminder.due_date.strftime('%B %d, %Y')}",
             'details': reminder.description,
@@ -713,8 +746,7 @@ def get_reminder_alerts(user_id: int, days_ahead: int = 30) -> List[Dict]:
         Reminder.dismissed == False,
         Reminder.notify_email == True,
         # F52 — snoozed reminders stay out of the digest until snoozed_until passes.
-        db.or_(Reminder.snoozed_until.is_(None),
-               Reminder.snoozed_until <= datetime.now(timezone.utc)),
+        _not_snoozed(Reminder),
         Reminder.due_date.isnot(None),
         Reminder.due_date >= utc_today(),
         Reminder.due_date <= cutoff,
@@ -726,6 +758,7 @@ def get_reminder_alerts(user_id: int, days_ahead: int = 30) -> List[Dict]:
         severity = "urgent" if is_overdue or days_left <= 7 else "warning" if days_left <= 14 else "info"
 
         alerts.append({
+            'reminder_id': reminder.id,
             'title': reminder.title,
             'subtitle': f"{'OVERDUE - was due' if is_overdue else 'Due on'} {reminder.due_date.strftime('%B %d, %Y')}",
             'details': reminder.description,
@@ -831,7 +864,9 @@ def get_user_weekly_summary(user_id: int) -> Dict:
 
     # R6: UTC "today", matching the rest of the API and the period label the
     # e-mail prints, so the window and the label can never disagree by a day.
-    week_ago = utc_today() - timedelta(days=7)
+    # Every query ends on that day: a fill or service booked ahead used to count as done (FIX-060).
+    today = utc_today()
+    week_ago = today - timedelta(days=7)
     display_currency = (user.currency or 'GBP').upper()
 
     # R4-02: Vehicle has no `is_active` column — "active" means NOT archived.
@@ -841,32 +876,39 @@ def get_user_weekly_summary(user_id: int) -> Dict:
     # Fuel stats. R4-02: the column is `total_price`, not `total_cost`.
     fuel_entries = FuelEntry.query.filter(
         FuelEntry.vehicle_id.in_(vehicle_ids),
-        FuelEntry.date >= week_ago
+        FuelEntry.date >= week_ago,
+        FuelEntry.date <= today,
     ).all()
 
     display_total = _DisplayTotal(display_currency)
     display_total.unpriced_count = sum(e.total_price is None and e.amount is None for e in fuel_entries)
     fuel_spent = display_total.of((e.currency, e.total_price if e.total_price is not None else e.amount)
                                   for e in fuel_entries)
-    charge_count, charges = display_total.charging(user_id, vehicle_ids, week_ago, utc_today())
+    charge_count, charges = display_total.charging(user_id, vehicle_ids, week_ago, today)
 
     # Services
     services = ServiceEntry.query.filter(
         ServiceEntry.vehicle_id.in_(vehicle_ids),
-        ServiceEntry.date >= week_ago
+        ServiceEntry.date >= week_ago,
+        ServiceEntry.date <= today,
     ).count()
 
-    # Estimate distance (from odometer changes)
-    distance = 0
+    # Estimate distance from odometer readings: the last one up to today against the last one up to
+    # the start. Readings on one day are ordered by their value, the later reading being the higher.
+    # Each vehicle's distance is converted to the account's unit before adding: kilometres and miles
+    # used to be added as they were (FIX-196). A reading of 0 is a reading.
+    account_unit = distance_unit(user.distance_unit) or 'km'
+    newest_first = (FuelEntry.date.desc(), FuelEntry.odometer.desc(), FuelEntry.id.desc())
+    distance = Decimal('0')
     for v in vehicles:
-        latest_fuel = FuelEntry.query.filter_by(vehicle_id=v.id).order_by(FuelEntry.date.desc()).first()
-        week_ago_fuel = FuelEntry.query.filter(
-            FuelEntry.vehicle_id == v.id,
-            FuelEntry.date <= week_ago
-        ).order_by(FuelEntry.date.desc()).first()
-
-        if latest_fuel and week_ago_fuel and latest_fuel.odometer and week_ago_fuel.odometer:
-            distance += (latest_fuel.odometer - week_ago_fuel.odometer)
+        latest_fuel = FuelEntry.query.filter(FuelEntry.vehicle_id == v.id, FuelEntry.odometer.isnot(None),
+                                             FuelEntry.date <= today).order_by(*newest_first).first()
+        week_ago_fuel = FuelEntry.query.filter(FuelEntry.vehicle_id == v.id, FuelEntry.odometer.isnot(None),
+                                               FuelEntry.date <= week_ago).order_by(*newest_first).first()
+        if not latest_fuel or not week_ago_fuel:
+            continue
+        travelled_km = distance_to_km(latest_fuel.odometer - week_ago_fuel.odometer, v.distance_unit or 'km')
+        distance += travelled_km / KM_PER_MILE if account_unit == 'miles' else travelled_km
 
     return {
         'total_vehicles': len(vehicles),
@@ -876,7 +918,7 @@ def get_user_weekly_summary(user_id: int) -> Dict:
         'charging_total': f"{sum(charges.values()):.2f}",
         'cost_complete': display_total.converted and not display_total.unpriced_count,
         'services': services,
-        'distance': f"{distance:,.0f}",
+        'distance': f"{distance.quantize(Decimal('1'), rounding=ROUND_HALF_UP):,.0f}",
         'distance_unit': user.distance_unit or 'km',
         # The template renders "{{ currency }}{{ amount }}", so this must be the
         # SYMBOL — the raw code rendered as "GBP40.00".
@@ -948,20 +990,29 @@ def get_user_monthly_summary(user_id: int, month: int, year: int) -> Tuple[Dict,
     grand_total = (fuel_total + services_total + repairs_total
                    + parking_total + taxes_total + insurance_total + charging_total)
 
-    # Per-vehicle breakdown, grouped from the rows already fetched above.
+    # Per-vehicle breakdown, grouped from the rows already fetched above. Each row sums the same
+    # costs as the grand total. Fuel, service and charging alone used to rank the vehicles, so a
+    # large repair did not count and a vehicle with only repairs was left out (FIX-059).
+    other_entries = repair_entries + parking_entries + tax_entries
     vehicle_breakdown = []
     for v in vehicles:
-        v_fuel = display_total.of(_fuel_amounts(e for e in fuel_entries if e.vehicle_id == v.id))
-        v_service = display_total.of(_entry_amounts(e for e in service_entries if e.vehicle_id == v.id))
+        def of_vehicle(entries):
+            return [entry for entry in entries if entry.vehicle_id == v.id]
+        v_fuel = display_total.of(_fuel_amounts(of_vehicle(fuel_entries)))
+        v_service = display_total.of(_entry_amounts(of_vehicle(service_entries)))
+        v_other = (display_total.of(_entry_amounts(of_vehicle(other_entries)))
+                   + display_total.of((p.currency, p.premium) for p in of_vehicle(policies)))
         v_charging = charges.get(v.id, 0)
-        v_total = v_fuel + v_service + v_charging
+        v_total = v_fuel + v_service + v_other + v_charging
+        has_costs = any(of_vehicle(entries) for entries in (fuel_entries, service_entries, other_entries, policies))
 
-        if v_total > 0 or v.id in charges:
+        if has_costs or v.id in charges:
             vehicle_breakdown.append({
                 'name': v.name,
                 'fuel': f"{v_fuel:.2f}",
                 'charging': f"{v_charging:.2f}",
                 'service': f"{v_service:.2f}",
+                'other': f"{v_other:.2f}",
                 'total': f"{v_total:.2f}"
             })
 

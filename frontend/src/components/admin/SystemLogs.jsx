@@ -1,4 +1,5 @@
-import { useState, useEffect } from 'react'
+import { localDayStart, NEXT_DAY } from '../../utils/dateFormat'
+import { useState, useEffect, useRef } from 'react'
 import { adminApi } from '../../services/api'
 import { useTranslation } from '../../contexts/LanguageContext'
 
@@ -130,25 +131,32 @@ export default function SystemLogs() {
   const [country, setCountry] = useState('')
   const [startDate, setStartDate] = useState('')
   const [endDate, setEndDate] = useState('')
-  
+  // The text being typed and the search last submitted are kept apart: only a submitted search,
+  // always from page one, is sent, and only the newest answer is shown (FIX-096).
+  const [submittedSearch, setSubmittedSearch] = useState({ text: '' })
+  const newestRequest = useRef(0)
+
   useEffect(() => {
     fetchLogs()
-  }, [currentPage, eventType, category, successFilter, country, startDate, endDate])
+  }, [currentPage, eventType, category, successFilter, country, startDate, endDate, submittedSearch])
   
   const fetchLogs = async () => {
+    const request = ++newestRequest.current
     setIsLoading(true)
     try {
       const response = await adminApi.getLogs({
         page: currentPage,
         perPage: 20,
-        search: search || undefined,
+        search: submittedSearch.text || undefined,
         eventType: eventType || undefined,
         category: category || undefined,
         success: successFilter !== '' ? successFilter : undefined,
         country: country || undefined,
-        startDate: startDate || undefined,
-        endDate: endDate || undefined,
+        // The chosen days are days of this browser's clock, the one the times below are shown in (FIX-095).
+        startDate: startDate ? localDayStart(startDate).toISOString() : undefined,
+        endBefore: endDate ? localDayStart(endDate, NEXT_DAY).toISOString() : undefined,
       })
+      if (request !== newestRequest.current) return
       setLogs(response.data.logs)
       setTotalPages(response.data.pages)
       setFilters(response.data.filters)
@@ -156,14 +164,14 @@ export default function SystemLogs() {
     } catch (error) {
       console.error('Failed to fetch logs:', error)
     } finally {
-      setIsLoading(false)
+      if (request === newestRequest.current) setIsLoading(false)
     }
   }
   
   const handleSearch = (e) => {
     e.preventDefault()
     setCurrentPage(1)
-    fetchLogs()
+    setSubmittedSearch({ text: search })
   }
   
   const clearFilters = () => {
@@ -174,6 +182,7 @@ export default function SystemLogs() {
     setStartDate('')
     setEndDate('')
     setSearch('')
+    setSubmittedSearch({ text: '' })
     setCurrentPage(1)
   }
   

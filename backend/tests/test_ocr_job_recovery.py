@@ -468,3 +468,66 @@ def test_legacy_rq_entrypoint_respects_restore_and_admits_only_once(app, user, t
     run_ocr_task(identity, filepath)
     db.session.expire_all(); row = db.session.get(Attachment, identity)
     assert row.ocr_state == 'queued' and row.ocr_generation == 1
+
+
+# FIX-219: a scan whose worker was lost is recovered even after another request reused its slot.
+def lost_scan(user, tmp_path, *, attempts=1):
+    from app.services.ocr_queue import claim
+    row = attachment(user, tmp_path); enqueue_attachment(row); db.session.commit(); identity = row.id
+    assert claim(1).attachment_id == identity
+    db.session.remove()
+    with db.engine.begin() as connection:
+        connection.execute(update(OcrSlot).where(OcrSlot.id == 1).values(lease_until=datetime(2000, 1, 1)))
+        connection.execute(update(Attachment).where(Attachment.id == identity)
+                           .values(ocr_lease_until=datetime(2000, 1, 1), ocr_attempts=attempts))
+    return identity
+
+
+def scanned(work, lock):
+    return 'RECOVERED', None
+
+
+@pytest.mark.parametrize('worker_order', [(1, 2), (2, 1)])
+def test_scan_is_recovered_after_a_web_decode_reused_the_lost_slot(app, user, tmp_path, worker_order):
+    from app.services.decoder_slots import decoder_slot
+    app.config['PROCESS_ROLE'] = 'worker'
+    identity = lost_scan(user, tmp_path)
+    with decoder_slot():
+        pass
+    db.session.remove()
+
+    ran = [run_one(app, slot, scanned) for slot in worker_order]
+    ran += [run_one(app, slot, scanned) for slot in worker_order]
+
+    db.session.remove(); row = db.session.get(Attachment, identity)
+    assert (row.ocr_state, row.ocr_text, row.ocr_attempts) == ('done', 'RECOVERED', 2)
+    assert ran.count(True) == 1
+    assert Attachment.query.filter(Attachment.ocr_state.in_(ACTIVE)).count() == 0
+    assert all(slot.owner is None for slot in OcrSlot.query.filter(OcrSlot.id > 0))
+
+
+def test_detached_scan_at_the_retry_ceiling_ends_as_failed(app, user, tmp_path):
+    from app.services.decoder_slots import decoder_slot
+    app.config['PROCESS_ROLE'] = 'worker'
+    identity = lost_scan(user, tmp_path, attempts=MAX_ATTEMPTS)
+    with decoder_slot():
+        pass
+    db.session.remove()
+
+    assert [run_one(app, slot, scanned) for slot in (2, 1)] == [False, False]
+
+    db.session.remove(); row = db.session.get(Attachment, identity)
+    assert (row.ocr_state, row.ocr_error, row.ocr_text) == ('failed', 'worker_lost', None)
+
+
+def test_scan_still_owned_by_a_slot_is_left_to_that_slot(app, user, tmp_path):
+    app.config['PROCESS_ROLE'] = 'worker'
+    identity = lost_scan(user, tmp_path)
+
+    assert run_one(app, 2, scanned) is False
+
+    db.session.remove(); row = db.session.get(Attachment, identity)
+    assert (row.ocr_state, row.ocr_attempts) == ('running', 1)
+    assert run_one(app, 1, scanned) is True
+    db.session.remove()
+    assert db.session.get(Attachment, identity).ocr_text == 'RECOVERED'

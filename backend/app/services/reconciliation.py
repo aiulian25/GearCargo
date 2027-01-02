@@ -3,8 +3,10 @@ from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 import re
+from sqlalchemy.orm import selectinload
 from app import db
 from app.models import Entry, StatementBatch, StatementTransaction, StatementMatch
+from app.services.expense_ledger import load_entry_subtypes
 from app.services.import_identity import digest
 from app.utils.entryparse import InvalidFieldError, CURRENCY_CODES
 
@@ -94,12 +96,20 @@ def candidates(user_id, row, *, page=1, search=''):
         query = query.filter(Entry.title.ilike('%' + search.replace('%', r'\%').replace('_', r'\_') + '%', escape='\\'))
     else:
         query = query.filter(Entry.date.between(row.date - timedelta(days=7), row.date + timedelta(days=7)))
-    entries = query.order_by(Entry.date.desc(), Entry.id).offset((page - 1) * 50).limit(51).all()
+    # Each entry's type details, documents and allocations come in one read per kind for the whole
+    # page; reading them entry by entry cost three queries per candidate (FIX-202).
+    entries = query.options(load_entry_subtypes(), selectinload(Entry.attachments)) \
+        .order_by(Entry.date.desc(), Entry.id).offset((page - 1) * 50).limit(51).all()
+    shown = entries[:50]
+    allocations_by_entry = defaultdict(list)
+    for allocation in StatementMatch.query.filter(StatementMatch.user_id == user_id,
+                                                  StatementMatch.entry_id.in_([entry.id for entry in shown])):
+        allocations_by_entry[allocation.entry_id].append(allocation)
     result = []
-    for entry in entries[:50]:
+    for entry in shown:
         value = expense_amount(entry)
         if value * row.amount <= 0: continue
-        allocations = StatementMatch.query.filter_by(user_id=user_id, entry_id=entry.id).all()
+        allocations = allocations_by_entry[entry.id]
         allocated = sum((m.amount for m in allocations if valid_match(m) and m.transaction_id != row.id), ZERO)
         vendor = getattr(entry, 'station', None) or getattr(entry, 'garage_name', None) or getattr(entry, 'provider', None) or ''
         exact = value - allocated == row.amount

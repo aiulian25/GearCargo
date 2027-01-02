@@ -433,6 +433,26 @@ function ChargingActions({ vehicleId, entry, returnState, refresh }) {
   </>
 }
 
+// The fields the reminder answer carries, in order of precedence; none of them means pending. The table
+// read a `status` field the answer does not have, so every reminder looked pending (FIX-087).
+const REMINDER_STATES = [
+  { field: 'completed', label: 'reminderDetail.completed', className: 'bg-green-500/20 text-green-400' },
+  { field: 'dismissed', label: 'reminderDetail.dismissed', className: 'bg-gray-500/20 text-gray-400' },
+  { field: 'is_overdue', label: 'reminders.overdue', className: 'bg-red-500/20 text-red-400' },
+]
+const PENDING_REMINDER = { label: 'reminderDetail.pending', className: 'bg-yellow-500/20 text-yellow-400' }
+const NO_VALUE = '-'
+
+function reminderState(entry) {
+  return REMINDER_STATES.find(state => entry[state.field]) ?? PENDING_REMINDER
+}
+
+// A parking duration in the reader's language; zero is a real duration, only a missing one is a dash.
+function formatMinutes(minutes, language) {
+  if (minutes == null) return NO_VALUE
+  return new Intl.NumberFormat(language || 'en', { style: 'unit', unit: 'minute', unitDisplay: 'short' }).format(minutes)
+}
+
 export default function VehicleExpenses() {
   const { id } = useParams()
   return <VehicleExpensesPage key={id} id={id} />
@@ -442,7 +462,7 @@ function VehicleExpensesPage({ id }) {
   const { formatDate, monthNames, monthNamesShort } = useDateFormat()
   const navigate = useNavigate()
   const location = useLocation()
-  const { t } = useTranslation()
+  const { t, language } = useTranslation()
   const askToConfirm = useConfirm()
   const { formatCurrency } = useCurrency()
   const { user } = useAuth()  // F27 — volume unit preference
@@ -629,7 +649,9 @@ function VehicleExpensesPage({ id }) {
       refresh()
     } catch (error) {
       console.error('Failed to delete:', error)
-      toast.error(error.response?.data?.error
+      const refusal = error.response?.data
+      // A refusal that comes with its own wording is shown in the reader's language.
+      toast.error((refusal?.message_key && t(refusal.message_key)) || refusal?.error
         || t('common.deleteFailed')
         || 'Could not delete this entry. Please try again.')
     }
@@ -1063,7 +1085,7 @@ function VehicleExpensesPage({ id }) {
                     )}
                   </td>
                   <td className="py-3 px-4 text-(--color-accent) font-medium">{formatCurrency(entry.amount, { currency: entry.currency })}</td>
-                  <td className="py-3 px-4">{entry.duration || '-'}</td>
+                  <td className="py-3 px-4">{formatMinutes(entry.duration_minutes, language)}</td>
                   <td className="py-3 px-4">{renderAttachmentButton(entry)}</td>
                   <td className="py-3 px-4">
                     <div className="flex items-center gap-2">
@@ -1416,12 +1438,8 @@ function VehicleExpensesPage({ id }) {
                   <td className="py-3 px-4">{formatDate(entry.due_date)}</td>
                   <td className="py-3 px-4">{entry.due_mileage?.toLocaleString() || '-'} {vehicle?.distance_unit || 'km'}</td>
                   <td className="py-3 px-4">
-                    <span className={`px-2 py-0.5 rounded text-xs ${
-                      entry.status === 'completed' ? 'bg-green-500/20 text-green-400' :
-                      entry.status === 'overdue' ? 'bg-red-500/20 text-red-400' :
-                      'bg-yellow-500/20 text-yellow-400'
-                    }`}>
-                      {entry.status || 'pending'}
+                    <span className={`px-2 py-0.5 rounded text-xs ${reminderState(entry).className}`}>
+                      {t(reminderState(entry).label)}
                     </span>
                   </td>
                   <td className="py-3 px-4">

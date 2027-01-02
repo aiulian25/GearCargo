@@ -5,6 +5,7 @@ Every ORM transaction locks and validates its ownership row before doing work.
 The cursor is advanced only after success; crashes retry the same occurrence.
 """
 from contextvars import ContextVar
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -116,6 +117,8 @@ class Run:
     lock: ExecutionLock
     reported_error: bool = False
     attempts: int = 1
+    # How many item_failures() blocks are open; errors logged inside one are the item's, not the job's.
+    item_scopes: int = 0
 
 
 @event.listens_for(Session, 'after_begin')
@@ -140,12 +143,47 @@ def fence_commit(session):
 class JobErrors(logging.Handler):
     def emit(self, record):
         run = active_run.get()
-        if run and record.levelno >= logging.ERROR:
+        if run and not run.item_scopes and record.levelno >= logging.ERROR:
             run.reported_error = True
 
 
+@contextmanager
+def item_failures():
+    """Errors logged in the block belong to one item of a job that keeps a retry record per item.
+
+    An error logged during a job marks the whole job failed, and after five such runs the job
+    stops. A mail server that answers "try later" logs an error for each message while the message
+    keeps its own retry count: without this, five of those stopped every delivery (FIX-131). An
+    exception raised in the block is still the caller's to handle, and errors logged outside it
+    still fail the job.
+    """
+    run = active_run.get()
+    if run is None:
+        yield
+        return
+    run.item_scopes += 1
+    try:
+        yield
+    finally:
+        run.item_scopes -= 1
+
+
+SEEDED_JOBS_EXTENSION = 'seeded_scheduler_jobs'
+
+
 def seed_jobs(app, definitions):
-    with app.app_context(), db.engine.begin() as connection:
+    """Give each job its cursor row if it has none; an existing row and its due time are left alone.
+
+    Like every other background write this waits for a restore to end and refuses while one awaits
+    recovery (FIX-109): it used to insert rows into a database a restore held exclusively.
+    """
+    from app.services.restore_transaction import guarded_app_context
+    with guarded_app_context(app):
+        _seed(definitions)
+
+
+def _seed(definitions):
+    with db.engine.begin() as connection:
         now = database_now(connection)
         for definition in definitions.values():
             due = now + timedelta(seconds=definition.start_after) if definition.start_after is not None else definition.next_time(now)
@@ -193,61 +231,95 @@ def heartbeat(engine, run, stop):
             continue
 
 
+def _looks_due(name):
+    """Whether the job's occurrence has come, read without claiming it. A job with no row yet is due to be seeded."""
+    with db.engine.connect() as connection:
+        row = connection.execute(select(JobRun.status, JobRun.next_due_at).where(JobRun.job_name == name)).first()
+        if row is None:
+            return True
+        return row.status != 'failed' and row.next_due_at is not None and row.next_due_at <= database_now(connection)
+
+
 def run_due_job(app, name, definitions=None):
     if app.config.get('PROCESS_ROLE') != 'scheduler':
         raise RuntimeError('Scheduled work requires the scheduler process role')
     from app.services.scheduler_registry import job_definitions
-    from app.services.restore_transaction import guarded_app_context
+    from app.services.restore_transaction import (EXCLUSIVE_REQUEST_WAIT_SECONDS, RestoreLockHeld, activity_guard,
+                                                  guarded_app_context)
     definitions = definitions or job_definitions(app)
     definition = definitions[name]
     with guarded_app_context(app):
-        engine = db.engine
-        lock = ExecutionLock(engine, name)
-        if not lock.acquire():
+        # Most polls find nothing due. The exclusive lease turns other requests away while it is
+        # held, so it is taken only for an occurrence that has work needing it.
+        needs_exclusive = (definition.needs_exclusive is not None and _looks_due(name)
+                           and definition.needs_exclusive())
+        if not needs_exclusive:
+            return _run_claimed(app, name, definition)
+    # A lease is never upgraded (see activity_guard): the shared one is released first, and the
+    # work runs under the exclusive one from the start (FIX-127).
+    try:
+        with app.app_context(), activity_guard(exclusive=True, wait=EXCLUSIVE_REQUEST_WAIT_SECONDS):
+            return _run_claimed(app, name, definition)
+    except RestoreLockHeld:
+        app.logger.info('Scheduled job %s waits for other work to end; its occurrence stays due', name)
+        return False
+
+
+def _run_claimed(app, name, definition):
+    """Seed, claim and run one occurrence. The caller holds the restore lease the work needs."""
+    # The scheduler starts without touching the database; each job's row is made on its first
+    # poll, here, under the same guard as its work.
+    seeded = app.extensions.setdefault(SEEDED_JOBS_EXTENSION, set())
+    if name not in seeded:
+        _seed({name: definition})
+        seeded.add(name)
+    engine = db.engine
+    lock = ExecutionLock(engine, name)
+    if not lock.acquire():
+        return False
+    try:
+        with engine.begin() as connection:
+            run = claim(connection, definition, lock)
+        if run is None:
             return False
+        stop = threading.Event()
+        pulse = threading.Thread(target=heartbeat, args=(engine, run, stop), daemon=True)
+        pulse.start()
+        context = active_run.set(run)
+        errors = JobErrors()
+        app.logger.addHandler(errors)
+        failed = False
         try:
-            with engine.begin() as connection:
-                run = claim(connection, definition, lock)
-            if run is None:
-                return False
-            stop = threading.Event()
-            pulse = threading.Thread(target=heartbeat, args=(engine, run, stop), daemon=True)
-            pulse.start()
-            context = active_run.set(run)
-            errors = JobErrors()
-            app.logger.addHandler(errors)
-            failed = False
-            try:
-                definition.function(app)
-                db.session.commit()
-                lock.check()
-                failed = run.reported_error
-            except (Exception, LostJobOwnership):
-                db.session.rollback()
-                failed = True
-            finally:
-                active_run.reset(context)
-                app.logger.removeHandler(errors)
-                stop.set()
-                pulse.join(timeout=5)
-            if lock.lost.is_set():
-                return False  # Leave the occurrence for recovery; never acknowledge a lost fence.
-            with engine.begin() as connection:
-                now = database_now(connection)
-                row = connection.execute(select(JobRun.__table__).where(JobRun.job_name == name)).mappings().one()
-                values = dict(owner_token=None, lease_until=None, last_finished_at=now)
-                if failed:
-                    values.update(status='failed' if row['attempts'] >= MAX_ATTEMPTS else 'retry',
-                        next_attempt_at=now + timedelta(minutes=min(60, 2 ** (row['attempts'] - 1))),
-                        last_error='job_failed', last_error_at=now)
-                else:
-                    values.update(status='idle', next_due_at=definition.next_time(now), next_attempt_at=None,
-                                  last_success_at=now)
-                changed = connection.execute(update(JobRun).where(JobRun.job_name == name, JobRun.owner_token == run.token,
-                    JobRun.fence == run.fence).values(**values)).rowcount
-            return bool(changed) and not failed
+            definition.function(app)
+            db.session.commit()
+            lock.check()
+            failed = run.reported_error
+        except (Exception, LostJobOwnership):
+            db.session.rollback()
+            failed = True
         finally:
-            lock.close()
+            active_run.reset(context)
+            app.logger.removeHandler(errors)
+            stop.set()
+            pulse.join(timeout=5)
+        if lock.lost.is_set():
+            return False  # Leave the occurrence for recovery; never acknowledge a lost fence.
+        with engine.begin() as connection:
+            now = database_now(connection)
+            row = connection.execute(select(JobRun.__table__).where(JobRun.job_name == name)).mappings().one()
+            values = dict(owner_token=None, lease_until=None, last_finished_at=now)
+            if failed:
+                values.update(status='failed' if row['attempts'] >= MAX_ATTEMPTS else 'retry',
+                    next_attempt_at=now + timedelta(minutes=min(60, 2 ** (row['attempts'] - 1))),
+                    last_error='job_failed', last_error_at=now)
+            else:
+                values.update(status='idle', next_due_at=definition.next_time(now), next_attempt_at=None,
+                              last_success_at=now)
+            changed = connection.execute(update(JobRun).where(JobRun.job_name == name, JobRun.owner_token == run.token,
+                JobRun.fence == run.fence).values(**values)).rowcount
+        return bool(changed) and not failed
+    finally:
+        lock.close()
 
 
 def scheduler_status():

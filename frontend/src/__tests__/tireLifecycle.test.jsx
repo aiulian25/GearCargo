@@ -94,3 +94,36 @@ it('has complete matching English, Romanian and Spanish feature messages', () =>
   for (const language of ['ro','es']) expect(Object.keys(translations[language].tires).sort()).toEqual(Object.keys(translations.en.tires).sort())
   for (const language of ['en','ro','es']) expect(translations[language].due.kind.tire_tread).toBeTruthy()
 })
+
+
+// FIX-205: a date correction keeps the reading the event has, also when it has none.
+const CORRECTED_DATE = '2026-01-02'
+it.each([
+  ['an unknown reading', null, ''],
+  ['a reading of zero', 0, '0'],
+  ['a recorded reading', 1000, '1000'],
+])('sends %s unchanged when only the date of an installation is corrected', async (_case, odometer, sent) => {
+  const installed = { ...sample, installed: true,
+    events: [{ id: 7, kind: 'install', date: '2026-01-01', odometer, positions: sample.positions }] }
+  api.list.mockResolvedValue({ data: { sets: [installed] } })
+  api.correctEvent.mockResolvedValue({ data: installed })
+  mount()
+
+  fireEvent.click(await screen.findByRole('button', { name: translations.en.tires.correct }))
+  expect(document.getElementById('tire-odometer').value).toBe(sent)
+  fireEvent.change(document.getElementById('tire-date'), { target: { value: CORRECTED_DATE } })
+  fireEvent.submit(document.getElementById('tire-date').closest('form'))
+
+  await waitFor(() => expect(api.correctEvent).toHaveBeenCalledOnce())
+  const [setId, eventId, body] = api.correctEvent.mock.calls[0]
+  expect([setId, eventId]).toEqual([2, 7])
+  expect(body).toEqual({ date: CORRECTED_DATE, odometer: odometer === null ? '' : odometer })
+})
+
+it('still starts a new event from the current mileage of the vehicle', async () => {
+  mount()
+
+  fireEvent.click(await screen.findByRole('button', { name: translations.en.tires.install }))
+
+  expect(document.getElementById('tire-odometer').value).toBe(String(vehicle.current_mileage))
+})

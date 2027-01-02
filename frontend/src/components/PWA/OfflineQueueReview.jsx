@@ -7,7 +7,11 @@ export default function OfflineQueueReview({ pausedCount, legacyCount, pendingSy
   const [showDrafts, setShowDrafts] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  // The discard that is waiting for confirmation: its action and, for paused drafts, the exact drafts
+  // (ID and version) that were there when the question was asked (FIX-266).
   const [confirmDiscard, setConfirmDiscard] = useState(null)
+  // Remounts the draft list so it shows what is there now after a discard was refused.
+  const [reviewRound, setReviewRound] = useState(0)
   if (!pausedCount && !legacyCount && !pendingSyncCount) return null
 
   const act = async action => {
@@ -24,6 +28,19 @@ export default function OfflineQueueReview({ pausedCount, legacyCount, pendingSy
         setTimeout(() => URL.revokeObjectURL(url), 1000)
       }
       setConfirmDiscard(null)
+    } catch (failure) {
+      setError(failure.message)
+      setConfirmDiscard(null)
+      setReviewRound(round => round + 1)
+    } finally { setBusy(false) }
+  }
+
+  const askToDiscardPaused = async () => {
+    setBusy(true)
+    setError('')
+    try {
+      const { entries } = await reviewPaused('list')
+      setConfirmDiscard({ type: 'discard', rows: entries.map(({ id, version }) => ({ id, version })) })
     } catch (failure) { setError(failure.message) } finally { setBusy(false) }
   }
 
@@ -33,15 +50,15 @@ export default function OfflineQueueReview({ pausedCount, legacyCount, pendingSy
       {(pausedCount > 0 || pendingSyncCount > 0) && <>
         {pausedCount > 0 && <p>{t('pwa.sync.pausedNotice')} ({pausedCount})</p>}
         <button type="button" disabled={!pausedCount} onClick={() => setShowDrafts(value => !value)}>{t('pwa.sync.recovery.review')}</button>
-        {showDrafts && <OfflineDraftReview reviewPaused={reviewPaused} />}
+        {showDrafts && <OfflineDraftReview key={reviewRound} reviewPaused={reviewPaused} />}
         <div className="flex gap-3">
           <button type="button" disabled={busy} onClick={() => act('export')}>{t('pwa.sync.exportPaused')}</button>
-          <button type="button" disabled={busy || !pausedCount} onClick={() => setConfirmDiscard('discard')}>{t('pwa.sync.discardPaused')}</button>
+          <button type="button" disabled={busy || !pausedCount} onClick={askToDiscardPaused}>{t('pwa.sync.discardPaused')}</button>
         </div>
       </>}
       {legacyCount > 0 && <>
         <p>{t('pwa.sync.legacyNotice')} ({legacyCount})</p>
-        <button type="button" disabled={busy} onClick={() => setConfirmDiscard('discard-legacy')}>{t('pwa.sync.discardLegacy')}</button>
+        <button type="button" disabled={busy} onClick={() => setConfirmDiscard({ type: 'discard-legacy' })}>{t('pwa.sync.discardLegacy')}</button>
       </>}
       {confirmDiscard && <div role="alert" className="space-y-2">
         <p>{t('pwa.sync.discardConfirm')}</p>

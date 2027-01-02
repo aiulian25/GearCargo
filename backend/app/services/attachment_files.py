@@ -18,6 +18,27 @@ UPLOAD_TEMPORARY_SUFFIX = '.tmp'
 ABANDONED_UPLOAD_AGE = timedelta(hours=1)
 
 
+def publish_staged(filepath):
+    """Give a saved upload its final name if it is still waiting under its temporary one (FIX-042).
+
+    The record is committed before the file gets its final name. When that last step failed, or the
+    process ended before it, the upload had already answered that it worked, yet every read looked
+    for the final name and found nothing; only the scan worker repaired it, and only for files it
+    scans. Anything that needs the file calls this first. Safe to repeat and to call from several
+    places at once: the rename is atomic and a file that already has its name is left alone.
+    Returns whether the file is at its final name now.
+    """
+    if not filepath:
+        return False
+    if os.path.lexists(filepath):
+        return True
+    try:
+        os.rename(filepath + UPLOAD_TEMPORARY_SUFFIX, filepath)
+    except OSError:
+        return os.path.lexists(filepath)  # another caller published it, or it is not there in either form
+    return True
+
+
 def _stored_names():
     # R4-18: every stored name in ONE query, compared whole. A `filepath LIKE '%name'` per file was
     # unindexed, and it took a file whose name ended a stored one for that attachment's file.

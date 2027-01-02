@@ -1,3 +1,4 @@
+import { fuelTrend } from '../utils/fuelTrend'
 import { notifyPendingCleanup } from '../utils/deletionFeedback'
 import { lazy, Suspense, useState, useEffect, useRef, useCallback } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
@@ -16,6 +17,7 @@ import VehiclePhoto from '../components/vehicles/VehiclePhoto'
 import { Skeleton } from '../components/ui/Skeleton'
 import ServiceUnavailable from '../components/ui/ServiceUnavailable'
 import { useConfirm } from '../components/ui/ConfirmDialog'
+import { VEHICLE_ORDER_CHANGED_CODE } from '../config/vehicleOrder'
 import LocationPrimingModal from '../components/PWA/LocationPrimingModal'
 import { UNIT_PRICE_FRACTION_DIGITS } from '../utils/currencyFormat'
 
@@ -52,13 +54,12 @@ function Sparkline({ points }) {
 }
 
 // Series + % delta vs ~4 weeks back for one fuel type, from the history payload.
-function fuelTrend(history, type) {
-  const values = (history?.points || []).map((p) => p[type]).filter((v) => v != null)
-  if (values.length < 2) return null
-  const last = values[values.length - 1]
-  const prior = values[Math.max(0, values.length - 5)]
-  if (!prior) return null
-  return { values, deltaPct: ((last - prior) / prior) * 100 }
+const STEADY_PERCENT = 0.05
+
+function trendArrow(deltaPct) {
+  if (deltaPct > STEADY_PERCENT) return '↑'
+  if (deltaPct < -STEADY_PERCENT) return '↓'
+  return '→'
 }
 
 // Match the stacked phone rows, three-column tablet and single desktop row.
@@ -163,7 +164,9 @@ function FuelPricesWidget({ fuelPrices, history, formatCurrency, t, onRefresh, i
             { type: 'petrol', labelKey: 'fuelPrices.petrol', color: 'bg-yellow-500', text: 'text-yellow-500' },
           ].map((fuel) => {
             const price = fuelPrices?.prices?.[fuel.type]
-            const trend = fuelTrend(history, fuel.type)
+            // A grade the source did not publish is the fixed estimate: labelled so, with no trend (FIX-064).
+            const estimated = fuelPrices?.estimated?.includes(fuel.type)
+            const trend = estimated ? null : fuelTrend(history, fuel.type)
             return (
               <div key={fuel.type} className="sm:px-4 sm:first:pl-0 sm:last:pr-0">
                 {/* Keep space for history, which arrives after the prices. */}
@@ -177,7 +180,10 @@ function FuelPricesWidget({ fuelPrices, history, formatCurrency, t, onRefresh, i
                       <span className="font-semibold text-(--color-text-primary) tabular-nums">
                         {price != null ? formatCurrency(price, { currency: fuelPrices?.currency_code, decimals: UNIT_PRICE_FRACTION_DIGITS }) : '--'}/L
                       </span>
-                      {price != null && (
+                      {price != null && estimated && (
+                        <span className="text-2xs text-(--color-text-muted)">{t('fuelPrices.estimate')}</span>
+                      )}
+                      {price != null && !estimated && (
                         <svg className="w-3.5 h-3.5 text-(--color-text-muted)" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                           <polyline points="20 6 9 17 4 12" />
                         </svg>
@@ -188,10 +194,12 @@ function FuelPricesWidget({ fuelPrices, history, formatCurrency, t, onRefresh, i
                   {trend && (
                     <div className="mt-1 flex items-center justify-end gap-1.5">
                       <span className={fuel.text}><Sparkline points={trend.values} /></span>
-                      <span className="text-2xs text-right text-(--color-text-muted) tabular-nums">
-                        {trend.deltaPct > 0.05 ? '↑' : trend.deltaPct < -0.05 ? '↓' : '→'}{' '}
-                        {Math.abs(trend.deltaPct).toFixed(1)}% {t('fuelPrices.trendVsMonth') || 'vs last month'}
-                      </span>
+                      {trend.deltaPct != null && (
+                        <span className="text-2xs text-right text-(--color-text-muted) tabular-nums">
+                          {trendArrow(trend.deltaPct)}{' '}
+                          {Math.abs(trend.deltaPct).toFixed(1)}% {t('fuelPrices.trendVsMonth') || 'vs last month'}
+                        </span>
+                      )}
                     </div>
                   )}
                 </div>
@@ -241,7 +249,7 @@ const INS_FREQ_KEY = {
 }
 
 // Recent Transactions — fleet-wide feed of the latest cost-bearing entries.
-function RecentTransactions({ transactions, loading, error, t, formatCurrency }) {
+function RecentTransactions({ transactions, loading, error, onRetry, t, formatCurrency }) {
   const { formatDateShort } = useDateFormat()
   const txLink = (tx) => {
     const type = TIMELINE_FILTER_TYPES.has(tx.type) ? tx.type : 'all'
@@ -267,6 +275,9 @@ function RecentTransactions({ transactions, loading, error, t, formatCurrency })
               ? (t('recentTransactions.error') || 'Could not load transactions')
               : (t('recentTransactions.empty') || 'No transactions yet')}
           </p>
+          {error && (
+            <button type="button" className="btn btn-secondary btn-sm mt-3" onClick={onRetry}>{t('common.retry')}</button>
+          )}
         </div>
       ) : (
         <ul className="divide-y divide-(--color-border)" role="list">
@@ -549,6 +560,8 @@ function DashboardPhoto({ vehicle, priority, className = '' }) {
   )
 }
 
+const DUE_ITEM_CHANGED_CODE = 'DUE_ITEM_CHANGED'
+
 export default function Dashboard() {
   const { user, isLoading } = useAuth()
   if (isLoading || !user) return null
@@ -591,7 +604,9 @@ function AccountDashboard({ user }) {
   const handleDismissDue = useCallback(async (item) => {
     setDue(prev => ({ data: prev.data.filter(i => !(i.kind === item.kind && i.ref_id === item.ref_id)) }))
     try {
-      await dueApi.dismiss(item.kind, item.ref_id)
+      await dueApi.dismiss(item.kind, item.ref_id, item.due_date)
+      // A group shows one of its dates; the next one takes its place only in a fresh list.
+      refreshDue()
       toast((tst) => (
         <span className="flex items-center gap-3 text-sm">
           {t('due.dismissed') || 'Dismissed'}
@@ -601,7 +616,7 @@ function AccountDashboard({ user }) {
             onClick={async () => {
               toast.dismiss(tst.id)
               try {
-                await dueApi.undismiss(item.kind, item.ref_id)
+                await dueApi.undismiss(item.kind, item.ref_id, item.due_date)
                 refreshDue()
               } catch {
                 toast.error(t('due.dismissError') || 'Could not update — try again')
@@ -618,7 +633,8 @@ function AccountDashboard({ user }) {
         announceOfflineSaved(t)
         return
       }
-      toast.error(t('due.dismissError') || 'Could not update — try again')
+      const hasChanged = error.response?.data?.code === DUE_ITEM_CHANGED_CODE
+      toast.error(hasChanged ? t('due.changed') : t('due.dismissError') || 'Could not update — try again')
       refreshDue()
     }
   }, [t, refreshDue, setDue])
@@ -641,6 +657,12 @@ function AccountDashboard({ user }) {
       notifyPendingCleanup(response, t)
       setVehicles(vehicles.filter(v => v.id !== vehicleId))
       if (visible.fleet_forecast) forecast.retry()
+      // The removed car's rows leave the feeds at once, and the feeds are read again; a hidden feed
+      // reads afresh when shown. They kept links to the removed car until a reload (FIX-173).
+      for (const feed of [due, recent]) {
+        feed.setState(current => (current?.data ? { data: current.data.filter(row => row.vehicle_id !== vehicleId) } : current))
+        feed.refresh()
+      }
     } catch (error) {
       console.error('Failed to delete vehicle:', error)
       toast.error(error.response?.data?.error || t('archive.deleteFailed'))
@@ -713,6 +735,15 @@ function AccountDashboard({ user }) {
       setIsReorderMode(false)
     } catch (error) {
       console.error('Failed to save vehicle order:', error)
+      // Cars were added, archived or removed since this order was made: start again from the saved
+      // garage instead of a list the server will not take (FIX-164).
+      if (error.response?.data?.code === VEHICLE_ORDER_CHANGED_CODE) {
+        toast.error(t('dashboard.reorderChanged'))
+        await cancelReorder()
+        setIsReorderMode(true)
+        return
+      }
+      toast.error(t('dashboard.reorderFailed'))
     } finally {
       setIsSavingOrder(false)
     }
@@ -1014,7 +1045,7 @@ function AccountDashboard({ user }) {
               onTouchMove={(e) => handleTouchMove(e, vehicle)}
               onTouchEnd={handleTouchEnd}
               className={`
-                group bg-(--color-bg-card) rounded-xl border overflow-hidden transition-all duration-300
+                group relative bg-(--color-bg-card) rounded-xl border overflow-hidden transition-all duration-300
                 ${isReorderMode 
                   ? 'cursor-grab active:cursor-grabbing border-dashed border-2 border-(--color-accent)/50' 
                   : 'border-(--color-border) hover:border-(--color-accent) hover:shadow-lg hover:shadow-(--color-accent)/10'}
@@ -1070,6 +1101,7 @@ function AccountDashboard({ user }) {
                   </div>
                 </>
               ) : (
+                <>
                 <Link 
                   to={`/vehicles/${vehicle.id}`}
                   className="block"
@@ -1078,31 +1110,6 @@ function AccountDashboard({ user }) {
                   <div className="relative aspect-16/10 bg-(--color-bg-tertiary) overflow-hidden">
                     <DashboardPhoto vehicle={vehicle} priority={index === firstPhoto}
                       className="group-hover:scale-105 transition-transform duration-500" />
-                    
-                    {/* Action Buttons Overlay */}
-                    <div className="absolute top-2 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-all duration-300 translate-y-1 group-hover:translate-y-0">
-                      <button 
-                        onClick={(e) => handleEditVehicle(e, vehicle.id)}
-                        className="w-8 h-8 rounded-lg bg-black/60 backdrop-blur-md flex items-center justify-center text-white hover:bg-(--color-accent) transition-colors"
-                        title={t('common.edit')}
-                      >
-                        <span aria-hidden="true" className="material-icons-outlined text-sm">edit</span>
-                      </button>
-                      <button 
-                        onClick={(e) => handleViewDetails(e, vehicle.id)}
-                        className="w-8 h-8 rounded-lg bg-black/60 backdrop-blur-md flex items-center justify-center text-white hover:bg-(--color-accent) transition-colors"
-                        title={t('common.details')}
-                      >
-                        <span aria-hidden="true" className="material-icons-outlined text-sm">list</span>
-                      </button>
-                      <button 
-                        onClick={(e) => handleDeleteVehicle(e, vehicle.id)}
-                        className="w-8 h-8 rounded-lg bg-black/60 backdrop-blur-md flex items-center justify-center text-white hover:bg-red-500 transition-colors"
-                        title={t('common.delete')}
-                      >
-                        <span aria-hidden="true" className="material-icons-outlined text-sm">delete</span>
-                      </button>
-                    </div>
                     
                     <InsuranceBadge badge={insurance.data?.get(vehicle.id)} />
                   </div>
@@ -1128,6 +1135,32 @@ function AccountDashboard({ user }) {
                     </p>
                   </div>
                 </Link>
+                {/* Outside the card link, and shown wherever hover cannot reveal them: on touch screens and
+                    while one has keyboard focus. Hidden, they still took focus and taps (FIX-178). */}
+                <div className="absolute top-2 right-2 z-10 flex items-center gap-1 transition-opacity duration-300 opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 focus-within:opacity-100">
+                  <button 
+                    onClick={(e) => handleEditVehicle(e, vehicle.id)}
+                    className="w-8 h-8 rounded-lg bg-black/60 backdrop-blur-md flex items-center justify-center text-white hover:bg-(--color-accent) transition-colors"
+                    title={t('common.edit')}
+                  >
+                    <span aria-hidden="true" className="material-icons-outlined text-sm">edit</span>
+                  </button>
+                  <button 
+                    onClick={(e) => handleViewDetails(e, vehicle.id)}
+                    className="w-8 h-8 rounded-lg bg-black/60 backdrop-blur-md flex items-center justify-center text-white hover:bg-(--color-accent) transition-colors"
+                    title={t('common.details')}
+                  >
+                    <span aria-hidden="true" className="material-icons-outlined text-sm">list</span>
+                  </button>
+                  <button 
+                    onClick={(e) => handleDeleteVehicle(e, vehicle.id)}
+                    className="w-8 h-8 rounded-lg bg-black/60 backdrop-blur-md flex items-center justify-center text-white hover:bg-red-500 transition-colors"
+                    title={t('common.delete')}
+                  >
+                    <span aria-hidden="true" className="material-icons-outlined text-sm">delete</span>
+                  </button>
+                </div>
+                </>
               )}
             </div>
           ))}
@@ -1144,13 +1177,14 @@ function AccountDashboard({ user }) {
         <FleetForecast state={forecast} />
       </Suspense>
     ),
-    // A caught-up fleet needs no alert panel, but failed reads still need feedback.
-    due_soon: visible.due_soon && (fleet.loading || (vehicles.length > 0 && (due.loading || due.error || due.data?.length > 0))) && (
+    // A caught-up fleet needs no alert panel, but failed reads still need feedback. Reminders and
+    // tasks that belong to no vehicle are due with an empty garage too (FIX-176).
+    due_soon: visible.due_soon && (fleet.loading || due.data?.length > 0 || (vehicles.length > 0 && (due.loading || due.error))) && (
       <DueSoon items={due.data} loading={fleet.loading || due.loading} error={due.error} t={t} onDismiss={handleDismissDue} />
     ),
     recent_transactions: visible.recent_transactions && (fleet.loading || vehicles.length > 0) && (
       <RecentTransactions transactions={recent.data} loading={fleet.loading || recent.loading} error={recent.error}
-        t={t} formatCurrency={formatCurrency} />
+        onRetry={recent.retry} t={t} formatCurrency={formatCurrency} />
     ),
   }
   return (

@@ -28,3 +28,8 @@ export function recordPath({ kind, id, vehicleId }) {
 export function calendarRecordId(eventId) {
   return positiveInteger(String(eventId ?? '').split('-').pop())
 }
+
+/** Where an attached document opens: its vehicle's documents, with that file open. Null for an unattached one. */
+export function documentPath({ id, vehicle_id: vehicleId }) {
+  return vehicleId ? `/vehicles/${vehicleId}/search?open=${id}` : null
+}

@@ -360,16 +360,16 @@ def test_battery_rows_still_reach_the_health_check_by_keyword():
     fallback on title/notes, and the importer sets `title` from the LubeLog
     description (`lubelog_import.py:806`). That path is unaffected.
     """
-    import inspect
+    from datetime import date
+    from types import SimpleNamespace
 
-    from app.routes import vehicles as vehicles_route
+    from app.services.maintenance_preview import latest_component_work
 
-    source = inspect.getsource(vehicles_route)
-    keyword_block = source.split('SERVICE_KEYWORDS = {', 1)[1].split('\n    }', 1)[0]
-
-    assert "'battery': [" in keyword_block
-    battery_keywords = keyword_block.split("'battery': [", 1)[1].split(']', 1)[0]
-    assert "'battery'" in battery_keywords
+    # Health reads titles through the maintenance service's shared labels since FIX-166, which
+    # replaced the keyword table this test used to read from the route's source.
+    imported = SimpleNamespace(id=1, date=date(2026, 1, 5), odometer=1000, title='Battery replacement',
+                               service_type='other', service_types=None)
+    assert 'battery' in latest_component_work([imported], [], {})
 
     # And the guesser puts nothing in the way of that match.
     assert _guess_service_type('Battery replacement') == 'other'

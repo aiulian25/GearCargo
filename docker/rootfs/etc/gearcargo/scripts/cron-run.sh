@@ -13,6 +13,10 @@ fi
 # Emit KEY='value' with safe single-quote escaping for the /bin/sh-sourced wrapper.
 _emit() { printf "%s='%s'\n" "$1" "$(printf '%s' "$2" | sed "s/'/'\\\\''/g")"; }
 
+# The same roots the application and its scheduled archives use (FIX-110): a manual archive
+# written elsewhere is missed by the mirror, and one read from elsewhere lacks the attachments.
+backup_folder="${BACKUP_FOLDER:-/app/volumes/backups}"
+
 mkdir -p /run/gearcargo
 {
     _emit PGPASSWORD      "$GC_DB_PASS"
@@ -20,9 +24,9 @@ mkdir -p /run/gearcargo
     _emit DB_HOST         "$GC_DB_HOST"
     _emit DB_USER         "$GC_DB_USER"
     _emit DB_NAME         "$GC_DB_NAME"
-    _emit BACKUP_ROOT     "/app/volumes/backups/system"
-    _emit RESTORE_STATE_FOLDER "${RESTORE_STATE_FOLDER:-${BACKUP_FOLDER:-/app/volumes/backups}/.restore}"
-    _emit ATTACHMENTS_DIR "/app/volumes/attachments"
+    _emit BACKUP_ROOT     "$backup_folder/system"
+    _emit RESTORE_STATE_FOLDER "${RESTORE_STATE_FOLDER:-$backup_folder/.restore}"
+    _emit ATTACHMENTS_DIR "${UPLOAD_FOLDER:-/app/volumes/attachments}"
     _emit UPLOADS_DIR     "/app/uploads"
     _emit KEEP_LAST       "${BACKUP_KEEP_LAST:-7}"
     _emit BACKUP_PASSPHRASE_FILE "${BACKUP_PASSPHRASE_FILE:-}"

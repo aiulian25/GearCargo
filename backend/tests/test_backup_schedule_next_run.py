@@ -131,3 +131,58 @@ def test_calculate_next_run_persists_on_the_row(frozen_now):
     returned = schedule.calculate_next_run()
 
     assert schedule.next_run_at == returned
+
+
+# --- the slot the dispatcher takes (FIX-247) ------------------------------------
+
+THURSDAY_0100 = datetime(2026, 10, 15, 1, tzinfo=timezone.utc)
+THURSDAY = 3
+
+
+@pytest.mark.parametrize('frequency, fields, before, after', [
+    ('weekly', {'day_of_week': THURSDAY}, datetime(2026, 10, 15, 3), datetime(2026, 10, 22, 3)),
+    ('monthly', {'day_of_month': 15}, datetime(2026, 10, 15, 3), datetime(2026, 11, 15, 3)),
+    ('quarterly', {'day_of_month': 15}, datetime(2026, 10, 15, 3), datetime(2027, 1, 15, 3)),
+])
+def test_a_slot_later_today_is_next_until_it_has_run(frozen_now, frequency, fields, before, after):
+    frozen_now(THURSDAY_0100)
+    schedule = _schedule(frequency, enabled=True, **fields)
+    assert schedule.calculate_next_run() == before
+
+    # Within the hour, before the dispatcher has taken it, it is still the next slot.
+    frozen_now(datetime(2026, 10, 15, 3, 30, tzinfo=timezone.utc))
+    assert schedule.calculate_next_run() == before
+
+    schedule.last_run_at = datetime(2026, 10, 15, 3, 0, 5)
+    assert schedule.calculate_next_run() == after
+
+
+def test_a_disabled_schedule_has_no_next_run(frozen_now):
+    frozen_now(THURSDAY_0100)
+    schedule = _schedule('weekly', enabled=False, day_of_week=THURSDAY)
+    assert schedule.calculate_next_run() is None and schedule.next_run_at is None
+
+
+@pytest.mark.parametrize('now, frequency, expected', [
+    (datetime(2027, 2, 28, 1, tzinfo=timezone.utc), 'monthly', datetime(2027, 2, 28, 3)),
+    (datetime(2028, 2, 29, 1, tzinfo=timezone.utc), 'monthly', datetime(2028, 2, 29, 3)),
+    (datetime(2026, 12, 31, 1, tzinfo=timezone.utc), 'monthly', datetime(2026, 12, 31, 3)),
+    (datetime(2026, 10, 31, 1, tzinfo=timezone.utc), 'quarterly', datetime(2026, 10, 31, 3)),
+    (datetime(2026, 10, 31, 4, tzinfo=timezone.utc), 'quarterly', datetime(2027, 1, 31, 3)),
+])
+def test_month_ends_and_leap_days_take_the_slot_of_that_day(frozen_now, now, frequency, expected):
+    frozen_now(now)
+    assert _schedule(frequency, enabled=True, day_of_month=31).calculate_next_run() == expected
+
+
+def test_switching_a_schedule_off_through_the_api_clears_its_next_run(client, user, auth_headers):
+    headers = auth_headers(user.id)
+    on = client.put('/api/backup/schedule', headers=headers,
+                    json={'enabled': True, 'frequency': 'weekly', 'day_of_week': THURSDAY, 'hour': 3})
+    assert on.status_code == 200, on.get_json()
+    assert client.get('/api/backup/schedule', headers=headers).get_json()['next_run_at'] is not None
+
+    off = client.put('/api/backup/schedule', headers=headers, json={'enabled': False})
+
+    assert off.status_code == 200, off.get_json()
+    assert client.get('/api/backup/schedule', headers=headers).get_json()['next_run_at'] is None

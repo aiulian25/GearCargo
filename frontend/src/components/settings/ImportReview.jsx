@@ -2,7 +2,13 @@ import { useEffect, useRef } from 'react'
 import { useTranslation } from '../../contexts/LanguageContext'
 import ImportRowIssues from './ImportRowIssues'
 
-export default function ImportReview({ preview, csvType, chargingDisabled, busy, onApply, onCancel }) {
+const blockedMessageKey = (preview) => {
+  if (preview.statement_collision) return 'reconciliation.sourceCollision'
+  if (preview.vehicle_ambiguous) return 'backup.importReview.vehicleAmbiguous'
+  return 'backup.importReview.unitsBlocked'
+}
+
+export default function ImportReview({ preview, csvType, fileName, sourceLabel, chargingDisabled, busy, onApply, onCancel }) {
   const { t } = useTranslation()
   const heading = useRef(null)
   useEffect(() => { if (preview) heading.current?.focus() }, [preview])
@@ -10,6 +16,7 @@ export default function ImportReview({ preview, csvType, chargingDisabled, busy,
   return (
     <section className="card p-4 space-y-3 border-2 border-(--color-primary)" aria-labelledby="import-review-title">
       <h3 id="import-review-title" ref={heading} tabIndex={-1} className="font-semibold">{t('backup.importReview.title')}</h3>
+      {fileName && <p className="text-sm font-medium break-all">{[fileName, sourceLabel].filter(Boolean).join(' · ')}</p>}
       {csvType && <p className="text-sm font-medium">CSV · {t(`backup.csvType_${csvType}`)}</p>}
       {chargingDisabled && <p role="alert" className="text-sm">{t('csv.previewOnly')}</p>}
       <p className="text-sm">{t('backup.importReview.explanation')}</p>
@@ -26,7 +33,9 @@ export default function ImportReview({ preview, csvType, chargingDisabled, busy,
         count: preview.policy_documents_unlinked })}</p>}
       {preview.reminder_repeats_not_imported > 0 && <p role="status" className="text-sm font-medium">{t('backup.importReview.reminderRepeatsNotImported', {
         count: preview.reminder_repeats_not_imported })}</p>}
-      {preview.blocked && <p role="alert" className="text-sm text-red-500">{t(preview.statement_collision ? 'reconciliation.sourceCollision' : 'backup.importReview.unitsBlocked')}</p>}
+      {preview.distance_units_assumed?.length > 0 && <p role="status" className="text-sm font-medium">{t('backup.importReview.distanceUnitsAssumed', {
+        units: preview.distance_units_assumed.join(', ') })}</p>}
+      {preview.blocked && <p role="alert" className="text-sm text-red-500">{t(blockedMessageKey(preview))}</p>}
       <ul className="text-sm space-y-2 max-h-64 overflow-auto">
         {(preview.records || []).filter(row => row.reason || row.possible_duplicate_ids?.length).map(row => (
           <li key={`${row.kind}-${row.archive_id}`}>

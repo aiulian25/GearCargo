@@ -21,8 +21,9 @@ Example optional compose service (add to your deployment when you enable RQ):
       depends_on: [redis, db]
       restart: unless-stopped
 
-The worker builds one Flask app and pushes its application context once, so
-every job runs with db / current_app available (SimpleWorker, no forking).
+The worker builds one Flask app. Each job gets an application context of its own
+(SimpleWorker, no forking) and holds the shared restore lease while it runs; see
+build_worker.
 """
 
 from app import create_app
@@ -31,10 +32,9 @@ from app.services.task_queue import build_worker
 
 def main():
     app = create_app(process_role='worker')
-    with app.app_context():
-        worker = build_worker(app)
-        app.logger.info('RQ worker starting (queue=%s)', app.config.get('TASK_QUEUE_NAME', 'gearcargo'))
-        worker.work(with_scheduler=False)
+    worker = build_worker(app)
+    app.logger.info('RQ worker starting (queue=%s)', app.config.get('TASK_QUEUE_NAME', 'gearcargo'))
+    worker.work(with_scheduler=False)
 
 
 if __name__ == '__main__':

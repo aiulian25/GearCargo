@@ -194,3 +194,111 @@ def test_rotation_interval_survives_seasonal_storage(client, user, car, auth_hea
     record = event(client, user, auth_headers, record, 'rotate', 320, '2026-04-01', positions).json
     assert record['distance'] == 110 and record['rotation_remaining'] == 90
     assert record['alerts'] == []
+
+
+def test_a_date_correction_that_sends_no_reading_keeps_the_stretch_unknown(client, user, car, auth_headers):
+    """FIX-205: what the corrected form now sends for an installation without a reading."""
+    record = create(client, user, car, auth_headers, rotation_interval=1000)
+    record = event(client, user, auth_headers, record, 'install', None).json
+    assert (record['unknown_intervals'], record['rotation_remaining']) == (1, None)
+
+    corrected = client.put(f'/api/tire-sets/{record["id"]}/events/{record["events"][0]["id"]}',
+                           headers=headers(auth_headers, user, record), json={'date': '2026-01-02', 'odometer': ''})
+
+    assert corrected.status_code == 200, corrected.json
+    assert corrected.json['events'][0]['date'] == '2026-01-02' and corrected.json['events'][0]['odometer'] is None
+    assert (corrected.json['unknown_intervals'], corrected.json['rotation_remaining']) == (1, None)
+    car.current_mileage = 11000
+    db.session.commit()
+    after_driving = client.get(f'/api/tire-sets/{record["id"]}', headers=auth_headers(user.id)).json
+    assert (after_driving['unknown_intervals'], after_driving['known_distance'], after_driving['alerts']) == (1, 0, [])
+
+
+# FIX-211: a dismissed tire warning stays dismissed until the facts behind it change.
+@pytest.fixture
+def warned(client, user, car, auth_headers):
+    """A set with a rotation and a tread warning: tire A measured low on 1 February, tire B fine on 1 March."""
+    state = {'record': create(client, user, car, auth_headers, rotation_interval=1000, tread_unit='mm', tread_threshold=3)}
+    state['record'] = event(client, user, auth_headers, state['record'], 'install', 1000).json
+
+    def reading(tire, when, depth):
+        response = client.post(f'/api/tire-sets/{state["record"]["id"]}/readings', headers=headers(auth_headers, user, state['record']),
+                               json={'tire_id': state['record']['tires'][tire]['id'], 'date': when, 'depth': depth, 'unit': 'mm'})
+        assert response.status_code == 201, response.get_json()
+        state['record'] = response.json
+
+    def change(**settings):
+        response = client.put(f'/api/tire-sets/{state["record"]["id"]}', headers=headers(auth_headers, user, state['record']), json=settings)
+        assert response.status_code == 200, response.get_json()
+        state['record'] = response.json
+
+    def warnings():
+        items = client.get('/api/due?days=60', headers=auth_headers(user.id)).get_json()['items']
+        return {item['kind']: item['due_date'] for item in items if item['kind'].startswith('tire_')}
+
+    def dismiss_all():
+        for kind, due_date in warnings().items():
+            answer = client.post('/api/due/dismiss', headers=auth_headers(user.id),
+                                 json={'kind': kind, 'ref_id': state['record']['id'], 'due_date': due_date})
+            assert answer.status_code == 200, answer.get_json()
+
+    reading(0, '2026-02-01', 2)
+    reading(1, '2026-03-01', 8)
+    return reading, change, warnings, dismiss_all, state
+
+
+def test_the_tread_warning_is_dated_by_the_low_reading_not_by_a_later_good_one(warned):
+    _, _, warnings, _, _ = warned
+
+    assert warnings() == {'tire_rotation': '2026-01-01', 'tire_tread': '2026-02-01'}
+
+
+def test_renaming_a_set_or_noting_its_storage_keeps_both_dismissals(warned):
+    _, change, warnings, dismiss_all, _ = warned
+    dismiss_all()
+    assert warnings() == {}
+
+    change(storage_location='Garage')
+    change(name='Summer set, renamed')
+
+    assert warnings() == {}
+
+
+def test_a_good_reading_on_another_tire_keeps_the_dismissals(warned):
+    reading, _, warnings, dismiss_all, _ = warned
+    dismiss_all()
+
+    reading(2, '2026-04-01', 7)
+
+    assert warnings() == {}
+
+
+def test_a_new_low_reading_brings_the_tread_warning_back_alone(warned):
+    reading, _, warnings, dismiss_all, _ = warned
+    dismiss_all()
+
+    reading(1, '2026-04-01', 2.5)
+
+    assert warnings() == {'tire_tread': '2026-04-01'}
+
+
+def test_changing_a_warnings_own_setting_brings_that_warning_back_alone(warned):
+    _, change, warnings, dismiss_all, _ = warned
+    dismiss_all()
+
+    change(tread_threshold=2.5)
+    assert warnings() == {'tire_tread': '2026-02-01'}
+
+    dismiss_all()
+    change(rotation_interval=900)
+    assert warnings() == {'tire_rotation': '2026-01-01'}
+
+
+def test_undo_restores_a_dismissed_tire_warning(client, user, auth_headers, warned):
+    _, _, warnings, dismiss_all, state = warned
+    dismiss_all()
+
+    undone = client.post('/api/due/undismiss', headers=auth_headers(user.id),
+                         json={'kind': 'tire_tread', 'ref_id': state['record']['id'], 'due_date': '2026-02-01'})
+
+    assert undone.status_code == 200 and warnings() == {'tire_tread': '2026-02-01'}

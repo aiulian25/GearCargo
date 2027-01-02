@@ -11,6 +11,9 @@ import { useUnsavedChanges } from '../../hooks/useUnsavedChanges'
 import { useTranslation, useCurrency } from '../../contexts/LanguageContext'
 import api from '../../services/api'
 import ReceiptUpload from '../../components/ReceiptUpload'
+import { UNKNOWN_CURRENCY_SYMBOL, formCurrency, withoutUnknownCurrency } from '../../utils/entryCurrency'
+import { withSavedOption } from '../../utils/savedOption'
+import { lowestAmount } from '../../utils/statedAmount'
 
 // SVG Icons
 const Icons = {
@@ -58,6 +61,9 @@ const parkingApi = {
   update: (id, data, config) => api.put(`/parking/${id}`, data, config),
 }
 
+// Types the server accepts and this form does not offer for a new record.
+const SAVED_TYPE_LABELS = { hourly: 'parkingTypes.hourly', daily: 'parkingTypes.daily', permit: 'parkingTypes.permit' }
+
 export default function AddVehicleParking() {
   return <VehicleRecordForm acceptReceipt="parking" form={ParkingForm} getRecord={parkingApi.get} />
 }
@@ -80,7 +86,7 @@ function ParkingForm({ vehicleId, editId, vehicle, entry, mutation, prefill, own
       parking_type: entry?.parking_type || '',
       location: entry?.location || prefill?.vendor || '',
       amount: entry?.amount ?? prefill?.amount ?? '',
-      currency: entry?.currency || prefill?.currency || currency.code,
+      currency: formCurrency(entry, prefill, currency.code),
       // The time inputs use HH:MM from the stored datetimes.
       start_time: entry?.start_datetime?.slice(11, 16) || '',
       end_time: entry?.end_datetime?.slice(11, 16) || '',
@@ -93,7 +99,7 @@ function ParkingForm({ vehicleId, editId, vehicle, entry, mutation, prefill, own
       fine_status: entry?.fine_status || 'pending',
     }
   })
-  const entryCurrencySymbol = symbolFor(watch('currency'))
+  const entryCurrencySymbol = watch('currency') ? symbolFor(watch('currency')) : UNKNOWN_CURRENCY_SYMBOL
 
   // Watch recurring and parking type
   const isRecurring = useWatch({ control, name: 'recurring' })
@@ -129,7 +135,7 @@ function ParkingForm({ vehicleId, editId, vehicle, entry, mutation, prefill, own
     
     try {
       const isFineEntry = data.parking_type === 'fine'
-      const payload = {
+      const payload = withoutUnknownCurrency({
         ...(receipt ? reviewedParkingFields(data) : { ...data, recurring: isFineEntry ? false : data.recurring }),
         ...review.link,
         vehicle_id: parseInt(vehicleId),
@@ -137,7 +143,7 @@ function ParkingForm({ vehicleId, editId, vehicle, entry, mutation, prefill, own
         // Fine fields only apply to fines; a fine is never a recurring permit.
         fine_reason: isFineEntry ? (data.fine_reason || null) : null,
         fine_status: isFineEntry ? (data.fine_status || 'pending') : null,
-      }
+      })
       
       if (receiptFile || receipt) {
         await saveExpenseWithReceipt({ resource: 'parking', editId,
@@ -170,7 +176,8 @@ function ParkingForm({ vehicleId, editId, vehicle, entry, mutation, prefill, own
     }
   }
   
-  const parkingTypes = [
+  // A record keeps the type it was saved with, also one this list does not offer for new records.
+  const parkingTypes = withSavedOption([
     { value: 'street', label: t('parkingTypes.street') || 'Street Parking' },
     { value: 'garage', label: t('parkingTypes.garage') || 'Parking Garage' },
     { value: 'lot', label: t('parkingTypes.lot') || 'Parking Lot' },
@@ -179,7 +186,7 @@ function ParkingForm({ vehicleId, editId, vehicle, entry, mutation, prefill, own
     { value: 'valet', label: t('parkingTypes.valet') || 'Valet' },
     { value: 'fine', label: t('parkingTypes.fine') || 'Parking Fine' },
     { value: 'other', label: t('parkingTypes.other') || 'Other' },
-  ]
+  ], entry?.parking_type, entry?.parking_type && SAVED_TYPE_LABELS[entry.parking_type] && t(SAVED_TYPE_LABELS[entry.parking_type]))
 
   return (
     <div className="pb-4">
@@ -274,7 +281,7 @@ function ParkingForm({ vehicleId, editId, vehicle, entry, mutation, prefill, own
                 {...register('amount', {
                   ...review.rules.total_cost,
                   required: t('addParking.amountRequired') || 'Amount is required',
-                  min: { value: Number(prefill?.amount) < 0 ? -99999999.99 : 0.01, message: t('addParking.invalidAmount') || 'Invalid amount' }
+                  min: { value: lowestAmount(entry, prefill), message: t('addParking.invalidAmount') || 'Invalid amount' }
                 })}
                 className="input"
                 placeholder="0.00"

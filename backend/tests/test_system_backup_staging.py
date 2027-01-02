@@ -8,6 +8,7 @@ import subprocess
 import tarfile
 import time
 
+import pytest
 from sqlalchemy import update
 
 from app import db
@@ -36,8 +37,12 @@ if operation == "encrypt":
 '''
 
 
-def run_backup(tmp_path, script=SCRIPT, *, fail_upload_copy=False, **settings):
-    """One run of the real script; pg_dump is a stub and every cp call is recorded."""
+def run_backup(tmp_path, script=SCRIPT, *, fail_upload_copy=False, prepare=None, frequency='manual', **settings):
+    """One run of the real script; pg_dump is a stub and every cp call is recorded.
+
+    `prepare` changes the media folders after the fixture files are in place; the run's result is then
+    returned as it is, for the test to judge.
+    """
     binaries = tmp_path / 'bin'
     binaries.mkdir(exist_ok=True)
     copies = tmp_path / 'copies'
@@ -56,10 +61,14 @@ def run_backup(tmp_path, script=SCRIPT, *, fail_upload_copy=False, **settings):
     (vehicles / 'car.jpg').write_bytes(b'photo fixture')
     environment = {name: value for name, value in os.environ.items() if name != 'TMPDIR'}
     environment.update(PATH=f'{binaries}{os.pathsep}{os.environ["PATH"]}', BACKUP_ROOT=str(tmp_path / 'archives'),
-                       ATTACHMENTS_DIR=str(attachments), UPLOADS_DIR=str(tmp_path / 'uploads'), KEEP_LAST='7',
-                       **settings)
-    result = subprocess.run(['sh', str(script), 'manual'], env=environment, capture_output=True, text=True,
+                       ATTACHMENTS_DIR=str(attachments), UPLOADS_DIR=str(tmp_path / 'uploads'),
+                       **{'KEEP_LAST': '7', **settings})
+    if prepare:
+        prepare(attachments, tmp_path / 'uploads')
+    result = subprocess.run(['sh', str(script), frequency], env=environment, capture_output=True, text=True,
                             timeout=TIMEOUT_SECONDS)
+    if prepare:
+        return result
     if fail_upload_copy:
         assert result.returncode != 0 and 'upload copy failed' in result.stderr
     else:
@@ -100,7 +109,8 @@ def test_backup_excludes_only_generated_vehicle_thumbnails(tmp_path):
         assert not any(name.startswith('media/uploads/vehicle-thumbnails') for name in members.getnames())
         assert members.extractfile('media/uploads/other folder/vehicle-thumbnails/photo.webp').read() == b'original'
         assert members.extractfile('media/uploads/.hidden').read() == b'hidden'
-        assert members.getmember('media/uploads/link').issym()
+        # FIX-105: the restore refuses an archive that holds a link, so the writer leaves it out.
+        assert 'media/uploads/link' not in members.getnames()
 
 
 def test_upload_copy_failure_aborts_archive_and_cleans_up(tmp_path):
@@ -173,3 +183,85 @@ def test_the_administrators_hear_when_the_last_attempt_of_a_scheduled_backup_fai
     assert len(attempts) == MAX_ATTEMPTS
     db.session.remove()
     assert db.session.get(JobRun, JOB_NAME).status == 'failed'
+
+
+# FIX-105: an archive that lacks a media folder used to be published as complete and to rotate
+# the last complete archive away.
+
+def _earlier_archive(tmp_path):
+    """A complete archive of an earlier night, old enough to be the one rotation removes."""
+    run_backup(tmp_path, frequency='daily', BACKUP_OCCURRENCE='20261101_030000')
+    (earlier,) = (tmp_path / 'archives' / 'daily').iterdir()
+    long_ago = time.time() - 86400
+    os.utime(earlier, (long_ago, long_ago))
+    return earlier
+
+
+def _remove(folder):
+    for path in sorted(folder.rglob('*'), reverse=True):
+        path.rmdir() if path.is_dir() else path.unlink()
+    folder.rmdir()
+
+
+def _staged(archive, tmp_path):
+    """The files the application's own reader takes from the archive."""
+    from app.routes.backup import _stage_system_archive
+    from app.services.system_restore_budget import Budget
+
+    staging = tmp_path / f'staged-{archive.name}'
+    staging.mkdir()
+    budget = Budget()
+    budget.validate_sql = lambda _dump: None
+    _, _, attachments, uploads = _stage_system_archive(str(archive), staging, budget)
+    return sorted(path.relative_to(staging).as_posix() for folder in (attachments, uploads)
+                  for path in folder.rglob('*') if path.is_file())
+
+
+@pytest.mark.parametrize('lose', [
+    lambda attachments, uploads: _remove(attachments),
+    lambda attachments, uploads: _remove(uploads),
+    lambda attachments, uploads: attachments.chmod(0o000),
+], ids=['no attachments folder', 'no uploads folder', 'unreadable attachments folder'])
+def test_an_unusable_media_folder_fails_the_backup_and_keeps_the_earlier_archive(tmp_path, lose):
+    if os.geteuid() == 0:
+        pytest.skip('root can read every folder')
+    earlier = _earlier_archive(tmp_path)
+
+    try:
+        result = run_backup(tmp_path, frequency='daily', prepare=lose, KEEP_LAST='1',
+                            BACKUP_OCCURRENCE='20261102_030000')
+    finally:
+        (tmp_path / 'attachments').exists() and (tmp_path / 'attachments').chmod(0o700)
+
+    assert result.returncode != 0
+    assert 'No archive was written' in result.stderr
+    assert sorted((tmp_path / 'archives' / 'daily').iterdir()) == [earlier]
+    assert not list((tmp_path / 'archives').glob(STAGING_PREFIX + '*'))
+
+
+def test_a_link_among_the_uploads_is_left_out_and_the_archive_restores(app, tmp_path):
+    earlier = _earlier_archive(tmp_path)
+
+    result = run_backup(tmp_path, frequency='daily', KEEP_LAST='1', BACKUP_OCCURRENCE='20261102_030000',
+                        prepare=lambda attachments, uploads: (uploads / 'link').symlink_to('vehicles/car.jpg'))
+
+    assert result.returncode == 0, result.stderr
+    assert 'left out, not a file: media/uploads/link' in result.stderr
+    (replacement,) = (tmp_path / 'archives' / 'daily').iterdir()
+    assert replacement != earlier
+    with app.app_context():
+        assert _staged(replacement, tmp_path) == ['attachments/receipt.pdf', 'uploads/vehicles/car.jpg']
+
+
+def test_empty_media_folders_are_a_complete_backup(app, tmp_path):
+    """A new installation has both folders and nothing in them."""
+    def empty(attachments, uploads):
+        (attachments / 'receipt.pdf').unlink()
+        (uploads / 'vehicles' / 'car.jpg').unlink()
+
+    result = run_backup(tmp_path, prepare=empty)
+
+    assert result.returncode == 0, result.stderr
+    (archive,) = (tmp_path / 'archives' / 'manual').iterdir()
+    with app.app_context():
+        assert _staged(archive, tmp_path) == []

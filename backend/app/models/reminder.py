@@ -89,7 +89,7 @@ class Reminder(db.Model):
     maintenance_basis = db.Column(db.JSON(none_as_null=True))
     # Compatibility flag, set only after accepted delivery while mileage is due.
     # notification_state controls shared date/mileage deduplication and retries.
-    mileage_notified = db.Column(db.Boolean, default=False)
+    mileage_notified = db.Column(db.Boolean, default=False, nullable=False, server_default=db.false())
 
     # Timestamps
     created_at = db.Column(db.DateTime, default=utc_naive_now)

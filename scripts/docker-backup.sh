@@ -9,7 +9,9 @@
 #   daily  — every day at 03:00 UTC
 #   weekly — every Sunday at 03:30 UTC
 #
-# Archive format is restored through the in-app Backup page (Settings > Backup).
+# Archive format is a system archive: restore it with `flask restore-system-archive <file>` in the
+# container, or POST it to /api/backup/system/import as an administrator (it replaces all data).
+# Settings > Backup restores personal backups only.
 #
 # Environment variables (all have defaults):
 #   PGPASSWORD      — Postgres password              (required)
@@ -86,6 +88,15 @@ if [ -n "${BACKUP_OCCURRENCE:-}" ] && [ -f "$archive_path" ]; then
     fi
 fi
 
+# An archive says it holds both media folders. Without one of them it would still say so, be
+# published, and rotate a complete archive away: stop before anything is written.
+for media_dir in "${ATTACHMENTS_DIR}" "${UPLOADS_DIR}"; do
+    if [ ! -d "${media_dir}" ] || [ ! -r "${media_dir}" ] || [ ! -x "${media_dir}" ]; then
+        echo "[backup] ERROR: media folder is missing or unreadable: ${media_dir}. No archive was written and no earlier archive was removed." >&2
+        exit 1
+    fi
+done
+
 mkdir -p "${temp_dir}/database" \
          "${temp_dir}/media/attachments" \
          "${temp_dir}/media/uploads"
@@ -108,23 +119,20 @@ pg_dump \
 gzip "${temp_dir}/database/database.sql"
 echo "[backup] Database dump complete ($(du -h "${temp_dir}/database/database.sql.gz" | cut -f1))"
 
-# ── Media directories (read-only mounts, best-effort) ───────────────────────
+# ── Media directories (read-only mounts; a copy that fails stops the backup) ─
 echo "[backup] Copying attachments"
-if [ -d "${ATTACHMENTS_DIR}" ]; then
-    cp -a "${ATTACHMENTS_DIR}/." "${temp_dir}/media/attachments/"
-else
-    echo "[backup] WARNING: attachments dir not found: ${ATTACHMENTS_DIR}"
-fi
+cp -a "${ATTACHMENTS_DIR}/." "${temp_dir}/media/attachments/"
 
 echo "[backup] Copying uploads"
-if [ -d "${UPLOADS_DIR}" ]; then
-    # Skip only the generated root directory, including in-progress backfills.
-    # Batch all other entries (even dotfiles) and propagate any copy failure.
-    find -H "${UPLOADS_DIR}" -mindepth 1 -maxdepth 1 ! \( -name 'vehicle-thumbnails' -type d \) \
-        -exec cp -a -t "${temp_dir}/media/uploads/" -- {} +
-else
-    echo "[backup] WARNING: uploads dir not found: ${UPLOADS_DIR}"
-fi
+# Skip only the generated root directory, including in-progress backfills.
+# Batch all other entries (even dotfiles) and propagate any copy failure.
+find -H "${UPLOADS_DIR}" -mindepth 1 -maxdepth 1 ! \( -name 'vehicle-thumbnails' -type d \) \
+    -exec cp -a -t "${temp_dir}/media/uploads/" -- {} +
+
+# The restore accepts files and folders only. The app stores nothing else, so a link or a
+# device node is left out and named, as the export on the administrator screen does.
+find "${temp_dir}/media" ! -type f ! -type d -print -delete > "${temp_dir}/left-out"
+sed "s|^${temp_dir}/|[backup] WARNING: left out, not a file: |" "${temp_dir}/left-out" >&2
 
 # ── Manifest (compatible with restore.sh) ───────────────────────────────────
 cat > "${temp_dir}/manifest.json" << MANIFEST

@@ -274,3 +274,28 @@ def test_malformed_task_identity_is_rejected_without_writes(client, user, car, a
     assert response.status_code == 400
     saved = client.get(f'/api/appointments/{record["id"]}', headers=auth_headers(user.id)).json
     assert saved['tasks'] == record['tasks'] and saved['revision'] == record['revision']
+
+
+# FIX-053: the next occurrence made by a workshop visit keeps the calendar choice, as ordinary completion does.
+@pytest.mark.parametrize('in_calendar', [True, False])
+def test_workshop_completion_keeps_the_reminders_calendar_choice_like_ordinary_completion(client, user, car, auth_headers, in_calendar):
+    from tests.test_mutation_retries import operation
+
+    def monthly(title):
+        reminder = Reminder(user_id=user.id, vehicle_id=car.id, title=title, due_date=date(2030, 1, 31), recurring=True,
+                            frequency='monthly', frequency_value=1, calendar_sync=in_calendar, notify_email=True, notify_push=False)
+        db.session.add(reminder); db.session.commit()
+        return reminder
+
+    at_the_workshop, by_hand = monthly('Done at the workshop'), monthly('Done by hand')
+    record = ready(client, user, car, auth_headers, tasks=[{'title': at_the_workshop.title, 'reminder_id': at_the_workshop.id}])
+    visit = action(client, user, auth_headers, record, 'complete', {'no_cost': True, 'resolved_task_ids': [record['tasks'][0]['id']]})
+    assert visit.status_code == 200, visit.json
+    ordinary = client.post(f'/api/reminders/{by_hand.id}/complete', json={},
+                           headers=operation(auth_headers(user.id), by_hand.revision))
+    assert ordinary.status_code == 200, ordinary.json
+
+    successors = [Reminder.query.filter_by(completed_from_id=source.id).one() for source in (at_the_workshop, by_hand)]
+
+    assert [successor.calendar_sync for successor in successors] == [in_calendar, in_calendar]
+    assert [(s.due_date, s.notify_email, s.notify_push) for s in successors] == [(date(2030, 2, 28), True, False)] * 2

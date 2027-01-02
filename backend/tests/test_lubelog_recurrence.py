@@ -140,3 +140,41 @@ def test_a_schedule_invented_by_an_earlier_release_is_kept_for_review(app, monke
     assert kept.get('error') is None, kept
     unchanged = TaxEntry.query.one()
     assert unchanged.id == existing.id and unchanged.recurring and unchanged.recurrence_type == 'monthly'
+
+
+# FIX-049: the review that replaces a stale one carries the same notices, and needs the decision again.
+def test_a_refreshed_review_after_a_conflict_repeats_the_notices(client, user, auth_headers):
+    from app.models import Reminder
+    from app.services.lubelog_import import REMINDER_REPEATS_CODE
+    from tests.test_lubelog_reminder_repeats import reminder
+    auth = auth_headers(user.id)
+    NOTICES = ('unsupported_recurrence', REMINDER_REPEATS_CODE)
+
+    def post(records, **form):
+        return client.post('/api/backup/import/lubelog', headers=auth, data={
+            'file': (archive(*records), 'lubelog.zip'), 'distance_unit': 'km', 'source_distance_unit': 'km', **form})
+
+    everything = (tax(7, 'TwoMonths'), reminder(9, 'months'))
+    first_review = post(everything, preview='true').json['preview']
+    assert all(first_review.get(notice) for notice in NOTICES)
+    # Another tab imports the car alone, which changes what this review would do.
+    other_tab = post((), preview='true').json['preview']
+    assert post((), preview_token=other_tab['preview_token'], conflict_policy='reject').status_code == 200
+
+    stale = post(everything, preview_token=first_review['preview_token'], conflict_policy='reject',
+                 unsupported_recurrence=ONE_OFF_DECISION)
+
+    assert (stale.status_code, stale.json['code']) == (409, 'IMPORT_REVIEW_REQUIRED')
+    refreshed = stale.json['preview']
+    assert {notice: refreshed.get(notice) for notice in NOTICES} == {notice: first_review[notice] for notice in NOTICES}
+    assert TaxEntry.query.count() == 0 and Reminder.query.count() == 0
+
+    # As the screen does: a review that reports a conflict is applied keeping what exists.
+    policy = 'keep_existing' if refreshed['conflicts'] else 'reject'
+    undecided = post(everything, preview_token=refreshed['preview_token'], conflict_policy=policy)
+    assert undecided.status_code == 400 and TaxEntry.query.count() == 0
+
+    applied = post(everything, preview_token=refreshed['preview_token'], conflict_policy=policy,
+                   unsupported_recurrence=ONE_OFF_DECISION)
+    assert applied.status_code == 200, applied.json
+    assert TaxEntry.query.one().recurring is False and Reminder.query.count() == 1

@@ -1,6 +1,7 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from '../../contexts/LanguageContext'
 import { adminApi } from '../../services/api'
+import { CLEANUP_CHANGED_CODE } from '../../config/maintenanceCleanup'
 
 // Icons
 const Icons = {
@@ -34,11 +35,6 @@ const Icons = {
       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
     </svg>
   ),
-  archive: (
-    <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4" />
-    </svg>
-  ),
 }
 
 // Format bytes to human readable
@@ -53,8 +49,6 @@ const formatBytes = (bytes) => {
 // Get icon for cleanup type
 const getTypeIcon = (type) => {
   switch (type) {
-    case 'old_backups':
-      return Icons.archive
     case 'old_activity_logs':
       return Icons.database
     case 'orphaned_attachments':
@@ -78,17 +72,23 @@ export default function MaintenanceCleanup() {
     loadPreview()
   }, [])
 
+  // Only the newest preview counts, and a refresh withdraws the confirmation given for the old one:
+  // a run removes exactly the files of the preview on screen (FIX-097).
+  const newestPreview = useRef(0)
   const loadPreview = async () => {
+    const request = ++newestPreview.current
     setPreviewing(true)
+    setPreview(null)
+    setConfirmCleanup(false)
     setError(null)
     try {
       const response = await adminApi.previewCleanup()
-      setPreview(response.data)
+      if (request === newestPreview.current) setPreview(response.data)
     } catch (err) {
       console.error('Failed to load cleanup preview:', err)
-      setError(err.response?.data?.error || 'Failed to load preview')
+      if (request === newestPreview.current) setError(err.response?.data?.error || 'Failed to load preview')
     } finally {
-      setPreviewing(false)
+      if (request === newestPreview.current) setPreviewing(false)
     }
   }
 
@@ -101,7 +101,7 @@ export default function MaintenanceCleanup() {
     setLoading(true)
     setError(null)
     try {
-      const response = await adminApi.runCleanup()
+      const response = await adminApi.runCleanup(preview.selection)
       setLastCleanup(response.data)
       setPreview(null)
       setConfirmCleanup(false)
@@ -109,7 +109,14 @@ export default function MaintenanceCleanup() {
       setTimeout(loadPreview, 500)
     } catch (err) {
       console.error('Cleanup failed:', err)
-      setError(err.response?.data?.error || 'Cleanup failed')
+      const changed = err.response?.data?.code === CLEANUP_CHANGED_CODE
+      if (changed) {
+        newestPreview.current += 1
+        setPreview(err.response.data.preview)
+        setConfirmCleanup(false)
+        setPreviewing(false)
+      }
+      setError(changed ? t('admin.cleanupChanged') : err.response?.data?.error || 'Cleanup failed')
     } finally {
       setLoading(false)
     }
@@ -160,6 +167,13 @@ export default function MaintenanceCleanup() {
         </div>
       )}
 
+      {lastCleanup?.failed_count > 0 && (
+        <div role="alert" className="p-3 bg-red-500/10 border border-red-500/20 rounded-lg text-sm text-red-500 flex items-center gap-2">
+          {Icons.warning}
+          {t('admin.cleanupIncomplete', { count: lastCleanup.failed_count })}
+        </div>
+      )}
+
       {/* Preview Items */}
       {previewing ? (
         <div className="text-center py-8 text-(--color-text-muted)">
@@ -187,7 +201,6 @@ export default function MaintenanceCleanup() {
                       {t(`admin.cleanup.${item.type}`) || item.label}
                     </p>
                     <p className="text-xs text-(--color-text-muted)">
-                      {item.type === 'old_backups' && (t('admin.cleanup.backupsDesc') || 'Backup files older than 30 days')}
                       {item.type === 'old_activity_logs' && (t('admin.cleanup.logsDesc') || 'Activity logs older than 90 days')}
                       {item.type === 'orphaned_attachments' && (t('admin.cleanup.orphansDesc') || 'Files without database records')}
                     </p>
@@ -230,8 +243,8 @@ export default function MaintenanceCleanup() {
         </div>
       ) : null}
 
-      {/* Cleanup Button */}
-      <div className="pt-2">
+      {/* Cleanup Button: an all-clear or a run only for a preview that loaded */}
+      {preview && <div className="pt-2">
         {!hasItemsToClean ? (
           <div className="text-center py-4 text-(--color-text-muted)">
             <span className="text-green-500 mr-2">{Icons.check}</span>
@@ -252,7 +265,7 @@ export default function MaintenanceCleanup() {
               </button>
               <button
                 onClick={handleCleanup}
-                disabled={loading}
+                disabled={loading || previewing}
                 className="flex-1 py-2 px-4 text-sm font-medium text-white bg-red-500 rounded-lg hover:bg-red-600 transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
               >
                 {loading ? (
@@ -279,11 +292,10 @@ export default function MaintenanceCleanup() {
             {t('admin.runCleanup') || 'Run Cleanup'}
           </button>
         )}
-      </div>
+      </div>}
 
       {/* Info */}
       <div className="text-xs text-(--color-text-muted) space-y-1 pt-2 border-t border-(--color-border)">
-        <p>• {t('admin.cleanup.backupRetention') || 'Backups are kept for 30 days'}</p>
         <p>• {t('admin.cleanup.logRetention') || 'Activity logs are kept for 90 days'}</p>
         <p>• {t('admin.cleanup.orphanInfo') || 'Orphaned files are attachment files without database records'}</p>
       </div>

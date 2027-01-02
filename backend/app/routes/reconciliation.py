@@ -3,6 +3,8 @@ import csv
 from io import StringIO
 from functools import wraps
 from flask import Blueprint, jsonify, request, Response
+from sqlalchemy import select
+
 from app import db
 from app.models import StatementBatch, StatementTransaction
 from app.routes.auth import token_required
@@ -42,13 +44,21 @@ def saved(batch, status=200):
     return jsonify(batch.to_dict()), status
 
 
+BATCH_PAGE_SIZE = 50
+
+
 @reconciliation_bp.get('')
 @token_required
 def list_batches(user):
     # Bounded list; older batches remain accessible by ID and pagination.
     page = max(1, request.args.get('page', 1, type=int))
-    batches = StatementBatch.query.filter_by(user_id=user.id).order_by(StatementBatch.id.desc()).offset((page-1)*50).limit(51).all()
-    return jsonify(batches=[dict(**b.to_dict(), name=b.name) for b in batches[:50]], more=len(batches)>50)
+    # Only the summary columns: loading whole batches also loaded every transaction they hold (FIX-201).
+    summaries = db.session.execute(
+        select(StatementBatch.id, StatementBatch.revision, StatementBatch.status, StatementBatch.name)
+        .where(StatementBatch.user_id == user.id).order_by(StatementBatch.id.desc())
+        .offset((page - 1) * BATCH_PAGE_SIZE).limit(BATCH_PAGE_SIZE + 1)).all()
+    return jsonify(batches=[summary._asdict() for summary in summaries[:BATCH_PAGE_SIZE]],
+                   more=len(summaries) > BATCH_PAGE_SIZE)
 
 
 @reconciliation_bp.post('/preview')

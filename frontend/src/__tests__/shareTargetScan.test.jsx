@@ -45,7 +45,7 @@ async function share({ retryVehicles = false } = {}) {
   ], { initialEntries: ['/share-target'] })
   render(<StrictMode><RouterProvider router={router} /></StrictMode>)
   await advance(0)
-  expect(workerMessage.mock.calls).toEqual([['TAKE_SHARED_RECEIPT']])
+  expect(workerMessage.mock.calls).toEqual([['TAKE_SHARED_RECEIPT', { handle: undefined }]])
   expect(attachmentApi.upload).not.toHaveBeenCalled()
   expect(screen.queryByText('Create expense')).toBeNull()
   if (retryVehicles) {
@@ -127,4 +127,70 @@ it('reopens the document on a reload immediately after Save without consuming a 
   expect(workerMessage).toHaveBeenCalledOnce()
   expect(attachmentApi.upload).toHaveBeenCalledOnce()
   expect(attachmentApi.getOcr).not.toHaveBeenCalled()
+})
+
+// FIX-145: the redirect that brought a file names it, and the page reads that file.
+const HANDLE = '3f2b8c1e-5d4a-4b6f-9a7c-0e1d2f3a4b5c'
+it.each([
+  [`?share=${HANDLE}`, HANDLE],
+  ['?share=../../other', undefined],
+  ['', undefined],
+])('asks the worker for the share its address names (%s)', async (search, handle) => {
+  workerMessage.mockResolvedValue({ receipt: null })
+  vehicleApi.getAll.mockResolvedValue({ data: { vehicles: [] } })
+  const router = createMemoryRouter([{ path: '/share-target', element: <ShareTarget /> }], { initialEntries: [`/share-target${search}`] })
+
+  await act(async () => { render(<RouterProvider router={router} />) })
+
+  expect(workerMessage.mock.calls).toEqual([['TAKE_SHARED_RECEIPT', { handle }]])
+})
+
+// FIX-146: reading the file is its own step, and a refusal says why.
+const shareRoute = search => createMemoryRouter([{ path: '/share-target', element: <ShareTarget /> }], { initialEntries: [`/share-target${search}`] })
+const texts = translations.en.shareTarget
+
+it('shows that the file is being read while the worker has not answered, then the file', async () => {
+  vi.stubGlobal('URL', class extends URL { static createObjectURL = () => 'blob:preview'; static revokeObjectURL = vi.fn() })
+  const reply = Promise.withResolvers()
+  workerMessage.mockReturnValue(reply.promise)
+  vehicleApi.getAll.mockResolvedValue({ data: { vehicles: [{ id: 4, name: 'Van' }] } })
+
+  await act(async () => { render(<RouterProvider router={shareRoute(`?share=${HANDLE}`)} />) })
+  expect(screen.getByRole('status').textContent).toBe(texts.reading)
+  expect(screen.queryByText(texts.noReceiptDesc)).toBeNull()
+
+  await act(async () => reply.resolve({ receipt: { name: 'late.jpg', blob: new Blob(['receipt'], { type: 'image/jpeg' }) } }))
+  expect(screen.getByRole('button', { name: texts.scanButton })).toBeTruthy()
+})
+
+it('offers to read again when the worker does not answer, and reads the same share', async () => {
+  workerMessage.mockRejectedValueOnce(new Error('Offline storage did not acknowledge the change.'))
+    .mockResolvedValueOnce({ receipt: null })
+  vehicleApi.getAll.mockResolvedValue({ data: { vehicles: [] } })
+
+  await act(async () => { render(<RouterProvider router={shareRoute(`?share=${HANDLE}`)} />) })
+  expect(screen.getByRole('alert').textContent).toContain(texts.readFailed)
+
+  await act(async () => { fireEvent.click(button(translations.en.common.retry)) })
+  expect(workerMessage.mock.calls).toEqual(Array(2).fill(['TAKE_SHARED_RECEIPT', { handle: HANDLE }]))
+  expect(screen.getByText(texts.noReceiptDesc)).toBeTruthy()
+})
+
+it.each(['tooLarge', 'empty', 'notKept'])('says why a share was not kept (%s) without asking the worker', async reason => {
+  vehicleApi.getAll.mockResolvedValue({ data: { vehicles: [] } })
+
+  await act(async () => { render(<RouterProvider router={shareRoute(`?refused=${reason}`)} />) })
+
+  expect(screen.getByRole('alert').textContent).toBe(texts.refused[reason])
+  expect(workerMessage).not.toHaveBeenCalled()
+})
+
+it('treats an unknown reason and an old worker reply without a file as nothing shared', async () => {
+  workerMessage.mockResolvedValue(null)
+  vehicleApi.getAll.mockResolvedValue({ data: { vehicles: [] } })
+
+  await act(async () => { render(<RouterProvider router={shareRoute('?refused=<script>')} />) })
+
+  expect(screen.getByText(texts.noReceiptDesc)).toBeTruthy()
+  expect(screen.queryByRole('alert')).toBeNull()
 })

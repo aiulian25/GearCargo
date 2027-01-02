@@ -45,3 +45,5 @@ export const SESSION_LOCK_WAIT_MILLISECONDS = 5000
 // short can end the session: the server has replaced it by the time it answers, and an answer that never
 // arrives leaves the browser with the tokens it has just given up.
 export const SESSION_RENEWAL_TIMEOUT_MILLISECONDS = 15000
+// Sent with a profile the server has just confirmed outside the account's own save.
+export const PROFILE_CONFIRMED_EVENT = 'gearcargo-profile-confirmed'

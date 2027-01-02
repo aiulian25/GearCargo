@@ -5,7 +5,7 @@ export async function replayQueuedRequest(entry, { fetchFn, now = Date.now }) {
   if (response.ok) return { status: 'success', data: await response.clone().json().catch(() => null) }
   const parsed = await response.clone().json().catch(() => null)
   const body = parsed && typeof parsed === 'object' ? parsed : {}
-  const code = ['OFFLINE_IDENTITY_MISMATCH', 'REVISION_CONFLICT', 'RECEIPT_PARENT_MISMATCH', 'OPERATION_KEY_REUSED'].includes(body.code) ? body.code : null
+  const code = ['OFFLINE_IDENTITY_MISMATCH', 'REVISION_CONFLICT', 'RECEIPT_PARENT_MISMATCH', 'RECEIPT_PARENT_CHANGED', 'OPERATION_KEY_REUSED'].includes(body.code) ? body.code : null
   const error = { httpStatus: response.status, code }
   if ([401, 403].includes(response.status) || code === 'OFFLINE_IDENTITY_MISMATCH') {
     return { status: 'sign_in_required', error }

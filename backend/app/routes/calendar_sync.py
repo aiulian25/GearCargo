@@ -36,6 +36,15 @@ def keep_feed_answers_out_of_caches(response):
     return response
 
 
+
+def _signed_cost(amount):
+    """A recorded amount as it is: a credit stays negative, a free entry is 0, an unknown one None.
+
+    Zero stood in for an unknown amount and the day view showed only positive costs, without a
+    currency, so a refund vanished and two currencies looked the same (FIX-259).
+    """
+    return float(amount) if amount is not None else None
+
 @calendar_bp.route('/entries', methods=['GET'])
 @token_required
 def get_calendar_entries(current_user):
@@ -92,8 +101,6 @@ def get_calendar_entries(current_user):
         total_cost = float(amount) if amount is not None else None
         liters_val = None if entry.pending_electric else float(entry.liters or 0)
         title = 'Electric' if entry.pending_electric else f'{liters_val:.1f}L'
-        if total_cost is not None:
-            title += f' - {total_cost:.2f}'
         entries.append({
             'id': f'fuel-{entry.id}',
             'type': 'fuel',
@@ -102,6 +109,7 @@ def get_calendar_entries(current_user):
             'vehicle_id': entry.vehicle_id,
             'vehicle_name': vehicles_dict.get(entry.vehicle_id, 'Unknown'),
             'cost': total_cost,
+            'currency': entry.currency,
             'details': {
                 'liters': liters_val,
                 'price_per_liter': None if entry.pending_electric else float(entry.price_per_liter or 0),
@@ -119,7 +127,7 @@ def get_calendar_entries(current_user):
     ).all()
     
     for entry in service_entries:
-        total_cost = float(entry.amount) if entry.amount else 0
+        total_cost = _signed_cost(entry.amount)
         entries.append({
             'id': f'service-{entry.id}',
             'type': 'service',
@@ -128,6 +136,7 @@ def get_calendar_entries(current_user):
             'vehicle_id': entry.vehicle_id,
             'vehicle_name': vehicles_dict.get(entry.vehicle_id, 'Unknown'),
             'cost': total_cost,
+            'currency': entry.currency,
             'details': {
                 'service_type': entry.service_type,
                 'description': entry.description,
@@ -144,7 +153,7 @@ def get_calendar_entries(current_user):
     ).all()
     
     for entry in repair_entries:
-        total_cost = float(entry.amount) if entry.amount else 0
+        total_cost = _signed_cost(entry.amount)
         entries.append({
             'id': f'repair-{entry.id}',
             'type': 'repair',
@@ -153,6 +162,7 @@ def get_calendar_entries(current_user):
             'vehicle_id': entry.vehicle_id,
             'vehicle_name': vehicles_dict.get(entry.vehicle_id, 'Unknown'),
             'cost': total_cost,
+            'currency': entry.currency,
             'details': {
                 'repair_type': entry.repair_type,
                 'description': entry.description,
@@ -176,7 +186,8 @@ def get_calendar_entries(current_user):
             'title': entry.tax_type or 'Tax',
             'vehicle_id': entry.vehicle_id,
             'vehicle_name': vehicles_dict.get(entry.vehicle_id, 'Unknown'),
-            'cost': float(entry.amount) if entry.amount else 0,
+            'cost': _signed_cost(entry.amount),
+            'currency': entry.currency,
             'details': {
                 'tax_type': entry.tax_type,
                 'due_date': entry.due_date.isoformat() if entry.due_date else None,
@@ -200,7 +211,8 @@ def get_calendar_entries(current_user):
             'title': entry.location or entry.parking_type or 'Parking',
             'vehicle_id': entry.vehicle_id,
             'vehicle_name': vehicles_dict.get(entry.vehicle_id, 'Unknown'),
-            'cost': float(entry.amount) if entry.amount else 0,
+            'cost': _signed_cost(entry.amount),
+            'currency': entry.currency,
             'details': {
                 'parking_type': entry.parking_type,
                 'location': entry.location,
@@ -229,7 +241,8 @@ def get_calendar_entries(current_user):
                 'title': f'{entry.policy_type or "Insurance"} Start',
                 'vehicle_id': entry.vehicle_id,
                 'vehicle_name': vehicles_dict.get(entry.vehicle_id, 'Unknown'),
-                'cost': float(entry.premium) if entry.premium else 0,
+                'cost': _signed_cost(entry.premium),
+                'currency': entry.currency,
                 'details': {
                     'insurance_type': entry.policy_type,
                     'provider': entry.provider,
@@ -248,7 +261,7 @@ def get_calendar_entries(current_user):
                 'title': f'{entry.policy_type or "Insurance"} Expiry',
                 'vehicle_id': entry.vehicle_id,
                 'vehicle_name': vehicles_dict.get(entry.vehicle_id, 'Unknown'),
-                'cost': 0,
+                'cost': None,
                 'details': {
                     'insurance_type': entry.policy_type,
                     'provider': entry.provider,
@@ -286,7 +299,7 @@ def get_calendar_entries(current_user):
             'title': entry.title,
             'vehicle_id': entry.vehicle_id,
             'vehicle_name': vehicles_dict.get(entry.vehicle_id, 'Unknown') if entry.vehicle_id else None,
-            'cost': 0,
+            'cost': None,
             'status': status,
             'priority': entry.priority,
             'details': {
@@ -317,7 +330,7 @@ def get_calendar_entries(current_user):
             'title': entry.title,
             'vehicle_id': entry.vehicle_id,
             'vehicle_name': vehicles_dict.get(entry.vehicle_id, 'Unknown') if entry.vehicle_id else None,
-            'cost': 0,
+            'cost': None,
             'status': 'completed' if entry.completed else 'pending',
             'priority': entry.priority,
             'details': {
@@ -333,7 +346,7 @@ def get_calendar_entries(current_user):
         if start_date <= local.date() <= end_date:
             entries.append({'id': f'appointment-{appointment.id}', 'type': 'appointment',
                 'date': local.date().isoformat(), 'title': appointment.title, 'vehicle_id': appointment.vehicle_id,
-                'vehicle_name': vehicles_dict.get(appointment.vehicle_id), 'cost': 0, 'status': appointment.status,
+                'vehicle_name': vehicles_dict.get(appointment.vehicle_id), 'cost': None, 'status': appointment.status,
                 'details': {'start_at': isoformat_utc(appointment.start_at), 'time_zone': appointment.time_zone,
                             'status': appointment.status}, 'link': f'/vehicles/{appointment.vehicle_id}/appointments'})
 
@@ -353,7 +366,8 @@ def get_calendar_entries(current_user):
             'vehicle_id': entry.vehicle_id,
             'vehicle_name': vehicles_dict.get(entry.vehicle_id, 'Unknown'),
             # A session whose cost is not known has no amount; zero would claim it was free.
-            'cost': float(entry.amount) if entry.amount is not None else None,
+            'cost': _signed_cost(entry.amount),
+            'currency': entry.currency,
             'details': {
                 'energy_kwh': float(entry.energy_kwh) if entry.energy_kwh is not None else None,
                 'location_type': entry.location_type,
@@ -369,7 +383,8 @@ def get_calendar_entries(current_user):
             'title': entry.title or entry.consumable_type or DEFAULT_CONSUMABLE_TITLE,
             'vehicle_id': entry.vehicle_id,
             'vehicle_name': vehicles_dict.get(entry.vehicle_id, 'Unknown'),
-            'cost': float(entry.amount) if entry.amount else 0,
+            'cost': _signed_cost(entry.amount),
+            'currency': entry.currency,
             'details': {
                 'consumable_type': entry.consumable_type,
                 'brand': entry.brand,
@@ -413,7 +428,8 @@ def export_calendar(current_user):
         Reminder.user_id == current_user.id,
         Reminder.completed == False,   # noqa: E712
         Reminder.dismissed == False,   # noqa: E712
-        Reminder.due_date.isnot(None)
+        Reminder.due_date.isnot(None),
+        _owner_made(),
     )
     
     if vehicle_id:
@@ -547,6 +563,19 @@ def calendar_feed(token):
     )
 
 
+WORKSHOP_PREPARATION_TYPE = 'workshop_preparation'
+
+
+def _owner_made():
+    """Not the reminder a workshop visit keeps for its own preparation time.
+
+    The visit already has its calendar event, with that time as its alarm. Listed as a reminder
+    too, the preparation was a second, all-day entry that stayed after the visit was cancelled
+    (FIX-258). Applied on read, so one that was included earlier drops out without changing it.
+    """
+    return db.or_(Reminder.reminder_type.is_(None), Reminder.reminder_type != WORKSHOP_PREPARATION_TYPE)
+
+
 def _subscribable_reminders(user_id):
     """The reminders a subscription can show: dated, not completed, on a vehicle that is not archived."""
     return Reminder.query.filter(
@@ -554,6 +583,7 @@ def _subscribable_reminders(user_id):
         Reminder.user_id == user_id,
         Reminder.completed == False,
         Reminder.due_date.isnot(None),
+        _owner_made(),
     )
 
 
@@ -941,7 +971,9 @@ def retry_calendar_sync(current_user):
 @token_required
 def sync_single_entry(current_user):
     """Sync a single entry to calendar."""
-    from app.services.calendar_service import sync_entry_to_calendar
+    from app.services.calendar_service import (
+        SYNC_OUTCOME_MESSAGE_KEYS, SYNC_OUTCOME_MESSAGES, SYNC_REACHED, SYNC_WAITING, sync_entry_outcome,
+    )
     from app.models import ServiceEntry, RepairEntry, InsurancePolicy, TaxEntry, FuelEntry, ParkingEntry
     
     data = request.get_json(silent=True)
@@ -983,13 +1015,15 @@ def sync_single_entry(current_user):
         return jsonify(success=False, queued=False, message='Calendar reminders require a due date.',
                        message_key='calendar.sync.entry_failed'), 400
     
-    success, message = sync_entry_to_calendar(current_user, entry_type, entry, action)
+    outcome = sync_entry_outcome(current_user, entry_type, entry, action)
     db.session.commit()
-    
+
+    # `queued` used to copy `success`, and said true when no job existed (FIX-057).
     return jsonify({
-        'success': success,
-        'queued': success,
-        'message': message,
-        'message_key': 'calendar.sync.entry_success' if success else 'calendar.sync.entry_failed'
+        'success': outcome in SYNC_REACHED,
+        'queued': outcome in SYNC_WAITING,
+        'outcome': outcome,
+        'message': SYNC_OUTCOME_MESSAGES[outcome],
+        'message_key': SYNC_OUTCOME_MESSAGE_KEYS[outcome],
     })
 

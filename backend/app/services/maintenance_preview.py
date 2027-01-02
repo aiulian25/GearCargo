@@ -66,6 +66,60 @@ def _service_parts(row):
     return specific, specific | possible
 
 
+def _record_types(row, plural, single):
+    types = getattr(row, plural)
+    types = {kind for kind in types if isinstance(kind, str)} if isinstance(types, list) else set()
+    return types or {getattr(row, single)}
+
+
+def _completed_service_parts(row):
+    """What a completed service counts as done: the parts it names, else every part its type lists."""
+    named = _service_parts(row)[0]
+    if named:
+        return named
+    return {part for kind in _record_types(row, 'service_types', 'service_type')
+            for part in SERVICE_TYPE_TO_COMPONENTS.get(kind, ())}
+
+
+def _completed_repair_parts(row, repair_components):
+    """The same for a repair: a part named in its title, else every part its type lists."""
+    named = _title_parts(row.title, history=True) if row.title else set()
+    if named:
+        return named
+    return {part for kind in _record_types(row, 'repair_types', 'repair_type') for part in repair_components.get(kind, ())}
+
+
+def latest_component_work(services, repairs, repair_components):
+    """{component: the most recent completed service or repair that counts for it}.
+
+    FIX-166. The Health page matched by broad type and by any word in titles and notes, so
+    marking the brake pads done also cleared the brake fluid, and an inspection noting "no oil
+    change performed" cleared the oil. A record that names a part now counts for that part only;
+    one that names none still counts for every part its type lists, as a full service always did.
+    Work on the same day is ordered by its reading, then service before repair, then by the later
+    record, so the answer does not depend on the order rows happen to come back in.
+    """
+    def recency(candidate):
+        row, is_service = candidate
+        reading = row.odometer if row.odometer is not None else -1
+        return (row.date, reading, is_service, row.id)
+
+    # Only the best record so far is kept for each part, so the whole history can be streamed.
+    latest = {}
+
+    def consider(row, is_service, parts):
+        candidate = (row, is_service)
+        for part in parts:
+            if part not in latest or recency(candidate) > recency(latest[part]):
+                latest[part] = candidate
+
+    for row in services:
+        consider(row, True, _completed_service_parts(row))
+    for row in repairs:
+        consider(row, False, _completed_repair_parts(row, repair_components))
+    return {part: row for part, (row, _) in latest.items()}
+
+
 def _reading(value, unit):
     return value if unit and type(value) is int and 0 <= value <= 2147483647 else None
 

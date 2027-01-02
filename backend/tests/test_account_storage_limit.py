@@ -1,6 +1,7 @@
 """M-6: an ordinary account keeps at most USER_STORAGE_LIMIT_MB of attachments and stored backups."""
 from datetime import datetime, timezone
 from io import BytesIO
+import os
 from pathlib import Path
 import threading
 from types import SimpleNamespace
@@ -310,3 +311,102 @@ def test_administrators_see_what_each_account_keeps(app, client, user, auth_head
     assert listed[user.id]['storage_used'] == LIMIT_BYTES - LIMIT_BYTES // 2
     assert listed[user.id]['storage_limit_human'] == '1.0 MB'
     assert listed[administrator.id]['storage_limit_human'] is None
+
+
+# FIX-220: an upload that gets its final name while the folders are being counted is still counted.
+def test_a_file_renamed_during_the_count_is_counted_under_its_new_name(app, user, monkeypatch):
+    folder = Path(app.config['UPLOAD_FOLDER']) / str(user.id)
+    folder.mkdir(parents=True)
+    staged, published = folder / 'receipt.pdf.upload', folder / 'receipt.pdf'
+    staged.write_bytes(b'x' * 2255)
+    (folder / 'earlier.pdf').write_bytes(b'y' * 100)
+    real_lstat = os.lstat
+
+    def publish_before_measuring(path):
+        if str(path) == str(staged) and staged.exists():
+            staged.rename(published)
+        return real_lstat(path)
+
+    monkeypatch.setattr(account_storage.os, 'lstat', publish_before_measuring)
+
+    assert account_storage.used_bytes(user.id) == 2355
+
+
+def test_a_writer_that_counts_during_publication_is_refused_the_room_the_upload_holds(app, user, monkeypatch):
+    fill(app, 'BACKUP_FOLDER', user.id, AUDIT_WRITE_BYTES)
+    folder = Path(app.config['UPLOAD_FOLDER']) / str(user.id)
+    folder.mkdir(parents=True, exist_ok=True)
+    staged = folder / 'receipt.pdf.upload'
+    staged.write_bytes(b'x' * AUDIT_WRITE_BYTES)
+    real_lstat = os.lstat
+
+    def publish_before_measuring(path):
+        if str(path) == str(staged) and staged.exists():
+            staged.rename(folder / 'receipt.pdf')
+        return real_lstat(path)
+
+    monkeypatch.setattr(account_storage.os, 'lstat', publish_before_measuring)
+
+    with pytest.raises(account_storage.StorageLimitReached):
+        with account_storage.reserved_room(user, 1):
+            pass
+
+
+def test_a_count_that_keeps_losing_files_keeps_the_largest_it_saw(app, user, monkeypatch):
+    folder = Path(app.config['UPLOAD_FOLDER']) / str(user.id)
+    folder.mkdir(parents=True)
+    (folder / 'kept.pdf').write_bytes(b'y' * 100)
+    (folder / 'vanishing.pdf').write_bytes(b'z' * 5)
+    real_lstat = os.lstat
+
+    def always_gone(path):
+        if str(path).endswith('vanishing.pdf'):
+            raise FileNotFoundError(path)
+        return real_lstat(path)
+
+    monkeypatch.setattr(account_storage.os, 'lstat', always_gone)
+
+    assert account_storage.used_bytes(user.id) == 100
+
+
+# FIX-221: a photo is held to the limit at the size it is stored at, not the size that was sent.
+def photo(client, headers):
+    from tests.test_heic_upload import _heic_bytes
+    sent = _heic_bytes(size=(640, 480))
+    return sent, client.post(ATTACHMENTS_URL, headers=headers, data={'file': (BytesIO(sent), 'photo.heic')})
+
+
+def stored_photo_bytes(app, client, auth_headers):
+    """What the converted photo takes, measured on an account with room to spare."""
+    measuring = account('measuring')
+    sent, response = photo(client, auth_headers(measuring.id))
+    assert response.status_code == 201, response.json
+    stored = account_storage.used_bytes(measuring.id)
+    assert stored > len(sent)
+    return len(sent), stored
+
+
+def test_a_photo_that_grows_past_the_limit_when_converted_is_refused_and_leaves_nothing(app, client, user, auth_headers):
+    sent_bytes, _ = stored_photo_bytes(app, client, auth_headers)
+    folder = fill(app, 'BACKUP_FOLDER', user.id, sent_bytes)
+
+    _, response = photo(client, auth_headers(user.id))
+
+    assert_refused(response)
+    assert account_storage.used_bytes(user.id) == LIMIT_BYTES - sent_bytes
+    assert Attachment.query.filter_by(user_id=user.id).count() == 0
+    assert [path.name for path in folder.iterdir()] == [FILLER]
+    assert not (Path(app.config['UPLOAD_FOLDER']) / str(user.id)).exists() \
+        or list((Path(app.config['UPLOAD_FOLDER']) / str(user.id)).iterdir()) == []
+
+
+def test_a_converted_photo_that_fits_exactly_is_kept(app, client, user, auth_headers):
+    _, stored_bytes = stored_photo_bytes(app, client, auth_headers)
+    fill(app, 'BACKUP_FOLDER', user.id, stored_bytes)
+
+    _, response = photo(client, auth_headers(user.id))
+
+    assert response.status_code == 201, response.json
+    assert account_storage.used_bytes(user.id) == LIMIT_BYTES
+    kept = Attachment.query.filter_by(user_id=user.id).one()
+    assert (kept.original_filename, kept.file_size) == ('photo.heic', stored_bytes)

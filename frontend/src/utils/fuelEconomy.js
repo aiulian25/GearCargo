@@ -178,6 +178,42 @@ export function fuelFormPayload(data, user, initialValues = null) {
   return payload
 }
 
+/** Whether the quantity and the unit price of an edit are the saved ones (again). */
+export function fuelInputsAsSaved(data, initialValues) {
+  return Boolean(initialValues) && sameInput(data.liters, initialValues.liters) &&
+    sameInput(data.price_per_liter, initialValues.price_per_liter)
+}
+
+/** Whether two total fields hold the same amount, however it was typed. */
+export function sameFuelTotal(left, right) {
+  return sameInput(left, right)
+}
+
+const STORED_LITERS_DECIMALS = 2
+const STORED_PRICE_DECIMALS = 3
+const MONEY_DECIMALS = 2
+// Enough digits to hold any amount typed or converted, without an exponent in the text.
+const SHIFT_INPUT_DECIMALS = 10
+
+/** A number as a whole count of 10^-decimals, halves rounded away from zero, without binary drift. */
+function roundedUnits(value, decimals) {
+  const shifted = Number(`${Math.abs(Number(value)).toFixed(SHIFT_INPUT_DECIMALS)}e${decimals}`)
+  return Math.sign(Number(value)) * Math.round(shifted)
+}
+
+/**
+ * The total the server would work out from a quantity in litres and a price per litre (FIX-188):
+ * both at the precision they are stored with, multiplied exactly, halves rounded up. The forms
+ * used to multiply binary fractions, so 1 L at 1.005 showed 1.00 where the server saved 1.01, and
+ * the two fuel forms disagreed with each other on gallons.
+ */
+export function inferredFuelTotal(liters, pricePerLiter) {
+  const product = roundedUnits(liters, STORED_LITERS_DECIMALS) * roundedUnits(pricePerLiter, STORED_PRICE_DECIMALS)
+  const surplus = 10 ** (STORED_LITERS_DECIMALS + STORED_PRICE_DECIMALS - MONEY_DECIMALS)
+  const cents = Math.sign(product) * Math.floor((Math.abs(product) + surplus / 2) / surplus)
+  return (cents / 10 ** MONEY_DECIMALS).toFixed(MONEY_DECIMALS)
+}
+
 /** Quantity edits recalculate from unchanged canonical quantities where possible. */
 export function editedFuelTotal(data, user, initialValues, originalEntry) {
   const volumeChanged = !initialValues || !sameInput(data.liters, initialValues.liters)
@@ -186,5 +222,5 @@ export function editedFuelTotal(data, user, initialValues, originalEntry) {
   const liters = volumeChanged ? displayVolumeToLiters(data.liters, user) : originalEntry?.liters
   const price = priceChanged ? displayPriceToPerLiter(data.price_per_liter, user) : originalEntry?.price_per_liter
   if (data.liters === '' || data.price_per_liter === '' || liters == null || price == null) return null
-  return (Number(Number(liters).toFixed(2)) * Number(Number(price).toFixed(3))).toFixed(2)
+  return inferredFuelTotal(liters, price)
 }

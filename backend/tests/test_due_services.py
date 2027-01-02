@@ -167,3 +167,74 @@ def test_service_next_due_fields_preserved(app):
         svc = db.session.get(ServiceEntry, sid)
         assert svc.next_due_date == due
         assert svc.next_due_mileage == 30000
+
+
+# FIX-210: the follow-up of a service is listed once, and stays closed once its reminder is closed.
+import pytest
+
+OIL_DUE_TODAY = dict(date=utc_today() - timedelta(days=120), title='Oil', amount=90, service_type='oil_change')
+
+
+@pytest.fixture
+def followup(app, client, user, auth_headers):
+    headers = auth_headers(user.id)
+    with app.app_context():
+        vehicle_id = _mk_vehicle(user.id).id
+        service = ServiceEntry(user_id=user.id, vehicle_id=vehicle_id, next_due_date=utc_today(), **OIL_DUE_TODAY)
+        db.session.add(service)
+        db.session.commit()
+        service_id = service.id
+    process_due_services(app)
+
+    def listed():
+        """(kind, record) of every due item and every row the workshop picker offers for this vehicle."""
+        due = [(item['kind'], item['ref_id']) for item in client.get('/api/due?days=60', headers=headers).get_json()['items']]
+        picker = client.get(f'/api/appointments/work?vehicle_id={vehicle_id}', headers=headers).get_json()['work']
+        return sorted(due), len(picker)
+
+    def reminder_id():
+        with app.app_context():
+            return Reminder.query.filter_by(source_service_id=service_id).one().id
+
+    return listed, reminder_id, service_id, vehicle_id, headers
+
+
+def test_an_automatic_follow_up_is_listed_once(followup):
+    listed, reminder_id, _, _, _ = followup
+
+    assert listed() == ([('reminder', reminder_id())], 1)
+
+
+@pytest.mark.parametrize('close', ['complete', 'dismiss'])
+def test_a_closed_follow_up_does_not_come_back_through_its_service(app, client, followup, close):
+    listed, reminder_id, _, _, headers = followup
+    from tests.test_mutation_retries import operation
+    with app.app_context():
+        revision = db.session.get(Reminder, reminder_id()).revision
+    if close == 'complete':
+        closed = client.post(f'/api/reminders/{reminder_id()}/complete', json={}, headers=operation(headers, revision))
+    else:
+        closed = client.post('/api/due/dismiss', json={'kind': 'reminder', 'ref_id': reminder_id()}, headers=headers)
+    assert closed.status_code == 200, closed.get_json()
+
+    process_due_services(app)
+
+    assert listed() == ([], 0)
+
+
+def test_a_follow_up_retired_by_a_later_booking_shows_again_when_the_booking_is_removed(app, user, followup):
+    listed, reminder_id, service_id, vehicle_id, _ = followup
+    with app.app_context():
+        booking = ServiceEntry(user_id=user.id, vehicle_id=vehicle_id, date=utc_today() + timedelta(days=10), title='Oil',
+                               amount=90, service_type='oil_change')
+        db.session.add(booking)
+        db.session.commit()
+        booking_id = booking.id
+    process_due_services(app)
+    with app.app_context():
+        retired = db.session.get(Reminder, reminder_id())
+        assert retired.dismissed is True and retired.dismissed_at is None
+        db.session.delete(db.session.get(ServiceEntry, booking_id))
+        db.session.commit()
+
+    assert listed() == ([('service', service_id)], 1)

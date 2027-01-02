@@ -1,6 +1,8 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useRegisterSW } from 'virtual:pwa-register/react'
 import { useTranslation } from '../../contexts/LanguageContext'
+
+const UPDATE_CHECK_MILLISECONDS = 60 * 60 * 1000
 
 // SVG Icons
 const Icons = {
@@ -26,19 +28,30 @@ export default function UpdatePrompt() {
   const [showReload, setShowReload] = useState(false)
   const [showOfflineReady, setShowOfflineReady] = useState(false)
 
+  // One hourly check for this mount, stopped when it goes; a registration reported after that starts none.
+  const hourlyCheck = useRef({ mounted: true, timer: null })
+  useEffect(() => {
+    const check = hourlyCheck.current
+    check.mounted = true
+    return () => {
+      check.mounted = false
+      clearInterval(check.timer)
+      check.timer = null
+    }
+  }, [])
+
   const {
     needRefresh: [needRefresh, setNeedRefresh],
     offlineReady: [offlineReady, setOfflineReady],
     updateServiceWorker,
   } = useRegisterSW({
     onRegistered(r) {
-      if (r) {
-        // Check for updates every 60 minutes. Guard against rejections (e.g.
-        // offline) so they don't surface as unhandled promise errors.
-        setInterval(() => {
-          r.update().catch(() => {})
-        }, 60 * 60 * 1000)
-      }
+      const check = hourlyCheck.current
+      if (!r || !check.mounted || check.timer) return
+      // Guard against rejections (e.g. offline) so they don't surface as unhandled promise errors.
+      check.timer = setInterval(() => {
+        r.update().catch(() => {})
+      }, UPDATE_CHECK_MILLISECONDS)
     },
     onRegisterError(error) {
       console.error('SW registration error', error)

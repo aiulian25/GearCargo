@@ -1,4 +1,4 @@
-/* global document, window, navigator, indexedDB, crypto, MessageChannel, fetch, console */
+/* global document, window, navigator, indexedDB, crypto, MessageChannel, fetch, console, performance */
 // P06-A. Use the disposable B03 garage only. Hold committed replies at the
 // proxy so a slow server affects worker requests as well as page requests.
 import assert from 'node:assert/strict'
@@ -12,6 +12,11 @@ import { serve } from './performanceServer.mjs'
 const { chromium } = await import(env.PLAYWRIGHT_MODULE || 'playwright')
 const headers = { 'X-B03-Fixture': 'disposable-browser-only' }
 const delay = 5000
+const device = { latency: 40, down: 1500000, up: 500000 }
+const mebibyte = 1024 * 1024
+// Time for the worker to retry after its own request timeout, beyond carrying the uploads and the held replies.
+const retryAllowanceMs = 15000
+const pollMs = 250
 const repeats = Number(env.P06_REPEATS || 3)
 assert.ok(Number.isInteger(repeats) && repeats > 0)
 const builds = [['current', env.GC_BUILD]]
@@ -55,12 +60,28 @@ async function snapshot() {
   }
 }
 
+// The online check waits as long as the configured link needs to carry the upload and hold each reply:
+// a 10 MiB receipt alone occupies the upload direction for about 21 seconds (FIX-231).
+function deliveryBudgetMs(uploadBytes, writes) {
+  return uploadBytes * 1000 / device.up + writes * (delay + device.latency) + retryAllowanceMs
+}
+
+async function within(budgetMs, failure, check) {
+  const deadline = performance.now() + budgetMs
+  for (;;) {
+    const value = await check()
+    if (value) return value
+    if (performance.now() > deadline) throw new Error(`${failure} within ${Math.round(budgetMs)} ms`)
+    await sleep(pollMs)
+  }
+}
+
 async function trial(browser, build, scenario, index) {
   const [label, directory] = build
   const offline = scenario === 'offline'
   const backlog = scenario === 'backlog'
   const sizeMiB = scenario === 'boundary' ? 10 : 1
-  const server = await serve(directory, env.GC_BACKEND_SOCKET, { latency: 40, down: 1500000, up: 500000 })
+  const server = await serve(directory, env.GC_BACKEND_SOCKET, device)
   const { origin, traffic } = server
   const context = await browser.newContext({ baseURL: origin, viewport: { width: 390, height: 844 },
     deviceScaleFactor: 2, isMobile: true, hasTouch: true, locale: 'en-GB', timezoneId: 'UTC' })
@@ -114,6 +135,8 @@ async function trial(browser, build, scenario, index) {
       await page.evaluate(enqueueOlder)
       await Promise.race([older.promise, sleep(8000, null, { ref: false }).then(() => { throw new Error('No active backlog') })])
     }
+    const client = await page.evaluate(() => ({ online: navigator.onLine, worker: navigator.serviceWorker.controller?.state }))
+    assert.deepEqual(client, { online: !offline, worker: 'activated' }, 'Client or worker not as the case needs')
     await save.evaluate(button => button.addEventListener('click', () => {
       window.__p06Start = window.performance.now()
     }, { capture: true, once: true }))
@@ -125,24 +148,35 @@ async function trial(browser, build, scenario, index) {
     }))
     assert.ok(timing.ackMs > 0 && timing.ackMs <= timing.closedMs)
     const stored = await page.evaluate(snapshot)
-    assert.deepEqual(stored, { bytes: sizeMiB * 1024 * 1024, parents: backlog ? 2 : 1, receipts: backlog ? 2 : 1 })
+    const receiptBytes = sizeMiB * mebibyte
+    assert.deepEqual(stored, { bytes: receiptBytes, parents: backlog ? 2 : 1, receipts: backlog ? 2 : 1 })
     if (label === 'current') {
       assert.ok(timing.closedMs < 3000, 'Form waited for the worker network timeout')
       if (backlog) assert.ok(!held[0].row.end, 'Older request finished before the form closed')
     }
-    if (!offline) {
-      for (let i = 0; i < 160 && !held.some(({ row }) => row.method === 'PUT' && row.end); i++) await sleep(100)
-      assert.equal(held.length, backlog ? 2 : 1)
-      for (const { row, status } of held) {
-        assert.ok(row.end - row.start >= delay)
-        assert.ok(status === 200 || status === 201)
-      }
-      const state = await context.request.get('/__b03/state', { headers })
-      assert.equal((await state.json()).notes, 'P06 test')
-    } else assert.equal(held.length, 0)
-    const result = { label, index, scenario, sizeMiB, ...timing, delayedWrites: held.length }
-    await appendFile(join(env.GC_BROWSER_OUTPUT, 'timings.jsonl'), JSON.stringify(result) + '\n')
-    console.log(result)
+    // The local measurement is kept whatever the online check finds afterwards.
+    const sample = { label, index, scenario, sizeMiB, ...timing, ...client }
+    await appendFile(join(env.GC_BROWSER_OUTPUT, 'timings.jsonl'), JSON.stringify(sample) + '\n')
+    console.log(sample)
+    if (offline) {
+      assert.equal(held.length, 0)
+      return
+    }
+    const writes = backlog ? 2 : 1
+    const budgetMs = deliveryBudgetMs(receiptBytes, writes)
+    await within(budgetMs, 'The delayed fuel writes did not finish', () =>
+      held.filter(({ row }) => row.end).length >= writes && held.some(({ row }) => row.method === 'PUT' && row.end))
+    for (const { row, status } of held.filter(({ row }) => row.end)) {
+      assert.ok(row.end - row.start >= delay)
+      assert.ok(status === 200 || status === 201)
+    }
+    // The held reply outlasts the worker's timeout, so the receipt links on a later retry, which
+    // receiptRecovery.mjs checks together with the emptied queue.
+    const state = await context.request.get('/__b03/state', { headers })
+    assert.equal((await state.json()).notes, 'P06 test')
+    const delivery = { label, index, scenario, sizeMiB, budgetMs: Math.round(budgetMs), delayedWrites: held.length }
+    await appendFile(join(env.GC_BROWSER_OUTPUT, 'deliveries.jsonl'), JSON.stringify(delivery) + '\n')
+    console.log(delivery)
   } finally {
     await context.close()
     await server.close()

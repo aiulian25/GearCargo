@@ -1,8 +1,11 @@
+import { serverStrength } from '../../utils/passwordStrength'
+import { supportedLanguages } from '../../i18n/languages'
+import { languageNames } from '../../i18n/translations'
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useForm } from 'react-hook-form'
 import { useAuth } from '../../contexts/AuthContext'
-import { useTranslation } from '../../contexts/LanguageContext'
+import { useCurrency, useTranslation } from '../../contexts/LanguageContext'
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges'
 import api, { authApi } from '../../services/api'
 import TwoFactorSetup from '../../components/settings/TwoFactorSetup'
@@ -79,14 +82,8 @@ function PasswordStrength({ password, useServerValidation = false }) {
       const response = await authApi.validatePassword(pwd)
       const data = response.data
       
-      // Map server response to our format
-      let level = 'weak'
-      if (data.strength === 'strong' || data.strength_score >= 70) level = 'strong'
-      else if (data.strength === 'medium' || data.strength_score >= 50) level = 'medium'
-      
       setStrength({
-        score: data.strength_score || 0,
-        level,
+        ...serverStrength(data),
         errors: data.errors || [],
         isServerValidated: true
       })
@@ -174,6 +171,8 @@ function PasswordStrength({ password, useServerValidation = false }) {
   )
 }
 
+const PROFILE_CURRENCIES = ['EUR', 'USD', 'GBP', 'RON']
+
 export default function Profile() {
   const navigate = useNavigate()
   const { pathname, search, hash, state: routeState } = useLocation()
@@ -181,10 +180,16 @@ export default function Profile() {
   const locationNameFocusPending = useRef(manualLocationRequested)
   const { user, updateUser, refreshUser } = useAuth()
   const { t } = useTranslation()
+  const { symbolFor } = useCurrency()
+  // A saved code outside the usual list is offered too: the selector showed it blank (FIX-156).
+  const savedCurrency = user?.currency
+  const currencyChoices = savedCurrency && !PROFILE_CURRENCIES.includes(savedCurrency)
+    ? [...PROFILE_CURRENCIES, savedCurrency] : PROFILE_CURRENCIES
   const [activeTab, setActiveTab] = useState(() => profileTabForHash(hash))
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
+  const [refreshPending, setRefreshPending] = useState(false)
   const [show2FASetup, setShow2FASetup] = useState(false)
   
   // Password visibility state
@@ -263,8 +268,8 @@ export default function Profile() {
       volume_unit: user?.volume_unit || 'liters',
       // Location settings
       location_auto_detect: user?.location_auto_detect !== false,
-      location_lat: user?.location_lat || '',
-      location_lon: user?.location_lon || '',
+      location_lat: user?.location_lat ?? '',
+      location_lon: user?.location_lon ?? '',
       location_name: user?.location_name || '',
     }
   })
@@ -341,7 +346,10 @@ export default function Profile() {
     setError('')
     
     try {
-      const payload = { ...data }
+      // Only what this form changed. A save of the currency sent every field as the form first
+      // read it, writing back a language chosen meanwhile in Settings, or a cleared coordinate (FIX-067, FIX-072).
+      const changed = Object.keys(profileForm.formState.dirtyFields)
+      const payload = Object.fromEntries(Object.entries(data).filter(([field]) => changed.includes(field)))
       if (password) {
         payload.current_password = password
       }
@@ -351,8 +359,14 @@ export default function Profile() {
       
       // updateUser saves once and caches the confirmed profile for this account.
       const savedUser = await updateUser(payload)
-      // ponytail: a field changed back to its old saved value during the request shows the new saved value; disable the inputs while saving if that matters.
-      profileForm.reset(data, { keepDirtyValues: true })
+      // The submitted values are now the saved ones. An edit made while saving is compared with them,
+      // not with the values the form first read: choosing the old value again used to look unchanged,
+      // and the saved value replaced it without a warning (FIX-152).
+      const current = profileForm.getValues()
+      profileForm.reset(data)
+      for (const [field, value] of Object.entries(current)) {
+        if (value !== data[field]) profileForm.setValue(field, value, { shouldDirty: true })
+      }
       setSuccess(t('profile.profileUpdated') || 'Profile updated successfully')
       setShowVerification(false)
       setPendingProfileData(null)
@@ -466,7 +480,7 @@ export default function Profile() {
     try {
       const response = await authApi.uploadAvatar(file)
       setAvatarHistory(response.data.avatar_history || [])
-      await refreshUser()
+      await refreshAfterSave()
       setSuccess(t('profile.avatarUploaded') || 'Avatar uploaded successfully')
       setShowAvatarModal(false)
     } catch (err) {
@@ -479,6 +493,13 @@ export default function Profile() {
     }
   }
   
+  // The change is saved once the server answers. If reading the profile back fails, say so and
+  // offer to read it again, rather than leave the old picture with nothing said (FIX-134).
+  const refreshAfterSave = async () => {
+    const refreshed = await refreshUser()
+    setRefreshPending(!refreshed)
+  }
+
   const handleSelectAvatar = async (avatarUrl) => {
     setIsUploadingAvatar(true)
     setError('')
@@ -486,7 +507,7 @@ export default function Profile() {
     try {
       const response = await authApi.selectAvatar(avatarUrl)
       setAvatarHistory(response.data.avatar_history || [])
-      await refreshUser()
+      await refreshAfterSave()
       setSuccess(t('profile.avatarSelected') || 'Avatar selected')
       setShowAvatarModal(false)
     } catch (err) {
@@ -516,7 +537,7 @@ export default function Profile() {
     try {
       const response = await authApi.removeAvatar()
       setAvatarHistory(response.data.avatar_history || [])
-      await refreshUser()
+      await refreshAfterSave()
       setSuccess(t('profile.avatarRemoved') || 'Avatar removed')
       setShowAvatarModal(false)
     } catch (err) {
@@ -604,6 +625,12 @@ export default function Profile() {
         {success && (
           <div className="bg-green-500/10 border border-green-500/20 text-green-500 px-4 py-3 rounded-xl text-sm mb-4">
             {success}
+          </div>
+        )}
+        {refreshPending && (
+          <div role="status" className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 rounded-xl text-sm mb-4 bg-amber-500/10 border border-amber-500/20">
+            <span>{t('profile.savedNotRefreshed')}</span>
+            <button type="button" className="btn btn-secondary min-h-11" onClick={refreshAfterSave}>{t('common.retry')}</button>
           </div>
         )}
         
@@ -706,11 +733,9 @@ export default function Profile() {
                     {t('profile.language') || 'Language'}
                   </label>
                   <select id="language" {...profileForm.register('language')} className="input">
-                    <option value="en">English</option>
-                    <option value="de">Deutsch</option>
-                    <option value="fr">Français</option>
-                    <option value="es">Español</option>
-                    <option value="ro">Română</option>
+                    {/* The languages the app has. A value saved before that, such as de, stays until changed. */}
+                    {[...supportedLanguages, ...(supportedLanguages.includes(user?.language) || !user?.language ? [] : [user.language])]
+                      .map(code => <option key={code} value={code}>{languageNames[code] || code}</option>)}
                   </select>
                 </div>
                 
@@ -719,10 +744,9 @@ export default function Profile() {
                     {t('profile.currency') || 'Currency'}
                   </label>
                   <select id="currency" {...profileForm.register('currency')} className="input">
-                    <option value="EUR">EUR (€)</option>
-                    <option value="USD">USD ($)</option>
-                    <option value="GBP">GBP (£)</option>
-                    <option value="RON">RON (lei)</option>
+                    {currencyChoices.map(code => (
+                      <option key={code} value={code}>{code} ({symbolFor(code)})</option>
+                    ))}
                   </select>
                 </div>
               </div>

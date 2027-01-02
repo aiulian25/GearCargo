@@ -170,26 +170,27 @@ class _Sums:
         recorded = sum(v for k, v in totals.items() if k != 'insurance')
         totals['grand_total'] = sum(totals.values())
         counts['total'] = sum(counts.values())
-        show_coverage = counts['charging'] > 0 or self.unpriced_fuel > 0
+        # Coverage is part of every answer. It appeared only when a charge or an unpriced fill existed,
+        # so adding a free charge changed how a missing rate was treated (FIX-193).
         return {
             'basis': BASIS, 'basis_label': BASIS_LABEL,
             'start_date': start.isoformat() if start != date.min else None,
             'end_date': end.isoformat(), 'as_of': (as_of or utc_today()).isoformat(),
             'display_currency': currency, 'currency': currency,
             'converted': not self.missing, 'fx_applied': self.fx_applied,
-            **({'unpriced_count': self.unpriced, 'unpriced_fuel_count': self.unpriced_fuel,
-                'charging_converted': not self.unconverted_charging,
-                'cost_complete': not self.unpriced and not self.missing} if show_coverage else {}),
+            'unpriced_count': self.unpriced, 'unpriced_fuel_count': self.unpriced_fuel,
+            'charging_converted': not self.unconverted_charging,
+            'cost_complete': not self.unpriced and not self.missing,
             **rate_metadata(rates, converted=not self.missing, fx_applied=self.fx_applied),
             'unconverted': {k: float(v) for k, v in self.missing.items()},
             'totals': {k: float(v) for k, v in totals.items()}, 'entry_counts': counts,
             'recorded_total': float(recorded), 'insurance_estimate': float(totals['insurance']),
             'monthly': [{'month': key, 'total': float(sum(values.values())),
-                         **({'unpriced_count': self.monthly_unpriced.get(key, 0),
-                             'unpriced_fuel_count': self.monthly_unpriced_fuel.get(key, 0),
-                             'charging_count': self.monthly_charges.get(key, 0),
-                             'charging_converted': key not in self.unconverted_charging,
-                             'cost_complete': key not in self.incomplete_months} if show_coverage else {}),
+                         'unpriced_count': self.monthly_unpriced.get(key, 0),
+                         'unpriced_fuel_count': self.monthly_unpriced_fuel.get(key, 0),
+                         'charging_count': self.monthly_charges.get(key, 0),
+                         'charging_converted': key not in self.unconverted_charging,
+                         'cost_complete': key not in self.incomplete_months,
                          'breakdown': {k: float(v) for k, v in values.items()}}
                         for key, values in sorted(self.monthly.items())],
         }

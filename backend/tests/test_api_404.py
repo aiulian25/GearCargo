@@ -59,3 +59,50 @@ def test_unknown_non_api_route_serves_spa_shell(app, client):
     finally:
         if created:
             os.remove(index_path)
+
+
+# FIX-119: a missing build file is a 404, while app pages, dotted routes and present files keep working.
+import os
+
+import pytest
+
+
+@pytest.fixture()
+def built_shell(app):
+    """A minimal build in the static folder, cleaned up afterwards (only what this test creates)."""
+    created = []
+    assets = os.path.join(app.static_folder, 'assets')
+    for folder in (app.static_folder, assets):
+        if not os.path.isdir(folder):
+            os.makedirs(folder)
+            created.append(folder)
+    for path, body in ((os.path.join(app.static_folder, 'index.html'), '<!doctype html><html><body>shell</body></html>'),
+                       (os.path.join(assets, 'present.abc123.js'), 'export const present = true')):
+        if not os.path.exists(path):
+            with open(path, 'w', encoding='utf-8') as stream:
+                stream.write(body)
+            created.append(path)
+    yield
+    for path in reversed(created):
+        (os.rmdir if os.path.isdir(path) else os.remove)(path)
+
+
+@pytest.mark.parametrize('path', ['/assets/missing.123.js', '/assets/missing.456.css', '/sw.js', '/manifest.webmanifest'])
+def test_a_missing_build_file_is_a_plain_404(client, built_shell, app, path):
+    if os.path.exists(os.path.join(app.static_folder, path.lstrip('/'))):
+        pytest.skip('this checkout has that file built')
+    answer = client.get(path)
+    assert answer.status_code == 404
+    assert answer.content_type.startswith('text/plain') and b'<html' not in answer.data.lower()
+
+
+@pytest.mark.parametrize('path', ['/dashboard', '/vehicles/4/timeline', '/reports/v1.2', '/settings/profile'])
+def test_app_pages_and_dotted_routes_keep_the_shell(client, built_shell, path):
+    answer = client.get(path)
+    assert answer.status_code == 200 and b'<html' in answer.data.lower()
+
+
+def test_a_present_asset_is_served_as_javascript_and_api_misses_stay_json(client, built_shell):
+    present = client.get('/assets/present.abc123.js')
+    assert present.status_code == 200 and 'javascript' in present.content_type
+    assert client.get('/api/unknown').get_json() == {'error': 'Not found'}

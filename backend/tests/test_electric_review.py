@@ -284,8 +284,11 @@ def test_relabel_after_undo_retains_both_currency_labels_on_restore(client, user
     key = purchase(user, garage, currency='EUR')
     decide(client, garage, key, CHARGE)
     decide(client, garage, key, UNDO)
-    response = client.post('/api/vehicles/currency-review', json={'currency': 'EUR', 'action': 'relabel'},
-                           headers=garage[0])
+    # A relabel names the group it was shown (FIX-040).
+    reviewed = client.get('/api/vehicles/currency-review', headers=garage[0]).json['groups']
+    review_token = next(group['review_token'] for group in reviewed if group['currency'] == 'EUR')
+    response = client.post('/api/vehicles/currency-review', headers=garage[0],
+                           json={'currency': 'EUR', 'action': 'relabel', 'review_token': review_token})
     assert response.status_code == 200 and response.json['relabelled'] == 1
     preview = client.get(garage[2], headers=garage[0]).json['entries'][0]
     assert preview['currency'] == 'GBP' and preview['original']['currency'] == 'EUR'

@@ -1,3 +1,4 @@
+import { isCoordinatePair } from '../utils/coordinates'
 import { useCallback, useEffect, useState } from 'react'
 import { getBoundIdentity, requireCurrentIdentity } from '../utils/offlineIdentity'
 import { sameIdentity } from '../utils/offlinePolicy'
@@ -57,7 +58,7 @@ export function useUserLocation(user, enabled = true) {
       return
     }
     if (!autoDetect) {
-      setUserLocation(lat && lon ? { lat, lon } : FALLBACK_LOCATION)
+      setUserLocation(isCoordinatePair(lat, lon) ? { lat: Number(lat), lon: Number(lon) } : FALLBACK_LOCATION)
       return
     }
     // Recheck before every lookup. The choice may have changed in another
