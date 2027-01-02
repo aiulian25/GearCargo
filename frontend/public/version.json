@@ -1,206 +1,146 @@
 {
-  "version": "1.15.1",
-  "date": "2026-12-29",
+  "version": "1.16.0",
+  "date": "2027-01-02",
   "notes": {
     "en": [
       {
-        "type": "new",
-        "title": "Electric and plug-in hybrid charging",
-        "desc": "Record home and public charging sessions with energy, tariff and fees. Charging appears in expenses, the timeline, reports and exports, with energy efficiency for the vehicle."
-      },
-      {
-        "type": "new",
-        "title": "Receipts fill in the form",
-        "desc": "A scanned or shared receipt suggests the amount, date and other details for fuel, service, repair, parking, tax, insurance and consumables. You review and correct them before anything is saved."
-      },
-      {
-        "type": "new",
-        "title": "Your own dashboard",
-        "desc": "Choose which dashboard panels to show and in what order, pin a favourite vehicle and quick actions, and see a forecast of recurring costs."
-      },
-      {
-        "type": "new",
-        "title": "Maintenance schedules and inspections",
-        "desc": "Start from a maintenance schedule for your kind of engine, preview the reminders it creates, record inspection results and turn a failed point into a task with an estimate or a workshop visit."
-      },
-      {
-        "type": "new",
-        "title": "Faster screens",
-        "desc": "The dashboard, vehicle pages, checklists and search load less data and show the parts you can use sooner. Photos are served in the size each screen needs."
-      },
-      {
-        "type": "new",
-        "title": "Reminders and to-dos in the timeline and calendar",
-        "desc": "The vehicle timeline lists reminders and to-dos with your expenses, and the calendar also shows charging sessions and consumable purchases. A link from search or the calendar opens the exact record."
-      },
-      {
-        "type": "new",
-        "title": "Fleet history pages",
-        "desc": "Fuel, services and repairs across all vehicles are reachable from the Vehicles page, a page at a time, with the right amounts and currencies."
-      },
-      {
-        "type": "new",
-        "title": "Pause all alerts",
-        "desc": "One switch in Settings pauses every alert without changing your e-mail and push choices."
-      },
-      {
-        "type": "fix",
-        "title": "Documents stay with their reminder or to-do",
-        "desc": "A document attached to a reminder or to-do is linked to that record, not to an expense that happens to have the same number."
-      },
-      {
         "type": "fix",
         "title": "Backups you can rely on",
-        "desc": "Backup retention follows your settings, a monthly or weekly schedule runs on its day, and a backup with no remote destination is no longer reported as failed."
+        "desc": "A changed backup is copied to its destination even when its size stays the same, a refused restore leaves your stored files untouched, two manual backups never share a name, and a system archive includes every receipt or stops with an error."
       },
       {
         "type": "fix",
-        "title": "LubeLogger import is clearer",
-        "desc": "Repeating taxes keep only schedules GearCargo has, insurance documents are all kept, a file with no vehicle is refused, and the preview says how many repeating reminders become single ones."
+        "title": "Imports ask before guessing",
+        "desc": "CSV and backup imports stop for review when an amount or currency is unclear, when distances could be miles or kilometres, or when a record could belong to more than one vehicle."
       },
       {
         "type": "fix",
-        "title": "Sign-in and recovery screens",
-        "desc": "Closing the backup-code screen no longer hides that two-factor sign-in is on, Forgot Password says when a request could not be confirmed, and passkey settings no longer mistake a lost connection for a missing passkey."
+        "title": "Edits keep what you did not change",
+        "desc": "Saving only a note no longer changes a record's currency, amount or mileage, editing a reminder keeps its title and repeat schedule, and reminders without a vehicle can be saved on upgraded installations."
       },
       {
         "type": "fix",
-        "title": "Right units and currencies",
-        "desc": "Range per tank is correct for vehicles in miles, the timeline shows odometer readings, and station prices are only compared within one currency."
+        "title": "Currency confirmations",
+        "desc": "Confirming the currency of one expense changes only that expense."
+      },
+      {
+        "type": "fix",
+        "title": "Safer cleanup",
+        "desc": "Maintenance cleanup removes only exact duplicates and keeps the backups that normal retention keeps."
+      },
+      {
+        "type": "fix",
+        "title": "Large text and keyboard",
+        "desc": "The bottom bar fits large text and stays on screen, and the account menu works with the keyboard and screen readers. The Help & Support item, which led nowhere new, is gone."
+      },
+      {
+        "type": "fix",
+        "title": "Documents and search",
+        "desc": "Documents show their saved category, search opens documents of to-dos without a vehicle, and converted iPhone photos download as JPEG."
+      },
+      {
+        "type": "fix",
+        "title": "E-mail",
+        "desc": "Links in e-mails open the address you use, one-word names appear in greetings, and the test e-mail only confirms delivery."
+      },
+      {
+        "type": "fix",
+        "title": "After an update",
+        "desc": "A page left open across an update loads the new version instead of showing an error."
       }
     ],
     "ro": [
       {
-        "type": "new",
-        "title": "Încărcare pentru vehicule electrice și plug-in hybrid",
-        "desc": "Înregistrează sesiuni de încărcare acasă și publice, cu energie, tarif și taxe. Încărcarea apare în cheltuieli, cronologie, rapoarte și exporturi, cu eficiența energetică a vehiculului."
-      },
-      {
-        "type": "new",
-        "title": "Bonurile completează formularul",
-        "desc": "Un bon scanat sau partajat propune suma, data și alte detalii pentru combustibil, service, reparații, parcare, taxe, asigurări și consumabile. Le verifici și le corectezi înainte de salvare."
-      },
-      {
-        "type": "new",
-        "title": "Panoul tău de bord",
-        "desc": "Alege ce panouri să apară și în ce ordine, fixează un vehicul favorit și acțiuni rapide și vezi o prognoză a costurilor recurente."
-      },
-      {
-        "type": "new",
-        "title": "Planuri de întreținere și inspecții",
-        "desc": "Pornește de la un plan de întreținere pentru tipul tău de motor, previzualizează mementourile create, înregistrează rezultatele inspecțiilor și transformă un punct respins într-o sarcină cu deviz sau vizită la service."
-      },
-      {
-        "type": "new",
-        "title": "Ecrane mai rapide",
-        "desc": "Panoul de bord, paginile vehiculelor, listele de verificare și căutarea încarcă mai puține date și afișează mai repede ce poți folosi. Fotografiile vin în dimensiunea potrivită fiecărui ecran."
-      },
-      {
-        "type": "new",
-        "title": "Mementouri și sarcini în cronologie și calendar",
-        "desc": "Cronologia vehiculului arată mementourile și sarcinile alături de cheltuieli, iar calendarul arată și sesiunile de încărcare și consumabilele. Un link din căutare sau calendar deschide exact înregistrarea."
-      },
-      {
-        "type": "new",
-        "title": "Pagini de istoric pentru toată flota",
-        "desc": "Combustibilul, service-urile și reparațiile tuturor vehiculelor sunt accesibile din pagina Vehicule, pagină cu pagină, cu sumele și monedele corecte."
-      },
-      {
-        "type": "new",
-        "title": "Pauză pentru toate alertele",
-        "desc": "Un singur comutator din Setări oprește temporar toate alertele, fără să schimbe opțiunile de e-mail și notificări."
+        "type": "fix",
+        "title": "Copii de rezervă de încredere",
+        "desc": "O copie de rezervă modificată este copiată la destinație chiar dacă are aceeași mărime, o restaurare refuzată nu mai atinge fișierele salvate, două copii manuale nu mai primesc același nume, iar o arhivă de sistem include fiecare bon sau se oprește cu o eroare."
       },
       {
         "type": "fix",
-        "title": "Documentele rămân la mementoul sau sarcina lor",
-        "desc": "Un document atașat unui memento sau unei sarcini este legat de acea înregistrare, nu de o cheltuială care are întâmplător același număr."
+        "title": "Importurile întreabă înainte să ghicească",
+        "desc": "Importurile CSV și din copii de rezervă se opresc pentru verificare când o sumă sau o monedă nu este clară, când distanțele pot fi mile sau kilometri ori când o înregistrare se poate potrivi cu mai multe vehicule."
       },
       {
         "type": "fix",
-        "title": "Copii de rezervă pe care te poți baza",
-        "desc": "Păstrarea copiilor respectă setările tale, programarea lunară sau săptămânală rulează în ziua ei, iar o copie fără destinație externă nu mai este raportată ca eșuată."
+        "title": "Editările păstrează ce nu ați schimbat",
+        "desc": "Salvarea doar a unei note nu mai schimbă moneda, suma sau kilometrajul, editarea unui memento îi păstrează titlul și repetarea, iar mementourile fără vehicul pot fi salvate și pe instalările actualizate."
       },
       {
         "type": "fix",
-        "title": "Import LubeLogger mai clar",
-        "desc": "Taxele recurente păstrează doar programările pe care GearCargo le are, toate documentele de asigurare sunt păstrate, un fișier fără vehicul este refuzat, iar previzualizarea spune câte mementouri recurente devin unice."
+        "title": "Confirmarea monedei",
+        "desc": "Confirmarea monedei unei cheltuieli schimbă doar acea cheltuială."
       },
       {
         "type": "fix",
-        "title": "Ecrane de autentificare și recuperare",
-        "desc": "Închiderea ecranului cu coduri de rezervă nu mai ascunde că autentificarea în doi pași este activă, Am uitat parola spune când cererea nu a putut fi confirmată, iar setările cheilor de acces nu mai confundă o conexiune pierdută cu o cheie lipsă."
+        "title": "Curățare mai sigură",
+        "desc": "Curățarea de întreținere elimină doar duplicatele exacte și păstrează copiile de rezervă pe care le păstrează regula obișnuită."
       },
       {
         "type": "fix",
-        "title": "Unități și monede corecte",
-        "desc": "Autonomia per rezervor este corectă pentru vehiculele în mile, cronologia arată kilometrajul, iar prețurile stațiilor sunt comparate doar în aceeași monedă."
+        "title": "Text mare și tastatură",
+        "desc": "Bara de jos încape cu text mare și rămâne pe ecran, iar meniul contului funcționează cu tastatura și cititoarele de ecran. Elementul Ajutor și asistență, care nu ducea nicăieri nou, a fost eliminat."
+      },
+      {
+        "type": "fix",
+        "title": "Documente și căutare",
+        "desc": "Documentele își arată categoria salvată, căutarea deschide documentele sarcinilor fără vehicul, iar fotografiile iPhone convertite se descarcă ca JPEG."
+      },
+      {
+        "type": "fix",
+        "title": "E-mail",
+        "desc": "Linkurile din e-mailuri deschid adresa pe care o folosiți, numele dintr-un singur cuvânt apar în salut, iar e-mailul de test doar confirmă livrarea."
+      },
+      {
+        "type": "fix",
+        "title": "După o actualizare",
+        "desc": "O pagină rămasă deschisă în timpul unei actualizări încarcă noua versiune în loc să arate o eroare."
       }
     ],
     "es": [
       {
-        "type": "new",
-        "title": "Carga de vehículos eléctricos e híbridos enchufables",
-        "desc": "Registra sesiones de carga en casa y públicas con energía, tarifa y cargos. La carga aparece en gastos, cronología, informes y exportaciones, con la eficiencia energética del vehículo."
-      },
-      {
-        "type": "new",
-        "title": "Los recibos rellenan el formulario",
-        "desc": "Un recibo escaneado o compartido sugiere el importe, la fecha y otros datos para combustible, servicio, reparación, aparcamiento, impuestos, seguros y consumibles. Los revisas y corriges antes de guardar."
-      },
-      {
-        "type": "new",
-        "title": "Tu propio panel",
-        "desc": "Elige qué paneles mostrar y en qué orden, fija un vehículo favorito y acciones rápidas, y consulta una previsión de costes recurrentes."
-      },
-      {
-        "type": "new",
-        "title": "Planes de mantenimiento e inspecciones",
-        "desc": "Parte de un plan de mantenimiento para tu tipo de motor, previsualiza los recordatorios que crea, registra resultados de inspección y convierte un punto fallido en una tarea con presupuesto o visita al taller."
-      },
-      {
-        "type": "new",
-        "title": "Pantallas más rápidas",
-        "desc": "El panel, las páginas de vehículos, las listas de comprobación y la búsqueda cargan menos datos y muestran antes lo que puedes usar. Las fotos llegan en el tamaño que necesita cada pantalla."
-      },
-      {
-        "type": "new",
-        "title": "Recordatorios y tareas en la cronología y el calendario",
-        "desc": "La cronología del vehículo muestra recordatorios y tareas junto a tus gastos, y el calendario también muestra sesiones de carga y compras de consumibles. Un enlace desde la búsqueda o el calendario abre el registro exacto."
-      },
-      {
-        "type": "new",
-        "title": "Páginas de historial de la flota",
-        "desc": "El combustible, los servicios y las reparaciones de todos los vehículos están disponibles desde la página Vehículos, página a página, con importes y monedas correctos."
-      },
-      {
-        "type": "new",
-        "title": "Pausar todas las alertas",
-        "desc": "Un interruptor en Ajustes pausa todas las alertas sin cambiar tus opciones de correo y notificaciones."
-      },
-      {
-        "type": "fix",
-        "title": "Los documentos siguen con su recordatorio o tarea",
-        "desc": "Un documento adjunto a un recordatorio o tarea queda vinculado a ese registro, no a un gasto que casualmente tiene el mismo número."
-      },
-      {
         "type": "fix",
         "title": "Copias de seguridad fiables",
-        "desc": "La retención de copias sigue tus ajustes, una programación mensual o semanal se ejecuta en su día y una copia sin destino remoto ya no se marca como fallida."
+        "desc": "Una copia de seguridad modificada se copia a su destino aunque tenga el mismo tamaño, una restauración rechazada ya no toca los archivos guardados, dos copias manuales nunca comparten nombre y un archivo del sistema incluye todos los recibos o se detiene con un error."
       },
       {
         "type": "fix",
-        "title": "Importación de LubeLogger más clara",
-        "desc": "Los impuestos periódicos conservan solo las programaciones que GearCargo tiene, se conservan todos los documentos de seguro, un archivo sin vehículo se rechaza y la vista previa indica cuántos recordatorios periódicos pasan a ser únicos."
+        "title": "Las importaciones preguntan antes de adivinar",
+        "desc": "Las importaciones CSV y de copias de seguridad se detienen para revisión cuando un importe o una moneda no están claros, cuando las distancias pueden ser millas o kilómetros o cuando un registro puede pertenecer a más de un vehículo."
       },
       {
         "type": "fix",
-        "title": "Pantallas de inicio de sesión y recuperación",
-        "desc": "Cerrar la pantalla de códigos de respaldo ya no oculta que el inicio de sesión en dos pasos está activado, Olvidé mi contraseña avisa cuando la solicitud no se pudo confirmar y los ajustes de llaves de acceso ya no confunden una conexión perdida con una llave inexistente."
+        "title": "Las ediciones conservan lo que no cambiaste",
+        "desc": "Guardar solo una nota ya no cambia la moneda, el importe ni el kilometraje, editar un recordatorio conserva su título y su repetición, y los recordatorios sin vehículo se pueden guardar también en instalaciones actualizadas."
       },
       {
         "type": "fix",
-        "title": "Unidades y monedas correctas",
-        "desc": "La autonomía por depósito es correcta para vehículos en millas, la cronología muestra el odómetro y los precios de estaciones solo se comparan dentro de una misma moneda."
+        "title": "Confirmación de moneda",
+        "desc": "Confirmar la moneda de un gasto cambia solo ese gasto."
+      },
+      {
+        "type": "fix",
+        "title": "Limpieza más segura",
+        "desc": "La limpieza de mantenimiento elimina solo duplicados exactos y conserva las copias de seguridad que conserva la retención normal."
+      },
+      {
+        "type": "fix",
+        "title": "Texto grande y teclado",
+        "desc": "La barra inferior cabe con texto grande y se mantiene en pantalla, y el menú de la cuenta funciona con teclado y lectores de pantalla. El elemento Ayuda y soporte, que no llevaba a nada nuevo, se ha eliminado."
+      },
+      {
+        "type": "fix",
+        "title": "Documentos y búsqueda",
+        "desc": "Los documentos muestran su categoría guardada, la búsqueda abre documentos de tareas sin vehículo y las fotos de iPhone convertidas se descargan como JPEG."
+      },
+      {
+        "type": "fix",
+        "title": "Correo electrónico",
+        "desc": "Los enlaces de los correos abren la dirección que usas, los nombres de una sola palabra aparecen en el saludo y el correo de prueba solo confirma la entrega."
+      },
+      {
+        "type": "fix",
+        "title": "Tras una actualización",
+        "desc": "Una página que quedó abierta durante una actualización carga la nueva versión en lugar de mostrar un error."
       }
     ]
   }
